@@ -1133,6 +1133,7 @@
           <span>TESSERA / BITÁCORA DE CAMPO / CHANGELOG</span>
         </div>
         <nav class="topbar-nav" aria-label="Navegación rápida">
+          <a href="#v0-4-1-alpha">v0.4.1-alpha</a>
           <a href="#v0-4-0-alpha">v0.4.0-alpha</a>
           <a href="#v0-3-0-alpha">v0.3.0-alpha</a>
           <a href="#v0-2-0-alpha">v0.2.0-alpha</a>
@@ -1160,9 +1161,9 @@
           </svg>
           <p class="hero-subtitle">
             Registro técnico y editorial de cada hito de <strong>Tessera</strong> sobre
-            <span lang="en">Devand Engine</span>: motor gráfico Vulkan 1.4 HDR con presets de calidad y atlas PBR
-            32×32, iluminación real en cuevas, bloques arquitectónicos esculpidos, audio Foley orgánico e identidad
-            visual oficial v2.
+            <span lang="en">Devand Engine</span>: motor gráfico Vulkan 1.3/1.4 HDR portable entre Windows y
+            <strong>macOS Apple Silicon (M1–M4 / MoltenVK)</strong>, presets de calidad, atlas PBR 32×32, audio Foley
+            orgánico e identidad visual oficial v2.
           </p>
         </div>
 
@@ -1171,15 +1172,15 @@
           <dl class="telemetry-list">
             <div class="telemetry-item">
               <dt>Versión actual</dt>
-              <dd class="is-patina">v0.4.0-alpha</dd>
+              <dd class="is-patina">v0.4.1-alpha</dd>
+            </div>
+            <div class="telemetry-item">
+              <dt>Plataformas</dt>
+              <dd>Win64 · macOS M1+</dd>
             </div>
             <div class="telemetry-item">
               <dt>Motor</dt>
-              <dd>Vulkan 1.4 · Presets</dd>
-            </div>
-            <div class="telemetry-item">
-              <dt>Audio</dt>
-              <dd>Foley Orgánico · 32v</dd>
+              <dd>Vulkan 1.4 / MoltenVK</dd>
             </div>
             <div class="telemetry-item">
               <dt>Mundo</dt>
@@ -1205,7 +1206,7 @@
               id="changelog-search"
               class="search-input"
               type="search"
-              placeholder="Buscar cuevas, presets, partículas, pilares, Y 512, audio..."
+              placeholder="Buscar macOS, MoltenVK, Retina, cuevas, presets, pilares..."
               aria-describedby="filter-status"
             >
             <button
@@ -1245,7 +1246,8 @@
             Mostrando todas las versiones y cambios.
           </p>
           <ul class="version-jump-list" role="list" aria-label="Saltar a una versión">
-            <li><a class="version-jump-link is-active-release" href="#v0-4-0-alpha">v0.4.0-alpha</a></li>
+            <li><a class="version-jump-link is-active-release" href="#v0-4-1-alpha">v0.4.1-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-4-0-alpha">v0.4.0-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-3-0-alpha">v0.3.0-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-2-0-alpha">v0.2.0-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-1-2-alpha">v0.1.2-alpha</a></li>
@@ -1256,14 +1258,118 @@
       </search>
 
       <div class="timeline" id="timeline">
-        <!-- ==================== v0.4.0-alpha ==================== -->
-        <article class="release-card is-featured" id="v0-4-0-alpha" data-version="v0.4.0-alpha">
+        <!-- ==================== v0.4.1-alpha ==================== -->
+        <article class="release-card is-featured" id="v0-4-1-alpha" data-version="v0.4.1-alpha">
           <span class="release-node" aria-hidden="true"></span>
           <header class="release-head">
             <div>
               <div class="release-badges">
-                <span class="version-badge is-patina">v0.4.0-alpha</span>
+                <span class="version-badge is-patina">v0.4.1-alpha</span>
                 <span class="status-pill is-live">En integración actual</span>
+                <span class="status-pill">macOS Apple Silicon (M1–M4) &amp; CI</span>
+              </div>
+              <h2 class="release-title">Portabilidad Nativa macOS Apple Silicon (M1 / MoltenVK), Retina y CI ARM64</h2>
+              <p class="release-summary">
+                Adaptación integral de <code>devand_rhi</code>, <code>devand_render</code>, cliente y launcher para
+                <strong>macOS Apple Silicon (M1–M4)</strong> sobre MoltenVK, con escalado Retina 2× HiDPI, desplazamiento
+                suave en <span lang="en">trackpad</span>, lanzador nativo <code>Launch_Tessera.command</code>, script
+                <code>scripts/setup_macos.sh</code> y CI oficial en GitHub Actions para Windows y <code>macos-14</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>Rama de integración activa</span>
+              <span>Win64 · macOS ARM64</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Portabilidad Vulkan / MoltenVK en macOS Apple Silicon:</span>
+                    detección y carga automática de <code>libvulkan.1.dylib</code> (<code>$VULKAN_SDK</code>,
+                    <code>~/VulkanSDK/*/macOS</code>, <code>/usr/local</code> y <code>/opt/homebrew</code>), habilitación de
+                    <code>VK_KHR_portability_enumeration</code> y <code>VK_KHR_portability_subset</code>, y consulta dinámica
+                    de capacidades Vulkan 1.2/1.3 sin solicitar extensiones no soportadas.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Swapchain Metal, MSAA adaptativo y seguridad en <span lang="en">timestamp queries</span>:</span>
+                    selección segura de <code>composite_alpha</code>, respaldo ordenado de <code>PresentModeKHR</code> y
+                    muestreo MSAA, omisión elegante de consultas de tiempo GPU cuando el controlador reporta
+                    <code>timestamp_valid_bits == 0</code>, y búsqueda multiplataforma de <code>slangc</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Captura de cursor en macOS y <span lang="en">scroll</span> suave en <span lang="en">trackpad</span>:</span>
+                    <code>set_cursor_locked</code> prioriza <code>CursorGrabMode::Locked</code> (soportado por macOS) con
+                    respaldo a <code>Confined</code>, y el selector de hotbar acumula <code>MouseScrollDelta::PixelDelta</code>
+                    (~<code>24 px</code> por slot) para que el <span lang="en">trackpad</span> y Magic Mouse cambien de espacio
+                    con precisión sin saltarse ítems.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Escalado Retina 2× HiDPI y etiquetas <kbd>Cmd</kbd> / <kbd>Option</kbd>:</span>
+                    interfaz <code>egui</code>, mira central y swapchain Vulkan alineados 1:1 con
+                    <code>ScaleFactorChanged</code> en pantallas Retina, junto a nombres claros de teclas modificadoras de macOS
+                    en Controles.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Launcher auto-SDK, <code>Launch_Tessera.command</code>, <code>setup_macos.sh</code> y CI en GitHub Actions:</span>
+                    el Tessera Launcher inyecta automáticamente <code>VULKAN_SDK</code>, <code>DYLD_LIBRARY_PATH</code> y
+                    <code>VK_ICD_FILENAMES</code> (<code>MoltenVK_icd.json</code>) al lanzar el cliente en macOS; añadidos
+                    scripts listos para Finder, guía rápida Apple Silicon en <code>README.md</code> y flujo
+                    <code>.github/workflows/ci.yml</code> validando <code>windows-latest</code> y <code>macos-14</code> (ARM64).
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.4.0-alpha ==================== -->
+        <article class="release-card" id="v0-4-0-alpha" data-version="v0.4.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.4.0-alpha</span>
+                <span class="status-pill">Commit 1457f40</span>
                 <span class="status-pill">Iluminación Real, Bloques Esculpidos &amp; Presets</span>
               </div>
               <h2 class="release-title">Cuevas Realmente Oscuras, Bloques Arquitectónicos, Presets y Audio Orgánico</h2>
@@ -1276,7 +1382,7 @@
             </div>
             <div class="release-meta">
               <time class="release-date" datetime="2026-11-27">27 nov 2026</time>
-              <span>Rama de integración activa</span>
+              <span>Hash <code>1457f40</code> · 50/50 tests</span>
               <span>Devand Engine · Presets + Lighting</span>
             </div>
           </header>

@@ -20,7 +20,7 @@ use devand_physics::controller::CameraMatrices;
 use devand_rhi::{
     ash::vk, compile_slang_to_spirv, create_shader_module, save_swapchain_image_png,
     transition_image_layout, DeviceCapabilities, GpuBuffer, GpuImage, Swapchain, VulkanContext,
-    BLOOM_MIP_COUNT, SCENE_MSAA_SAMPLES,
+    BLOOM_MIP_COUNT,
 };
 use devand_voxel::{ChunkMesh, EmitterLight, VoxelVertex, WoodlandPropMesh, CHUNK_SIZE};
 use glam::{IVec3, Mat4, Vec3, Vec4};
@@ -137,7 +137,7 @@ pub struct TesseraRenderer {
     ctx: VulkanContext,
     swapchain: Swapchain,
     cmd_pool: vk::CommandPool,
-    timestamp_pool: vk::QueryPool,
+    timestamp_pool: Option<vk::QueryPool>,
     desc_pool: vk::DescriptorPool,
     scene_dsl: vk::DescriptorSetLayout,
     scene_layout: vk::PipelineLayout,
@@ -208,13 +208,17 @@ impl TesseraRenderer {
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let cmd_pool = unsafe { ctx.device.create_command_pool(&cmd_pool_info, None)? };
 
-        let timestamp_pool = unsafe {
-            ctx.device.create_query_pool(
-                &vk::QueryPoolCreateInfo::default()
-                    .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count((FRAMES_IN_FLIGHT * 2) as u32),
-                None,
-            )?
+        let timestamp_pool = if ctx.supports_timestamps {
+            Some(unsafe {
+                ctx.device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count((FRAMES_IN_FLIGHT * 2) as u32),
+                    None,
+                )?
+            })
+        } else {
+            None
         };
 
         // Scene descriptor set bindings:
@@ -1197,26 +1201,27 @@ impl TesseraRenderer {
         self.drain_deferred_destroys(completed_serial);
 
         // Read back hardware GPU frame timestamp from the last completed submission of this slot
-        if self.frames[f_idx].has_timestamps && self.ctx.timestamp_period_ns > 0.0 {
-            let mut ts = [0u64; 2];
-            let q_base = (f_idx * 2) as u32;
-            let ok = unsafe {
-                self.ctx.device.get_query_pool_results(
-                    self.timestamp_pool,
-                    q_base,
-                    &mut ts,
-                    vk::QueryResultFlags::TYPE_64,
-                )
-            };
-            if ok.is_ok() && ts[1] >= ts[0] {
-                let gpu_ms =
-                    ((ts[1] - ts[0]) as f64 * self.ctx.timestamp_period_ns as f64 / 1_000_000.0)
-                        as f32;
-                if gpu_ms.is_finite() && gpu_ms < 250.0 {
-                    if self.smoothed_gpu_ms <= 0.001 {
-                        self.smoothed_gpu_ms = gpu_ms;
-                    } else {
-                        self.smoothed_gpu_ms = self.smoothed_gpu_ms * 0.85 + gpu_ms * 0.15;
+        if self.ctx.supports_timestamps && self.frames[f_idx].has_timestamps {
+            if let Some(ts_pool) = self.timestamp_pool {
+                let mut ts = [0u64; 2];
+                let q_base = (f_idx * 2) as u32;
+                let ok = unsafe {
+                    self.ctx.device.get_query_pool_results(
+                        ts_pool,
+                        q_base,
+                        &mut ts,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                };
+                if ok.is_ok() && ts[1] >= ts[0] {
+                    let gpu_ms = ((ts[1] - ts[0]) as f64 * self.ctx.timestamp_period_ns as f64
+                        / 1_000_000.0) as f32;
+                    if gpu_ms.is_finite() && gpu_ms < 250.0 {
+                        if self.smoothed_gpu_ms <= 0.001 {
+                            self.smoothed_gpu_ms = gpu_ms;
+                        } else {
+                            self.smoothed_gpu_ms = self.smoothed_gpu_ms * 0.85 + gpu_ms * 0.15;
+                        }
                     }
                 }
             }
@@ -1438,16 +1443,18 @@ impl TesseraRenderer {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            // Start GPU Frame Timestamp
-            self.ctx
-                .device
-                .cmd_reset_query_pool(cmd, self.timestamp_pool, q_base, 2);
-            self.ctx.device.cmd_write_timestamp(
-                cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                self.timestamp_pool,
-                q_base,
-            );
+            // Start GPU Frame Timestamp (skipped gracefully when GPU reports 0 timestamp bits)
+            if let Some(ts_pool) = self.timestamp_pool {
+                self.ctx
+                    .device
+                    .cmd_reset_query_pool(cmd, ts_pool, q_base, 2);
+                self.ctx.device.cmd_write_timestamp(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    ts_pool,
+                    q_base,
+                );
+            }
 
             // =========================================================================
             // PASS 1A & 1B: Quality-Tiered Directional Sun Shadow Maps (Tight Ortho Culled!)
@@ -1640,19 +1647,32 @@ impl TesseraRenderer {
                 vk::ImageAspectFlags::COLOR,
             );
 
-            let hdr_color_att = [vk::RenderingAttachmentInfo::default()
-                .image_view(self.swapchain.msaa_hdr_color.view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .resolve_mode(vk::ResolveModeFlags::AVERAGE)
-                .resolve_image_view(self.swapchain.hdr_resolved.view)
-                .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .clear_value(vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: [0.02, 0.03, 0.06, 1.0],
-                    },
-                })];
+            let hdr_color_att = if self.swapchain.msaa_samples != vk::SampleCountFlags::TYPE_1 {
+                [vk::RenderingAttachmentInfo::default()
+                    .image_view(self.swapchain.msaa_hdr_color.view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                    .resolve_image_view(self.swapchain.hdr_resolved.view)
+                    .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: [0.02, 0.03, 0.06, 1.0],
+                        },
+                    })]
+            } else {
+                [vk::RenderingAttachmentInfo::default()
+                    .image_view(self.swapchain.hdr_resolved.view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: [0.02, 0.03, 0.06, 1.0],
+                        },
+                    })]
+            };
             let depth_att = vk::RenderingAttachmentInfo::default()
                 .image_view(self.swapchain.msaa_depth.view)
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
@@ -2278,12 +2298,14 @@ impl TesseraRenderer {
             );
 
             // End GPU Frame Timestamp
-            self.ctx.device.cmd_write_timestamp(
-                cmd,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                self.timestamp_pool,
-                q_base + 1,
-            );
+            if let Some(ts_pool) = self.timestamp_pool {
+                self.ctx.device.cmd_write_timestamp(
+                    cmd,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    ts_pool,
+                    q_base + 1,
+                );
+            }
 
             self.ctx.device.end_command_buffer(cmd)?;
 
@@ -2340,7 +2362,7 @@ impl TesseraRenderer {
             }
         }
 
-        self.frames[f_idx].has_timestamps = true;
+        self.frames[f_idx].has_timestamps = self.ctx.supports_timestamps;
 
         self.egui_pass
             .free_textures(&self.ctx, &input.egui_textures_delta.free);
@@ -2428,9 +2450,9 @@ impl TesseraRenderer {
             self.ctx
                 .device
                 .destroy_descriptor_pool(self.desc_pool, None);
-            self.ctx
-                .device
-                .destroy_query_pool(self.timestamp_pool, None);
+            if let Some(ts_pool) = self.timestamp_pool {
+                self.ctx.device.destroy_query_pool(ts_pool, None);
+            }
             self.ctx.device.destroy_command_pool(self.cmd_pool, None);
         }
         self.ctx.destroy();
@@ -2474,7 +2496,7 @@ fn create_sky_pipeline(
         .cull_mode(vk::CullModeFlags::NONE)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(SCENE_MSAA_SAMPLES);
+        .rasterization_samples(ctx.scene_msaa_samples);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(false)
         .depth_write_enable(false);
@@ -2668,7 +2690,7 @@ fn create_voxel_and_cutout_pipelines(
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     let msaa_opaque = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(SCENE_MSAA_SAMPLES);
+        .rasterization_samples(ctx.scene_msaa_samples);
     let mut rendering1 = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&color_formats)
         .depth_attachment_format(vk::Format::D32_SFLOAT);
@@ -2691,8 +2713,8 @@ fn create_voxel_and_cutout_pipelines(
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     let msaa_cutout = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(SCENE_MSAA_SAMPLES)
-        .alpha_to_coverage_enable(true);
+        .rasterization_samples(ctx.scene_msaa_samples)
+        .alpha_to_coverage_enable(ctx.scene_msaa_samples != vk::SampleCountFlags::TYPE_1);
     let mut rendering2 = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&color_formats)
         .depth_attachment_format(vk::Format::D32_SFLOAT);
@@ -2757,7 +2779,7 @@ fn create_water_pipeline(
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(SCENE_MSAA_SAMPLES);
+        .rasterization_samples(ctx.scene_msaa_samples);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
@@ -2864,7 +2886,7 @@ fn create_cloud_pipeline(
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(SCENE_MSAA_SAMPLES);
+        .rasterization_samples(ctx.scene_msaa_samples);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(true)
@@ -2945,7 +2967,7 @@ fn create_particles_pipeline(
         .cull_mode(vk::CullModeFlags::NONE)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(SCENE_MSAA_SAMPLES);
+        .rasterization_samples(ctx.scene_msaa_samples);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
@@ -3046,7 +3068,7 @@ fn create_line_pipeline(
         .cull_mode(vk::CullModeFlags::NONE)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(SCENE_MSAA_SAMPLES);
+        .rasterization_samples(ctx.scene_msaa_samples);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
@@ -3153,7 +3175,7 @@ fn create_avatar_pipeline(
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(SCENE_MSAA_SAMPLES);
+        .rasterization_samples(ctx.scene_msaa_samples);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(true)

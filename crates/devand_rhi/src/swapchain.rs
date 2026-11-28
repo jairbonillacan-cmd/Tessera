@@ -6,6 +6,40 @@ use ash::vk;
 pub const SCENE_MSAA_SAMPLES: vk::SampleCountFlags = vk::SampleCountFlags::TYPE_4;
 pub const BLOOM_MIP_COUNT: usize = 5;
 
+/// Picks `OPAQUE` when supported, otherwise falls back to the first supported composite alpha
+/// flag advertised by the surface (critical for macOS Metal / MoltenVK `CAMetalLayer` surfaces!).
+pub fn choose_composite_alpha(
+    supported: vk::CompositeAlphaFlagsKHR,
+) -> vk::CompositeAlphaFlagsKHR {
+    for candidate in [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+    ] {
+        if supported.contains(candidate) {
+            return candidate;
+        }
+    }
+    vk::CompositeAlphaFlagsKHR::OPAQUE
+}
+
+/// Picks the best supported Vulkan present mode (`FIFO` when VSync is on; `IMMEDIATE` -> `MAILBOX` -> `FIFO` when off).
+pub fn choose_present_mode(
+    present_modes: &[vk::PresentModeKHR],
+    vsync: bool,
+) -> (vk::PresentModeKHR, &'static str) {
+    if vsync {
+        (vk::PresentModeKHR::FIFO, "FIFO (VSync)")
+    } else if present_modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+        (vk::PresentModeKHR::IMMEDIATE, "IMMEDIATE (Unlocked)")
+    } else if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+        (vk::PresentModeKHR::MAILBOX, "MAILBOX (Triple-Buf)")
+    } else {
+        (vk::PresentModeKHR::FIFO, "FIFO")
+    }
+}
+
 pub struct Swapchain {
     pub loader: ash::khr::swapchain::Device,
     pub handle: vk::SwapchainKHR,
@@ -13,9 +47,11 @@ pub struct Swapchain {
     pub extent: vk::Extent2D,
     pub images: Vec<vk::Image>,
     pub image_views: Vec<vk::ImageView>,
-    /// 4x MSAA HDR (`R16G16B16A16_SFLOAT`) main scene color buffer.
+    /// Active MSAA sample count for main scene targets (4x on M1/Windows, clean 2x/1x fallback).
+    pub msaa_samples: vk::SampleCountFlags,
+    /// MSAA HDR (`R16G16B16A16_SFLOAT`) main scene color buffer.
     pub msaa_hdr_color: GpuImage,
-    /// 4x MSAA depth buffer for main scene.
+    /// MSAA depth buffer for main scene.
     pub msaa_depth: GpuImage,
     /// 1x Resolved HDR (`R16G16B16A16_SFLOAT`) scene color texture fed into Bloom & AgX Post-Process.
     pub hdr_resolved: GpuImage,
@@ -54,17 +90,17 @@ impl Swapchain {
                 f.format == vk::Format::B8G8R8A8_SRGB
                     && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
             })
+            .or_else(|| {
+                formats.iter().copied().find(|f| {
+                    f.format == vk::Format::R8G8B8A8_SRGB
+                        && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                })
+            })
             .unwrap_or(formats[0]);
 
-        let (present_mode, present_mode_label) = if vsync {
-            (vk::PresentModeKHR::FIFO, "FIFO (VSync)")
-        } else if present_modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
-            (vk::PresentModeKHR::IMMEDIATE, "IMMEDIATE (Unlocked)")
-        } else if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
-            (vk::PresentModeKHR::MAILBOX, "MAILBOX (Triple-Buf)")
-        } else {
-            (vk::PresentModeKHR::FIFO, "FIFO")
-        };
+        let (present_mode, present_mode_label) = choose_present_mode(&present_modes, vsync);
+        let composite_alpha = choose_composite_alpha(caps.supported_composite_alpha);
+        let msaa_samples = ctx.scene_msaa_samples;
 
         let extent = if caps.current_extent.width != u32::MAX {
             if caps.current_extent.width == 0 || caps.current_extent.height == 0 {
@@ -109,7 +145,7 @@ impl Swapchain {
             .image_usage(usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
-            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .composite_alpha(composite_alpha)
             .present_mode(present_mode)
             .clipped(true)
             .old_swapchain(old_swapchain);
@@ -138,7 +174,7 @@ impl Swapchain {
             ctx,
             extent.width,
             extent.height,
-            SCENE_MSAA_SAMPLES,
+            msaa_samples,
             false,
             "scene_msaa_hdr",
         )?;
@@ -146,7 +182,7 @@ impl Swapchain {
             ctx,
             extent.width,
             extent.height,
-            SCENE_MSAA_SAMPLES,
+            msaa_samples,
             false,
             "scene_msaa_depth",
         )?;
@@ -219,6 +255,7 @@ impl Swapchain {
             extent,
             images,
             image_views,
+            msaa_samples,
             msaa_hdr_color,
             msaa_depth,
             hdr_resolved,
@@ -241,5 +278,49 @@ impl Swapchain {
             }
             self.loader.destroy_swapchain(self.handle, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_alpha_and_present_mode_fallbacks_are_portable() {
+        assert_eq!(
+            choose_composite_alpha(
+                vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED
+            ),
+            vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
+        assert_eq!(
+            choose_composite_alpha(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED),
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED
+        );
+        assert_eq!(
+            choose_composite_alpha(vk::CompositeAlphaFlagsKHR::INHERIT),
+            vk::CompositeAlphaFlagsKHR::INHERIT
+        );
+
+        assert_eq!(
+            choose_present_mode(
+                &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE],
+                true
+            )
+            .0,
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(
+            choose_present_mode(
+                &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX],
+                false
+            )
+            .0,
+            vk::PresentModeKHR::MAILBOX
+        );
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::FIFO], false).0,
+            vk::PresentModeKHR::FIFO
+        );
     }
 }

@@ -140,6 +140,8 @@ pub fn keycode_to_str(code: KeyCode) -> Option<&'static str> {
         KeyCode::ControlRight => "ControlRight",
         KeyCode::AltLeft => "AltLeft",
         KeyCode::AltRight => "AltRight",
+        KeyCode::SuperLeft => "SuperLeft",
+        KeyCode::SuperRight => "SuperRight",
         KeyCode::Tab => "Tab",
         KeyCode::Enter => "Enter",
         KeyCode::Backspace => "Backspace",
@@ -208,6 +210,8 @@ pub fn str_to_keycode(s: &str) -> Option<KeyCode> {
         "ControlRight" => KeyCode::ControlRight,
         "AltLeft" => KeyCode::AltLeft,
         "AltRight" => KeyCode::AltRight,
+        "SuperLeft" => KeyCode::SuperLeft,
+        "SuperRight" => KeyCode::SuperRight,
         "Tab" => KeyCode::Tab,
         "Enter" => KeyCode::Enter,
         "Backspace" => KeyCode::Backspace,
@@ -232,6 +236,10 @@ pub fn str_to_keycode(s: &str) -> Option<KeyCode> {
 }
 
 pub fn pretty_key_name(canonical: &str) -> String {
+    pretty_key_name_for_platform(canonical, cfg!(target_os = "macos"))
+}
+
+pub fn pretty_key_name_for_platform(canonical: &str, is_macos: bool) -> String {
     if let Some(letter) = canonical.strip_prefix("Key") {
         return letter.to_string();
     }
@@ -243,12 +251,35 @@ pub fn pretty_key_name(canonical: &str) -> String {
         "ShiftRight" => "R-Shift".to_string(),
         "ControlLeft" => "L-Ctrl".to_string(),
         "ControlRight" => "R-Ctrl".to_string(),
-        "AltLeft" => "L-Alt".to_string(),
-        "AltRight" => "R-Alt".to_string(),
+        "AltLeft" => if is_macos { "L-Option" } else { "L-Alt" }.to_string(),
+        "AltRight" => if is_macos { "R-Option" } else { "R-Alt" }.to_string(),
+        "SuperLeft" => if is_macos { "L-Cmd" } else { "L-Super" }.to_string(),
+        "SuperRight" => if is_macos { "R-Cmd" } else { "R-Super" }.to_string(),
         "ArrowUp" => "Up".to_string(),
         "ArrowDown" => "Down".to_string(),
         "ArrowLeft" => "Left".to_string(),
         "ArrowRight" => "Right".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn super_and_alt_modifiers_roundtrip_and_format_for_macos_and_desktop() {
+        assert_eq!(keycode_to_str(KeyCode::SuperLeft), Some("SuperLeft"));
+        assert_eq!(keycode_to_str(KeyCode::SuperRight), Some("SuperRight"));
+        assert_eq!(str_to_keycode("SuperLeft"), Some(KeyCode::SuperLeft));
+        assert_eq!(str_to_keycode("SuperRight"), Some(KeyCode::SuperRight));
+
+        assert_eq!(pretty_key_name_for_platform("SuperLeft", true), "L-Cmd");
+        assert_eq!(pretty_key_name_for_platform("SuperRight", true), "R-Cmd");
+        assert_eq!(pretty_key_name_for_platform("AltLeft", true), "L-Option");
+        assert_eq!(pretty_key_name_for_platform("AltRight", true), "R-Option");
+
+        assert_eq!(pretty_key_name_for_platform("SuperLeft", false), "L-Super");
+        assert_eq!(pretty_key_name_for_platform("AltLeft", false), "L-Alt");
     }
 }

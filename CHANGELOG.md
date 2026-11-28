@@ -5,7 +5,22 @@ Para explorar esta bitácora de forma visual con filtros por categoría y búsqu
 
 ---
 
-## [v0.4.0-alpha] — 2026-11-27 *(En integración actual · Iluminación Real, Bloques Esculpidos & Presets)*
+## [v0.4.1-alpha] — 2026-11-28 *(En integración actual · macOS Apple Silicon M1 & CI)*
+
+### Motor & Gráficos (MoltenVK / Apple Silicon)
+- **Portabilidad Vulkan / MoltenVK (`devand_rhi` & `devand_render`)**: carga automática de `libvulkan.1.dylib` en macOS (`$VULKAN_SDK`, `~/VulkanSDK/*/macOS`, `/usr/local`, `/opt/homebrew`), soporte para `VK_KHR_portability_enumeration` y `VK_KHR_portability_subset`, consulta dinámica de features Vulkan 1.2/1.3, seguridad en *timestamp queries* y MSAA adaptativo, y detección multiplataforma de `slangc`.
+
+### Físicas, Entrada & Pantalla Retina
+- **Ergonomía nativa en macOS**: captura de cursor priorizando `CursorGrabMode::Locked`, acumulador suave de `PixelDelta` (~`24 px`/slot) para *trackpad* y Magic Mouse, escalado Retina `2×` HiDPI 1:1 y etiquetas legibles para `Cmd` y `Option`.
+
+### Launcher, Scripts Nativos & CI
+- **Launcher multiplataforma (`tessera_launcher`)**: inyección automática de `VULKAN_SDK`, `DYLD_LIBRARY_PATH` y `VK_ICD_FILENAMES` (`MoltenVK_icd.json`) al ejecutar `tessera_client` en macOS, además de apertura nativa de `docs/changelog.html` (`open` / `xdg-open` / `cmd /C start`).
+- **Scripts de macOS Apple Silicon**: añadidos `scripts/setup_macos.sh` (verificación de entorno, compilación de los 11 shaders Slang, tests y compilación) y `Launch_Tessera.command` (doble clic directo desde Finder), junto con la guía rápida en `README.md`.
+- **GitHub Actions CI (`.github/workflows/ci.yml`)**: verificación y pruebas automatizadas del workspace en matriz `windows-latest` + `macos-14` (Apple Silicon ARM64).
+
+---
+
+## [v0.4.0-alpha] — 2026-11-27 (`1457f40`) *(Iluminación Real, Bloques Esculpidos & Presets)*
 
 ### Motor & Gráficos
 - **Corrección de fugas de luz subterráneas y oscuridad real en cuevas**: los chunks subterráneos sin cargar por debajo de la superficie se tratan como roca opaca en `LocalSkyField`, haciendo que cuevas cerradas como `Y = -287` queden totalmente oscuras (`sky_light = 0.0`); el objeto en mano también se atenúa bajo tierra junto con mejoras generales de iluminación y selección *wireframe*.

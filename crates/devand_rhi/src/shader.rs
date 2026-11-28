@@ -1,46 +1,91 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use ash::vk;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::info;
 
-/// Locates `slangc` automatically across environment variables, LunarG Vulkan SDK installs,
-/// workspace `tools/`, and `PATH`.
+/// Platform-appropriate `slangc` executable filename.
+pub const fn slangc_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "slangc.exe"
+    } else {
+        "slangc"
+    }
+}
+
+/// Scans a VulkanSDK root directory (`C:\VulkanSDK` or `$HOME/VulkanSDK`) and returns the
+/// newest version directory containing `rel_subpath` (e.g. `["Bin", "slangc.exe"]` or
+/// `["macOS", "bin", "slangc"]`).
+pub fn find_newest_in_sdk_root(sdk_root: &Path, rel_subpath: &[&str]) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(sdk_root).ok()?;
+    let mut versions: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| {
+            let mut p = e.path();
+            for part in rel_subpath {
+                p.push(part);
+            }
+            p
+        })
+        .filter(|p| p.is_file())
+        .collect();
+    versions.sort();
+    versions.pop()
+}
+
+/// Locates `slangc` automatically across workspace `tools/`, `$VULKAN_SDK`, macOS & Windows
+/// LunarG Vulkan SDK installs, Homebrew/system prefixes, and `PATH`.
 pub fn find_slangc(workspace_root: &Path) -> Option<PathBuf> {
-    // 1. Workspace portable tool folder
+    let exe_name = slangc_exe_name();
+
+    // 1. Workspace portable tool folder (`tools/slang/bin/<exe>`)
     let local_slang = workspace_root
         .join("tools")
         .join("slang")
         .join("bin")
-        .join("slangc.exe");
+        .join(exe_name);
     if local_slang.is_file() {
         return Some(local_slang);
     }
 
-    // 2. VULKAN_SDK environment variable
+    // 2. VULKAN_SDK environment variable (`Bin/<exe>` on Windows, `bin/<exe>` on macOS/Linux)
     if let Ok(sdk) = std::env::var("VULKAN_SDK") {
-        let p = PathBuf::from(sdk).join("Bin").join("slangc.exe");
-        if p.is_file() {
-            return Some(p);
+        let sdk_path = PathBuf::from(sdk);
+        for sub in ["Bin", "bin"] {
+            let candidate = sdk_path.join(sub).join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
 
-    // 3. Scan C:\VulkanSDK\* (works immediately after installing SDK without restarting shell)
-    let sdk_root = Path::new(r"C:\VulkanSDK");
-    if let Ok(entries) = std::fs::read_dir(sdk_root) {
-        let mut versions: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path().join("Bin").join("slangc.exe"))
-            .filter(|p| p.is_file())
-            .collect();
-        versions.sort();
-        if let Some(latest) = versions.pop() {
+    // 3. Platform-specific LunarG Vulkan SDK & package manager locations
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let sdk_root = PathBuf::from(home).join("VulkanSDK");
+            if let Some(latest) = find_newest_in_sdk_root(&sdk_root, &["macOS", "bin", "slangc"]) {
+                return Some(latest);
+            }
+        }
+        for fixed in ["/usr/local/bin/slangc", "/opt/homebrew/bin/slangc"] {
+            let p = Path::new(fixed);
+            if p.is_file() {
+                return Some(p.to_path_buf());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(latest) =
+            find_newest_in_sdk_root(Path::new(r"C:\VulkanSDK"), &["Bin", "slangc.exe"])
+        {
             return Some(latest);
         }
     }
 
     // 4. System PATH fallback
-    let exe_name = if cfg!(windows) { "slangc.exe" } else { "slangc" };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe_name);
@@ -130,4 +175,25 @@ pub fn compile_slang_to_spirv(
 pub fn create_shader_module(device: &ash::Device, words: &[u32]) -> Result<vk::ShaderModule> {
     let info = vk::ShaderModuleCreateInfo::default().code(words);
     Ok(unsafe { device.create_shader_module(&info, None)? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slangc_platform_exe_and_sdk_scanner_work_cleanly() {
+        if cfg!(windows) {
+            assert_eq!(slangc_exe_name(), "slangc.exe");
+        } else {
+            assert_eq!(slangc_exe_name(), "slangc");
+        }
+
+        // Verify find_newest_in_sdk_root handles missing directories gracefully
+        let missing = Path::new("__tessera_nonexistent_sdk_dir__");
+        assert!(find_newest_in_sdk_root(missing, &["macOS", "bin", "slangc"]).is_none());
+
+        // Verify find_slangc runs cleanly with zero panics on arbitrary workspace root
+        let _ = find_slangc(missing);
+    }
 }

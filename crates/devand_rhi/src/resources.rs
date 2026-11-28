@@ -188,9 +188,21 @@ impl GpuImage {
         let view = unsafe { ctx.device.create_image_view(&view_info, None)? };
 
         let sampler = if sampled {
+            let fmt_props = unsafe {
+                ctx.instance
+                    .get_physical_device_format_properties(ctx.physical_device, format)
+            };
+            let filter = if fmt_props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+            {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            };
             let sampler_info = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
+                .mag_filter(filter)
+                .min_filter(filter)
                 .compare_enable(false)
                 .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
                 .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
@@ -503,8 +515,12 @@ impl GpuImage {
             .mag_filter(vk::Filter::NEAREST) // Crisp pixel-art up close
             .min_filter(vk::Filter::LINEAR) // Zero shimmer at grazing angles & distance
             .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-            .anisotropy_enable(true)
-            .max_anisotropy(16.0)
+            .anisotropy_enable(ctx.supports_anisotropy)
+            .max_anisotropy(if ctx.supports_anisotropy {
+                16.0f32.min(ctx.max_sampler_anisotropy)
+            } else {
+                1.0
+            })
             .min_lod(0.0)
             .max_lod(mip_levels as f32)
             .mip_lod_bias(-0.25)

@@ -39,6 +39,30 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 const RMB_PLACE_REPEAT_SECS: f32 = 0.18;
 const LMB_BREAK_REPEAT_SECS: f32 = 0.24;
+const TRACKPAD_SCROLL_STEP_PX: f32 = 24.0;
+
+/// Accumulates smooth continuous pixel-scroll deltas (macOS trackpad / Magic Mouse)
+/// and returns signed discrete hotbar steps (`+1` per `24 px` upward, `-1` per `24 px` downward).
+/// Reversing direction clears opposite-sign fractional residue immediately for crisp responsiveness.
+fn consume_pixel_scroll(accum: &mut f32, delta_px: f32) -> i32 {
+    if !delta_px.is_finite() || delta_px == 0.0 {
+        return 0;
+    }
+    if (*accum > 0.0 && delta_px < 0.0) || (*accum < 0.0 && delta_px > 0.0) {
+        *accum = 0.0;
+    }
+    *accum += delta_px;
+    let mut steps = 0;
+    while *accum >= TRACKPAD_SCROLL_STEP_PX {
+        *accum -= TRACKPAD_SCROLL_STEP_PX;
+        steps += 1;
+    }
+    while *accum <= -TRACKPAD_SCROLL_STEP_PX {
+        *accum += TRACKPAD_SCROLL_STEP_PX;
+        steps -= 1;
+    }
+    steps
+}
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -178,6 +202,7 @@ fn main() -> anyhow::Result<()> {
         paused_alpha: 0.0,
         keys_down: HashSet::new(),
         mouse_delta: (0.0, 0.0),
+        scroll_pixel_accum: 0.0,
         rmb_held: false,
         rmb_repeat_timer: 0.0,
         lmb_held: false,
@@ -218,6 +243,8 @@ struct TesseraApp {
     paused_alpha: f32,
     keys_down: HashSet<KeyCode>,
     mouse_delta: (f32, f32),
+    /// Smooth pixel-scroll accumulator for macOS trackpads / Magic Mouse (`24 logical px` per hotbar slot).
+    scroll_pixel_accum: f32,
     rmb_held: bool,
     rmb_repeat_timer: f32,
     lmb_held: bool,
@@ -233,19 +260,22 @@ struct TesseraApp {
 
 impl TesseraApp {
     fn set_cursor_locked(&mut self, locked: bool) {
-        self.cursor_locked = locked;
         if let Some(win) = &self.window {
             if locked {
+                // Try `Locked` first (required on macOS where `Confined` is unsupported),
+                // falling back cleanly to `Confined` on platforms where `Locked` is unavailable.
                 let res = win
                     .set_cursor_grab(CursorGrabMode::Locked)
                     .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined));
-                if res.is_ok() {
-                    win.set_cursor_visible(false);
-                }
+                self.cursor_locked = res.is_ok();
+                win.set_cursor_visible(!self.cursor_locked);
             } else {
+                self.cursor_locked = false;
                 let _ = win.set_cursor_grab(CursorGrabMode::None);
                 win.set_cursor_visible(true);
             }
+        } else {
+            self.cursor_locked = false;
         }
     }
 
@@ -356,6 +386,7 @@ impl TesseraApp {
         self.rmb_repeat_timer = 0.0;
         self.lmb_held = false;
         self.lmb_repeat_timer = 0.0;
+        self.scroll_pixel_accum = 0.0;
     }
 
     fn enter_pause(&mut self) {
@@ -782,7 +813,12 @@ impl TesseraApp {
         };
 
         let mut raw_input = egui_winit.take_egui_input(&window);
-        let ppp = window.scale_factor() as f32;
+        let ppp = (window.scale_factor() as f32).max(0.5);
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
         raw_input.screen_rect = Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
             egui::vec2(swap_w.max(1) as f32 / ppp, swap_h.max(1) as f32 / ppp),
@@ -1125,6 +1161,15 @@ impl ApplicationHandler for TesseraApp {
                     r.request_resize(size.width, size.height);
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                // Keep macOS Retina 2x <-> 1x monitor moves crisp and 1:1 with Vulkan physical backing pixels.
+                self.egui_ctx
+                    .set_pixels_per_point((scale_factor as f32).max(0.5));
+                if let (Some(win), Some(r)) = (&self.window, &mut self.renderer) {
+                    let phys = win.inner_size();
+                    r.request_resize(phys.width, phys.height);
+                }
+            }
             WindowEvent::Focused(false) => {
                 self.clear_mouse_buttons();
                 if self.ui_state.screen == ScreenState::Playing {
@@ -1373,16 +1418,30 @@ impl ApplicationHandler for TesseraApp {
                     && !self.inventory.open
                     && !consumed_by_ui =>
             {
-                let scroll = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 32.0,
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        self.scroll_pixel_accum = 0.0;
+                        if y > 0.1 {
+                            1
+                        } else if y < -0.1 {
+                            -1
+                        } else {
+                            0
+                        }
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        let scale = self
+                            .window
+                            .as_ref()
+                            .map(|w| w.scale_factor().max(1.0) as f32)
+                            .unwrap_or(1.0);
+                        consume_pixel_scroll(&mut self.scroll_pixel_accum, pos.y as f32 / scale)
+                    }
                 };
-                if scroll > 0.1 {
+                if steps != 0 {
+                    let count = HOTBAR_SIZE as i32;
                     self.sim.selected_slot =
-                        (self.sim.selected_slot + HOTBAR_SIZE - 1) % HOTBAR_SIZE;
-                    self.audio.play_hotbar_tick();
-                } else if scroll < -0.1 {
-                    self.sim.selected_slot = (self.sim.selected_slot + 1) % HOTBAR_SIZE;
+                        (self.sim.selected_slot as i32 - steps).rem_euclid(count) as usize;
                     self.audio.play_hotbar_tick();
                 }
             }
@@ -1500,5 +1559,29 @@ mod tests {
                 first_cam.view_proj.to_cols_array()
             );
         }
+    }
+
+    #[test]
+    fn trackpad_pixel_scroll_accumulator_steps_cleanly_at_24px_threshold() {
+        let mut accum = 0.0_f32;
+
+        // Small macOS trackpad sub-step gestures must NOT over-step
+        assert_eq!(consume_pixel_scroll(&mut accum, 6.0), 0);
+        assert_eq!(consume_pixel_scroll(&mut accum, 10.0), 0);
+        assert_eq!(consume_pixel_scroll(&mut accum, 7.5), 0); // 23.5 px total
+
+        // Crossing 24.0 px triggers exactly 1 slot step with remainder preserved
+        assert_eq!(consume_pixel_scroll(&mut accum, 2.0), 1); // 25.5 -> 1.5 remainder
+        assert!((accum - 1.5).abs() < 1e-4);
+
+        // Reversing direction clears positive residue immediately before accumulating downward
+        assert_eq!(consume_pixel_scroll(&mut accum, -12.0), 0);
+        assert!((accum + 12.0).abs() < 1e-4);
+        assert_eq!(consume_pixel_scroll(&mut accum, -12.0), -1); // exactly -24.0 px
+        assert!(accum.abs() < 1e-4);
+
+        // Larger flick steps proportionally
+        assert_eq!(consume_pixel_scroll(&mut accum, 50.0), 2);
+        assert!((accum - 2.0).abs() < 1e-4);
     }
 }

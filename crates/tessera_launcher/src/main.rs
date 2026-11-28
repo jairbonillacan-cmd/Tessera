@@ -59,11 +59,35 @@ struct ChangelogRelease {
 
 const CHANGELOG_RELEASES: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "v0.4.1-alpha",
+        badge: "En integración · macOS M1 & CI",
+        date: "2026-11-28",
+        headline: "Portabilidad macOS Apple Silicon (M1–M4 / MoltenVK), Scripts Nativos y CI",
+        featured: true,
+        entries: &[
+            ChangelogEntry {
+                category: "MOTOR",
+                title: "Soporte completo Vulkan / MoltenVK en macOS Apple Silicon",
+                detail: "Carga automática de libvulkan.1.dylib, VK_KHR_portability_enumeration/subset, consulta dinámica de features Vulkan 1.2/1.3, timestamps seguros y búsqueda multiplataforma de slangc.",
+            },
+            ChangelogEntry {
+                category: "FÍSICAS",
+                title: "Cursor lock macOS, scroll suave de trackpad y Retina 2× HiDPI",
+                detail: "CursorGrabMode::Locked prioritario en macOS, acumulador PixelDelta (~24 px/slot) para trackpad/Magic Mouse, escala Retina 1:1 y etiquetas Cmd/Option.",
+            },
+            ChangelogEntry {
+                category: "UI",
+                title: "Launcher macOS auto-SDK, Launch_Tessera.command y GitHub Actions CI",
+                detail: "Inyección automática de DYLD_LIBRARY_PATH / VK_ICD_FILENAMES al lanzar el cliente, scripts setup_macos.sh + Launch_Tessera.command y CI en windows-latest + macos-14 (ARM64).",
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "v0.4.0-alpha",
-        badge: "En integración · Lighting & Presets",
+        badge: "Commit 1457f40",
         date: "2026-11-27",
         headline: "Cuevas Oscuras Reales, Bloques Esculpidos, Presets Gráficos y Audio Orgánico",
-        featured: true,
+        featured: false,
         entries: &[
             ChangelogEntry {
                 category: "MOTOR",
@@ -546,13 +570,18 @@ impl LauncherApp {
             args.join(" ")
         ));
 
-        match Command::new(&client_exe)
-            .args(&args)
+        let mut cmd = Command::new(&client_exe);
+        cmd.args(&args)
             .current_dir(&self.paths.root_dir)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "macos")]
+        if let Some(sdk_info) = configure_macos_vulkan_env(&mut cmd) {
+            self.log(format!("[Vulkan/macOS] {sdk_info}"));
+        }
+
+        match cmd.spawn() {
             Ok(mut child) => {
                 self.status_banner = format!("Running {GAME_NAME}...");
                 if let Ok(mut g) = self.logs.lock() {
@@ -1854,5 +1883,121 @@ fn danger_btn_style() -> button::Style {
             radius: 2.0.into(),
         },
         ..Default::default()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn detect_macos_vulkan_sdk_in(
+    env_sdk: Option<&str>,
+    home_dir: Option<&Path>,
+    system_prefixes: &[&Path],
+) -> Option<PathBuf> {
+    let has_vulkan_files = |root: &Path| {
+        root.join("lib/libvulkan.1.dylib").is_file()
+            || root
+                .join("share/vulkan/icd.d/MoltenVK_icd.json")
+                .is_file()
+    };
+
+    if let Some(sdk) = env_sdk.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(sdk);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+
+    if let Some(home) = home_dir {
+        let sdk_parent = home.join("VulkanSDK");
+        if let Ok(entries) = std::fs::read_dir(&sdk_parent) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("macOS"))
+                .filter(|p| p.is_dir() && has_vulkan_files(p))
+                .collect();
+            candidates.sort();
+            if let Some(latest) = candidates.pop() {
+                return Some(latest);
+            }
+        }
+    }
+
+    for prefix in system_prefixes {
+        if has_vulkan_files(prefix) {
+            return Some(prefix.to_path_buf());
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_vulkan_env(cmd: &mut Command) -> Option<String> {
+    let env_sdk = std::env::var("VULKAN_SDK").ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let system_prefixes = [Path::new("/usr/local"), Path::new("/opt/homebrew")];
+    let sdk_root = detect_macos_vulkan_sdk_in(env_sdk.as_deref(), home.as_deref(), &system_prefixes)?;
+
+    if env_sdk.as_deref().map_or(true, |v| v.trim().is_empty()) {
+        cmd.env("VULKAN_SDK", &sdk_root);
+    }
+
+    let mut configured = vec![format!("SDK={}", sdk_root.display())];
+
+    let lib_dir = sdk_root.join("lib");
+    if lib_dir.is_dir() && std::env::var_os("DYLD_LIBRARY_PATH").is_none() {
+        cmd.env("DYLD_LIBRARY_PATH", &lib_dir);
+        configured.push(format!("DYLD_LIBRARY_PATH={}", lib_dir.display()));
+    }
+
+    if std::env::var_os("VK_ICD_FILENAMES").is_none()
+        && std::env::var_os("VK_DRIVER_FILES").is_none()
+    {
+        let icd_candidates = [
+            sdk_root.join("share/vulkan/icd.d/MoltenVK_icd.json"),
+            PathBuf::from("/usr/local/share/vulkan/icd.d/MoltenVK_icd.json"),
+            PathBuf::from("/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json"),
+        ];
+        if let Some(icd) = icd_candidates.into_iter().find(|p| p.is_file()) {
+            cmd.env("VK_ICD_FILENAMES", &icd);
+            configured.push(format!("VK_ICD_FILENAMES={}", icd.display()));
+        }
+    }
+
+    let layers_dir = sdk_root.join("share/vulkan/explicit_layer.d");
+    if layers_dir.is_dir() && std::env::var_os("VK_LAYER_PATH").is_none() {
+        cmd.env("VK_LAYER_PATH", &layers_dir);
+    }
+
+    Some(configured.join(" · "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_vulkan_sdk_detection_prefers_env_then_newest_home_sdk() {
+        let base = std::env::temp_dir().join(format!(
+            "tessera_launcher_macos_sdk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let old_sdk = base.join("VulkanSDK/1.3.290.0/macOS/share/vulkan/icd.d");
+        let new_sdk = base.join("VulkanSDK/1.4.309.0/macOS/share/vulkan/icd.d");
+        std::fs::create_dir_all(&old_sdk).unwrap();
+        std::fs::create_dir_all(&new_sdk).unwrap();
+        std::fs::write(old_sdk.join("MoltenVK_icd.json"), "{}").unwrap();
+        std::fs::write(new_sdk.join("MoltenVK_icd.json"), "{}").unwrap();
+
+        let detected = detect_macos_vulkan_sdk_in(None, Some(&base), &[]);
+        assert_eq!(detected, Some(base.join("VulkanSDK/1.4.309.0/macOS")));
+
+        let env_dir = base.join("custom_sdk");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let env_detected =
+            detect_macos_vulkan_sdk_in(env_dir.to_str(), Some(&base), &[]);
+        assert_eq!(env_detected, Some(env_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
