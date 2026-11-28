@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="217" viewBox="0 0 460 217" role="img" aria-labelledby="title">
+  <title id="title">Motivo modular Tessera</title>
+<g fill="none" stroke="#35594F" stroke-width="2">
+  <polyline points="1,70 76,70 97,49 191,49 215,25 351,25 389,63 459,63"/>
+  <polyline points="1,100 119,100 143,76 215,76 244,47 333,47 379,93 459,93"/>
+  <polyline points="1,159 74,159 105,128 246,128 269,151 328,151 365,114 459,114"/>
+  <polyline points="1,192 93,192 126,159 214,159 246,191 342,191 394,139 459,139"/>
+</g>
+<g fill="#86D9BF">
+  <rect x="140" y="73" width="6" height="6" rx="0"/>
+  <rect x="266" y="148" width="6" height="6" rx="0"/>
+  <rect x="391" y="136" width="6" height="6" rx="0"/>
+</g>
+
+</svg>

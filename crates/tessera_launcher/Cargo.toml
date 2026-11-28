@@ -1,0 +1,9 @@
+[package]
+name = "tessera_launcher"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+devand_core = { workspace = true }
+iced = { workspace = true }

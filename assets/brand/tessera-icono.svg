@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">Icono de Tessera</title>
+  <rect width="96" height="96" rx="19" fill="#1B2521"/>
+  <rect x="1" y="1" width="94" height="94" rx="18" fill="none" stroke="#46554A" stroke-width="2"/>
+  <g transform="translate(9.6 9.6) scale(0.8)">
+    <path fill="#FFBC68" d="M6 12L44 12L44 33L35 42L14 42L6 34Z"/>
+    <path fill="#FFBC68" d="M52 12L90 12L90 34L82 42L61 42L52 33Z"/>
+    <path fill="#FFBC68" d="M48 42L61 55L61 75L52 84L44 84L35 75L35 55Z"/>
+  </g>
+</svg>

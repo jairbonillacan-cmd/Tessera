@@ -1,0 +1,133 @@
+use bytemuck::{Pod, Zeroable};
+use devand_voxel::EmitterLight;
+use glam::{Mat4, Vec3, Vec4};
+
+pub const MAX_POINT_LIGHTS: usize = 64;
+pub const SHADOW_MAP_SIZE: u32 = 2048;
+pub const SHADOW_NEAR_RADIUS: f32 = 34.0;
+pub const SHADOW_FAR_RADIUS: f32 = 148.0;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct PointLightGpu {
+    pub pos_radius: [f32; 4],
+    pub color_intensity: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct FrameUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub light_view_proj_near: [[f32; 4]; 4],
+    pub light_view_proj_far: [[f32; 4]; 4],
+    pub camera_pos: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub sky_zenith: [f32; 4],
+    pub sky_horizon: [f32; 4],
+    pub params: [f32; 4],
+    pub cloud_params: [f32; 4],
+    pub post_params: [f32; 4],
+    pub lights: [PointLightGpu; MAX_POINT_LIGHTS],
+}
+
+impl Default for FrameUniforms {
+    fn default() -> Self {
+        Self {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            light_view_proj_near: Mat4::IDENTITY.to_cols_array_2d(),
+            light_view_proj_far: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [0.0; 4],
+            sun_dir: [0.4, 0.7, 0.5, 2.2],
+            sky_zenith: [0.12, 0.30, 0.65, 90.0],
+            sky_horizon: [0.58, 0.75, 0.92, 240.0],
+            params: [0.0, 0.88, 0.85, 1.05],
+            cloud_params: [74.0, 1.6, 0.68, 32.0],
+            post_params: [0.42, 0.45, 0.5, 0.0],
+            lights: [PointLightGpu::zeroed(); MAX_POINT_LIGHTS],
+        }
+    }
+}
+
+/// Computes physically-inspired sun vector & twilight/daylight sky colors from elevation & azimuth.
+pub fn eval_sun_atmosphere(elevation_deg: f32, azimuth_deg: f32) -> (Vec3, f32, Vec3, Vec3) {
+    let elev = elevation_deg.to_radians();
+    let azim = azimuth_deg.to_radians();
+    let sun_dir = Vec3::new(
+        elev.cos() * azim.cos(),
+        elev.sin(),
+        elev.cos() * azim.sin(),
+    )
+    .normalize();
+
+    let day_t = ((sun_dir.y + 0.08) / 0.45).clamp(0.0, 1.0);
+    let sunset_t = (1.0 - ((sun_dir.y - 0.08).abs() / 0.30).clamp(0.0, 1.0))
+        * ((sun_dir.y + 0.16) / 0.24).clamp(0.0, 1.0);
+
+    let night_zenith = Vec3::new(0.014, 0.024, 0.072);
+    let day_zenith = Vec3::new(0.11, 0.31, 0.72);
+    let zenith = night_zenith.lerp(day_zenith, day_t);
+
+    let night_horizon = Vec3::new(0.038, 0.058, 0.135);
+    let day_horizon = Vec3::new(0.56, 0.74, 0.92);
+    let sunset_horizon = Vec3::new(0.96, 0.54, 0.26);
+    let horizon = night_horizon
+        .lerp(day_horizon, day_t)
+        .lerp(sunset_horizon, sunset_t * 0.78);
+
+    let sun_intensity = 0.25 + 2.45 * day_t;
+    (sun_dir, sun_intensity, zenith, horizon)
+}
+
+/// Builds a texel-snapped orthographic directional shadow cascade centered around `focus_pos`.
+pub fn build_cascade_view_proj(focus_pos: Vec3, sun_dir: Vec3, radius: f32) -> Mat4 {
+    let dir = if sun_dir.y > 0.08 {
+        sun_dir.normalize()
+    } else {
+        Vec3::new(sun_dir.x, 0.14, sun_dir.z).normalize()
+    };
+
+    let depth_dist = (radius * 2.2).max(110.0);
+    let light_pos = focus_pos + dir * depth_dist;
+    let up = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+    let view = Mat4::look_at_rh(light_pos, focus_pos, up);
+
+    let mut proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 1.0, depth_dist * 2.2);
+    proj.y_axis.y *= -1.0;
+
+    let vp = proj * view;
+    let shadow_origin = vp * Vec4::new(0.0, 0.0, 0.0, 1.0);
+    let half_res = (SHADOW_MAP_SIZE as f32) * 0.5;
+    let sx = shadow_origin.x * half_res;
+    let sy = shadow_origin.y * half_res;
+    let snap_x = (sx.round() - sx) / half_res;
+    let snap_y = (sy.round() - sy) / half_res;
+
+    let mut snapped_proj = proj;
+    snapped_proj.w_axis.x += snap_x;
+    snapped_proj.w_axis.y += snap_y;
+    snapped_proj * view
+}
+
+pub fn pack_point_lights(
+    camera_pos: Vec3,
+    emitters: &[EmitterLight],
+    out: &mut [PointLightGpu; MAX_POINT_LIGHTS],
+) -> usize {
+    let mut ranked: Vec<(f32, &EmitterLight)> = emitters
+        .iter()
+        .map(|l| (l.world_pos.distance_squared(camera_pos), l))
+        .filter(|(d2, l)| *d2 < (l.radius + 95.0).powi(2))
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ranked.truncate(MAX_POINT_LIGHTS);
+
+    for (i, (_, l)) in ranked.iter().enumerate() {
+        out[i] = PointLightGpu {
+            pos_radius: [l.world_pos.x, l.world_pos.y, l.world_pos.z, l.radius],
+            color_intensity: [l.color.x, l.color.y, l.color.z, 3.3],
+        };
+    }
+    ranked.len()
+}

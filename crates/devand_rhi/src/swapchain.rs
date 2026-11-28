@@ -1,0 +1,239 @@
+use crate::context::VulkanContext;
+use crate::resources::{transition_image_layout, GpuImage};
+use anyhow::Result;
+use ash::vk;
+
+pub const SCENE_MSAA_SAMPLES: vk::SampleCountFlags = vk::SampleCountFlags::TYPE_4;
+pub const BLOOM_MIP_COUNT: usize = 5;
+
+pub struct Swapchain {
+    pub loader: ash::khr::swapchain::Device,
+    pub handle: vk::SwapchainKHR,
+    pub format: vk::Format,
+    pub extent: vk::Extent2D,
+    pub images: Vec<vk::Image>,
+    pub image_views: Vec<vk::ImageView>,
+    /// 4x MSAA HDR (`R16G16B16A16_SFLOAT`) main scene color buffer.
+    pub msaa_hdr_color: GpuImage,
+    /// 4x MSAA depth buffer for main scene.
+    pub msaa_depth: GpuImage,
+    /// 1x Resolved HDR (`R16G16B16A16_SFLOAT`) scene color texture fed into Bloom & AgX Post-Process.
+    pub hdr_resolved: GpuImage,
+    /// 5-level half-resolution Dual-Kawase HDR Bloom mip chain.
+    pub bloom_mips: Vec<GpuImage>,
+    pub vsync: bool,
+    pub present_mode_label: &'static str,
+}
+
+impl Swapchain {
+    pub fn new(
+        ctx: &VulkanContext,
+        width: u32,
+        height: u32,
+        vsync: bool,
+        old_swapchain: vk::SwapchainKHR,
+    ) -> Result<Self> {
+        let loader = ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device);
+        let caps = unsafe {
+            ctx.surface_loader
+                .get_physical_device_surface_capabilities(ctx.physical_device, ctx.surface)?
+        };
+        let formats = unsafe {
+            ctx.surface_loader
+                .get_physical_device_surface_formats(ctx.physical_device, ctx.surface)?
+        };
+        let present_modes = unsafe {
+            ctx.surface_loader
+                .get_physical_device_surface_present_modes(ctx.physical_device, ctx.surface)?
+        };
+
+        let surface_format = formats
+            .iter()
+            .copied()
+            .find(|f| {
+                f.format == vk::Format::B8G8R8A8_SRGB
+                    && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            })
+            .unwrap_or(formats[0]);
+
+        let (present_mode, present_mode_label) = if vsync {
+            (vk::PresentModeKHR::FIFO, "FIFO (VSync)")
+        } else if present_modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+            (vk::PresentModeKHR::IMMEDIATE, "IMMEDIATE (Unlocked)")
+        } else if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+            (vk::PresentModeKHR::MAILBOX, "MAILBOX (Triple-Buf)")
+        } else {
+            (vk::PresentModeKHR::FIFO, "FIFO")
+        };
+
+        let extent = if caps.current_extent.width != u32::MAX {
+            caps.current_extent
+        } else {
+            vk::Extent2D {
+                width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+            }
+        };
+        let extent = vk::Extent2D {
+            width: extent.width.max(1),
+            height: extent.height.max(1),
+        };
+
+        let mut image_count = caps.min_image_count + 1;
+        if caps.max_image_count > 0 && image_count > caps.max_image_count {
+            image_count = caps.max_image_count;
+        }
+
+        // Include TRANSFER_SRC when supported so F2 / --capture can save crisp screenshots directly
+        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        if caps
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
+
+        let create_info = vk::SwapchainCreateInfoKHR::default()
+            .surface(ctx.surface)
+            .min_image_count(image_count)
+            .image_format(surface_format.format)
+            .image_color_space(surface_format.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(usage)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(caps.current_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(present_mode)
+            .clipped(true)
+            .old_swapchain(old_swapchain);
+
+        let handle = unsafe { loader.create_swapchain(&create_info, None)? };
+        let images = unsafe { loader.get_swapchain_images(handle)? };
+
+        let mut image_views = Vec::with_capacity(images.len());
+        for &image in &images {
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(surface_format.format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            image_views.push(unsafe { ctx.device.create_image_view(&view_info, None)? });
+        }
+
+        // True HDR offscreen pipeline targets (R16G16B16A16_SFLOAT)
+        let msaa_hdr_color = GpuImage::new_hdr_target(
+            ctx,
+            extent.width,
+            extent.height,
+            SCENE_MSAA_SAMPLES,
+            false,
+            "scene_msaa_hdr",
+        )?;
+        let msaa_depth = GpuImage::new_depth_msaa(
+            ctx,
+            extent.width,
+            extent.height,
+            SCENE_MSAA_SAMPLES,
+            false,
+            "scene_msaa_depth",
+        )?;
+        let hdr_resolved = GpuImage::new_hdr_target(
+            ctx,
+            extent.width,
+            extent.height,
+            vk::SampleCountFlags::TYPE_1,
+            true,
+            "scene_hdr_resolved",
+        )?;
+
+        let mut bloom_mips = Vec::with_capacity(BLOOM_MIP_COUNT);
+        let mut bw = (extent.width / 2).max(2);
+        let mut bh = (extent.height / 2).max(2);
+        for level in 0..BLOOM_MIP_COUNT {
+            bloom_mips.push(GpuImage::new_hdr_target(
+                ctx,
+                bw,
+                bh,
+                vk::SampleCountFlags::TYPE_1,
+                true,
+                &format!("bloom_mip_{level}"),
+            )?);
+            bw = (bw / 2).max(2);
+            bh = (bh / 2).max(2);
+        }
+
+        ctx.immediate_submit(|cmd| {
+            transition_image_layout(
+                &ctx.device,
+                cmd,
+                msaa_hdr_color.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageAspectFlags::COLOR,
+            );
+            transition_image_layout(
+                &ctx.device,
+                cmd,
+                msaa_depth.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::ImageAspectFlags::DEPTH,
+            );
+            transition_image_layout(
+                &ctx.device,
+                cmd,
+                hdr_resolved.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageAspectFlags::COLOR,
+            );
+            for mip in &bloom_mips {
+                transition_image_layout(
+                    &ctx.device,
+                    cmd,
+                    mip.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageAspectFlags::COLOR,
+                );
+            }
+        })?;
+
+        Ok(Self {
+            loader,
+            handle,
+            format: surface_format.format,
+            extent,
+            images,
+            image_views,
+            msaa_hdr_color,
+            msaa_depth,
+            hdr_resolved,
+            bloom_mips,
+            vsync,
+            present_mode_label,
+        })
+    }
+
+    pub fn destroy(self, ctx: &VulkanContext) {
+        self.msaa_hdr_color.destroy(ctx);
+        self.msaa_depth.destroy(ctx);
+        self.hdr_resolved.destroy(ctx);
+        for mip in self.bloom_mips {
+            mip.destroy(ctx);
+        }
+        unsafe {
+            for view in self.image_views {
+                ctx.device.destroy_image_view(view, None);
+            }
+            self.loader.destroy_swapchain(self.handle, None);
+        }
+    }
+}

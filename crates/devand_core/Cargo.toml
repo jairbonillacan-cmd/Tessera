@@ -1,0 +1,11 @@
+[package]
+name = "devand_core"
+version = "0.1.0"
+edition = "2024"
+authors = ["Devand <devand.net>"]
+description = "Core types, settings, world metadata, fixed timestep, metrics, and localization for Devand Engine"
+
+[dependencies]
+glam = { workspace = true }
+serde = { workspace = true }
+ron = { workspace = true }

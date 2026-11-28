@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 112 112" role="img" aria-labelledby="title">
+  <title id="title">Icono Tessera</title>
+  <rect x="2" y="2" width="108" height="108" rx="22" fill="#101419" stroke="#232D37" stroke-width="3"/>
+  <path fill="#EDE6D6" fill-rule="evenodd" d="M18.4 34.4L34.4 18.4L50.4 18.4L56 24L61.6 18.4L77.6 18.4L93.6 34.4L93.6 43.2L78.4 43.2L75.2 40L36.8 40L33.6 43.2L18.4 43.2Z M18.4 49.6L36 49.6L46.4 60L46.4 82.4L37.6 92.8L33.6 92.8L18.4 77.6Z M93.6 49.6L76 49.6L65.6 60L65.6 82.4L74.4 92.8L78.4 92.8L93.6 77.6Z"/>
+  <path fill="#86D9BF" fill-rule="evenodd" d="M51.2 50.4L60.8 50.4L60.8 66.4L56 72L51.2 66.4Z"/>
+</svg>

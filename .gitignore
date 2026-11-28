@@ -1,0 +1,12 @@
+/target/
+/tools/
+/worlds/
+/config/
+/logs/
+/screenshots/
+*.spv
+*.pdb
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

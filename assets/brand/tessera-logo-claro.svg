@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 550 112" role="img" aria-labelledby="title">
+  <title id="title">Tessera</title>
+  <g transform="translate(8 8)">
+    <path fill="#101715" d="M6 12L44 12L44 33L35 42L14 42L6 34Z"/>
+    <path fill="#101715" d="M52 12L90 12L90 34L82 42L61 42L52 33Z"/>
+    <path fill="#101715" d="M48 42L61 55L61 75L52 84L44 84L35 75L35 55Z"/>
+  </g>
+  <g fill="#101715" fill-rule="evenodd" transform="translate(121 24)">
+    <path transform="translate(0)" d="M0 0L51 0L51 11L31 11L31 64L20 64L20 11L0 11Z"/>
+    <path transform="translate(62)" d="M0 0L46 0L46 11L11 11L11 26L39 26L39 37L11 37L11 53L46 53L46 64L0 64Z"/>
+    <path transform="translate(120)" d="M10 0L47 0L47 11L14 11L11 14L11 23L14 26L39 26L49 36L49 54L39 64L0 64L0 53L35 53L38 50L38 41L34 37L10 37L0 27L0 10Z"/>
+    <path transform="translate(180)" d="M10 0L47 0L47 11L14 11L11 14L11 23L14 26L39 26L49 36L49 54L39 64L0 64L0 53L35 53L38 50L38 41L34 37L10 37L0 27L0 10Z"/>
+    <path transform="translate(241)" d="M0 0L46 0L46 11L11 11L11 26L39 26L39 37L11 37L11 53L46 53L46 64L0 64Z"/>
+    <path transform="translate(299)" d="M0 0L41 0L50 9L50 28L41 37L37 37L53 64L40 64L24 37L11 37L11 64L0 64ZM11 11L36 11L39 14L39 23L36 26L11 26Z"/>
+    <path transform="translate(358)" d="M21 0L35 0L56 64L44 64L39 48L17 48L12 64L0 64ZM20 38L36 38L28 13Z"/>
+  </g>
+</svg>
