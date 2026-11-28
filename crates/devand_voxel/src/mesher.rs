@@ -164,12 +164,20 @@ impl LocalSkyField {
                 let wx = origin.x + px as i32 - 1;
                 let wz = origin.z + pz as i32 - 1;
 
-                // Check up to 24 blocks above chunk top for overhangs/roofs
+                // Check overhead blocks for roofs/overhangs (and ensure deep underground y < 0 stays dark
+                // whenever flat surface cap at y=15 is solid above!)
                 let mut sunlit = true;
-                for check_y in (origin.y + CHUNK_SIZE as i32 + 1)..=(origin.y + CHUNK_SIZE as i32 + 24) {
-                    if sampler.get_block(IVec3::new(wx, check_y, wz)).is_opaque_full_cube() {
-                        sunlit = false;
-                        break;
+                if origin.y < 0 && sampler.get_block(IVec3::new(wx, 15, wz)).is_opaque_full_cube() {
+                    sunlit = false;
+                }
+                if sunlit {
+                    for check_y in
+                        (origin.y + CHUNK_SIZE as i32 + 1)..=(origin.y + CHUNK_SIZE as i32 + 24)
+                    {
+                        if sampler.get_block(IVec3::new(wx, check_y, wz)).is_opaque_full_cube() {
+                            sunlit = false;
+                            break;
+                        }
                     }
                 }
 

@@ -3,7 +3,9 @@ use crate::avatar::{
     build_animated_avatar, build_first_person_held_item, AvatarRenderState, AvatarVertex,
     FirstPersonItemState,
 };
-use crate::clouds::{build_3d_cloud_mesh, CloudVertex, CLOUD_ALTITUDE, CLOUD_DRIFT_SPEED};
+use crate::clouds::{
+    build_3d_cloud_layer_mesh, CloudVertex, CLOUD_ALTITUDE, CLOUD_DRIFT_SPEED, CLOUD_LAYERS,
+};
 use crate::egui_pass::EguiVulkanPass;
 use crate::uniforms::{
     build_cascade_view_proj, eval_sun_atmosphere, pack_point_lights, FrameUniforms,
@@ -165,8 +167,8 @@ pub struct TesseraRenderer {
     chunk_meshes: HashMap<IVec3, GpuChunkMesh>,
     prop_opaque_mesh: Option<GpuMesh>,
     prop_cutout_mesh: Option<GpuMesh>,
-    cloud_mesh: Option<GpuMesh>,
-    cloud_origin: [f32; 2],
+    cloud_meshes: [Option<GpuMesh>; 3],
+    cloud_origins: [[f32; 2]; 3],
     egui_pass: EguiVulkanPass,
     pending_resize: Option<(u32, u32)>,
     pending_vsync: Option<bool>,
@@ -298,7 +300,7 @@ impl TesseraRenderer {
         };
 
         let scene_push_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::VERTEX,
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
             offset: 0,
             size: std::mem::size_of::<ChunkPush>() as u32,
         }];
@@ -489,27 +491,28 @@ impl TesseraRenderer {
             )?
         }[0];
 
-        // Build initial real 3D volumetric/isometric cloud field
-        let (cloud_v, cloud_i) = build_3d_cloud_mesh(0.0, 0.0);
-        let cloud_mesh = if !cloud_i.is_empty() {
-            Some(GpuMesh {
-                vertex_buffer: GpuBuffer::new_device_local_with_data(
-                    &ctx,
-                    bytemuck::cast_slice(&cloud_v),
-                    vk::BufferUsageFlags::VERTEX_BUFFER,
-                    "clouds_vtx",
-                )?,
-                index_buffer: GpuBuffer::new_device_local_with_data(
-                    &ctx,
-                    bytemuck::cast_slice(&cloud_i),
-                    vk::BufferUsageFlags::INDEX_BUFFER,
-                    "clouds_idx",
-                )?,
-                index_count: cloud_i.len() as u32,
-            })
-        } else {
-            None
-        };
+        // Build initial 3-layer real 3D volumetric/isometric cloud decks (y=74, y=158, y=308)
+        let mut cloud_meshes: [Option<GpuMesh>; 3] = [None, None, None];
+        for (layer_i, spec) in CLOUD_LAYERS.iter().enumerate() {
+            let (cloud_v, cloud_i) = build_3d_cloud_layer_mesh(spec, 0.0, 0.0);
+            if !cloud_i.is_empty() {
+                cloud_meshes[layer_i] = Some(GpuMesh {
+                    vertex_buffer: GpuBuffer::new_device_local_with_data(
+                        &ctx,
+                        bytemuck::cast_slice(&cloud_v),
+                        vk::BufferUsageFlags::VERTEX_BUFFER,
+                        "clouds_vtx",
+                    )?,
+                    index_buffer: GpuBuffer::new_device_local_with_data(
+                        &ctx,
+                        bytemuck::cast_slice(&cloud_i),
+                        vk::BufferUsageFlags::INDEX_BUFFER,
+                        "clouds_idx",
+                    )?,
+                    index_count: cloud_i.len() as u32,
+                });
+            }
+        }
 
         let cmd_bufs = unsafe {
             ctx.device.allocate_command_buffers(
@@ -685,8 +688,8 @@ impl TesseraRenderer {
             chunk_meshes: HashMap::with_capacity(256),
             prop_opaque_mesh: None,
             prop_cutout_mesh: None,
-            cloud_mesh,
-            cloud_origin: [0.0, 0.0],
+            cloud_meshes,
+            cloud_origins: [[0.0, 0.0]; 3],
             egui_pass,
             pending_resize: None,
             pending_vsync: None,
@@ -921,36 +924,43 @@ impl TesseraRenderer {
     }
 
     fn rebuild_clouds_if_far(&mut self, cam_pos: Vec3, elapsed: f32) -> Result<()> {
-        let target_x = cam_pos.x - elapsed * CLOUD_DRIFT_SPEED;
-        let target_z = cam_pos.z - elapsed * CLOUD_DRIFT_SPEED * 0.32;
-        let dx = target_x - self.cloud_origin[0];
-        let dz = target_z - self.cloud_origin[1];
-        if dx * dx + dz * dz < 64.0 * 64.0 {
-            return Ok(());
+        let mut waited = false;
+        for (layer_i, spec) in CLOUD_LAYERS.iter().enumerate() {
+            let target_x = cam_pos.x - elapsed * spec.drift[0];
+            let target_z = cam_pos.z - elapsed * spec.drift[1];
+            let dx = target_x - self.cloud_origins[layer_i][0];
+            let dz = target_z - self.cloud_origins[layer_i][1];
+            let threshold = spec.cell_size * 8.0;
+            if dx * dx + dz * dz < threshold * threshold {
+                continue;
+            }
+            if !waited {
+                self.ctx.wait_idle();
+                waited = true;
+            }
+            if let Some(old) = self.cloud_meshes[layer_i].take() {
+                old.destroy(&self.ctx);
+            }
+            let (v, i) = build_3d_cloud_layer_mesh(spec, target_x, target_z);
+            if !i.is_empty() {
+                self.cloud_meshes[layer_i] = Some(GpuMesh {
+                    vertex_buffer: GpuBuffer::new_device_local_with_data(
+                        &self.ctx,
+                        bytemuck::cast_slice(&v),
+                        vk::BufferUsageFlags::VERTEX_BUFFER,
+                        "clouds_vtx",
+                    )?,
+                    index_buffer: GpuBuffer::new_device_local_with_data(
+                        &self.ctx,
+                        bytemuck::cast_slice(&i),
+                        vk::BufferUsageFlags::INDEX_BUFFER,
+                        "clouds_idx",
+                    )?,
+                    index_count: i.len() as u32,
+                });
+            }
+            self.cloud_origins[layer_i] = [target_x, target_z];
         }
-        self.ctx.wait_idle();
-        if let Some(old) = self.cloud_mesh.take() {
-            old.destroy(&self.ctx);
-        }
-        let (v, i) = build_3d_cloud_mesh(target_x, target_z);
-        if !i.is_empty() {
-            self.cloud_mesh = Some(GpuMesh {
-                vertex_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
-                    bytemuck::cast_slice(&v),
-                    vk::BufferUsageFlags::VERTEX_BUFFER,
-                    "clouds_vtx",
-                )?,
-                index_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
-                    bytemuck::cast_slice(&i),
-                    vk::BufferUsageFlags::INDEX_BUFFER,
-                    "clouds_idx",
-                )?,
-                index_count: i.len() as u32,
-            });
-        }
-        self.cloud_origin = [target_x, target_z];
         Ok(())
     }
 
@@ -1259,7 +1269,7 @@ impl TesseraRenderer {
                     self.ctx.device.cmd_push_constants(
                         cmd,
                         self.scene_layout,
-                        vk::ShaderStageFlags::VERTEX,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                         0,
                         bytemuck::bytes_of(&push),
                     );
@@ -1284,7 +1294,7 @@ impl TesseraRenderer {
                 self.ctx.device.cmd_push_constants(
                     cmd,
                     self.scene_layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&zero_push),
                 );
@@ -1424,7 +1434,7 @@ impl TesseraRenderer {
                 self.ctx.device.cmd_push_constants(
                     cmd,
                     self.scene_layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&push),
                 );
@@ -1451,7 +1461,7 @@ impl TesseraRenderer {
                 self.ctx.device.cmd_push_constants(
                     cmd,
                     self.scene_layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&zero_push),
                 );
@@ -1482,7 +1492,7 @@ impl TesseraRenderer {
                 self.ctx.device.cmd_push_constants(
                     cmd,
                     self.scene_layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&zero_push),
                 );
@@ -1539,7 +1549,7 @@ impl TesseraRenderer {
                 self.ctx.device.cmd_push_constants(
                     cmd,
                     self.scene_layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&push),
                 );
@@ -1559,25 +1569,35 @@ impl TesseraRenderer {
                 draw_calls += 1;
             }
 
-            // 2f. Real 3D Volumetric / Isometric Floating Clouds
-            if let Some(cl) = &self.cloud_mesh {
-                self.ctx.device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.cloud_pipeline,
-                );
+            // 2f. Three Real 3D Isometric Cloud Decks (depth-sorted far-to-near relative to camera Y!)
+            let mut layer_order = [0usize, 1usize, 2usize];
+            layer_order.sort_by(|&a, &b| {
+                let da = (CLOUD_LAYERS[a].altitude - input.camera.eye.y).abs();
+                let db = (CLOUD_LAYERS[b].altitude - input.camera.eye.y).abs();
+                db.total_cmp(&da) // farthest deck first for seamless layered cloud blending!
+            });
+            self.ctx.device.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.cloud_pipeline,
+            );
+            for layer_i in layer_order {
+                let Some(cl) = &self.cloud_meshes[layer_i] else {
+                    continue;
+                };
+                let spec = &CLOUD_LAYERS[layer_i];
                 let drift = ChunkPush {
                     chunk_origin: [
-                        input.elapsed_secs * CLOUD_DRIFT_SPEED,
+                        input.elapsed_secs * spec.drift[0],
                         0.0,
-                        input.elapsed_secs * CLOUD_DRIFT_SPEED * 0.32,
-                        0.0,
+                        input.elapsed_secs * spec.drift[1],
+                        layer_i as f32,
                     ],
                 };
                 self.ctx.device.cmd_push_constants(
                     cmd,
                     self.scene_layout,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     bytemuck::bytes_of(&drift),
                 );
@@ -1997,8 +2017,10 @@ impl TesseraRenderer {
     pub fn shutdown(mut self) {
         self.ctx.wait_idle();
         self.clear_chunks();
-        if let Some(c) = self.cloud_mesh.take() {
-            c.destroy(&self.ctx);
+        for c in &mut self.cloud_meshes {
+            if let Some(m) = c.take() {
+                m.destroy(&self.ctx);
+            }
         }
         self.egui_pass.destroy(&self.ctx);
         for f in self.frames {
@@ -2489,7 +2511,7 @@ fn create_cloud_pipeline(
         .scissor_count(1);
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::BACK)
+        .cull_mode(vk::CullModeFlags::NONE) // Double-sided so flying inside clouds feels volumetric!
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()

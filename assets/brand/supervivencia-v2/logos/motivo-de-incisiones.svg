@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="217" viewBox="0 0 460 217" role="img" aria-labelledby="title">
+  <title id="title">Motivo de incisiones Tessera</title>
+<g fill="none" stroke="#49645A" stroke-width="2">
+  <polyline points="1,81 116,81 172,25 298,25 325,52 435,52"/>
+  <polyline points="1,137 156,137 219,74 346,74 373,47"/>
+  <polyline points="104,210 151,163 243,163 311,95 457,95"/>
+  <polyline points="262,209 316,155 389,155 441,103"/>
+</g>
+<g fill="none" stroke="#A5D9C2" stroke-width="3">
+  <path d="M162 35L172 25"/>
+  <path d="M209 84L219 74"/>
+  <path d="M301 105L311 95"/>
+</g>
+
+</svg>

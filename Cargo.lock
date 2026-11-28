@@ -3935,6 +3935,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "glam 0.30.10",
+ "png",
  "raw-window-handle",
  "tessera_sim",
  "tracing",
@@ -3948,6 +3949,7 @@ version = "0.1.0"
 dependencies = [
  "devand_core",
  "iced",
+ "png",
 ]
 
 [[package]]

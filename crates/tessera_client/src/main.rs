@@ -1,7 +1,11 @@
+mod brand;
+mod chat;
 mod intro;
 mod keybind;
 mod ui;
 
+use brand::{load_tessera_window_icon, BrandTextures};
+use chat::{execute_chat_line, ChatState};
 use devand_core::config::{FpsLimit, GameSettings};
 use devand_core::launch::LaunchOptions;
 use devand_core::paths::AppPaths;
@@ -112,6 +116,9 @@ fn main() -> anyhow::Result<()> {
         p.pitch = pitch_deg.to_radians();
         p.body_yaw = p.yaw;
         p.prev_body_yaw = p.yaw;
+        if y > 26.0 {
+            p.flying = true;
+        }
     }
     if let Some(cam_idx) = launch.camera_mode_override {
         let mut p = sim.player_mut();
@@ -138,6 +145,8 @@ fn main() -> anyhow::Result<()> {
         settings,
         sim,
         ui_state,
+        chat: ChatState::default(),
+        brand: BrandTextures::default(),
         window: None,
         renderer: None,
         egui_ctx: egui::Context::default(),
@@ -165,6 +174,8 @@ struct TesseraApp {
     settings: GameSettings,
     sim: TesseraSim,
     ui_state: ClientUiState,
+    chat: ChatState,
+    brand: BrandTextures,
     window: Option<Arc<Window>>,
     renderer: Option<TesseraRenderer>,
     egui_ctx: egui::Context,
@@ -286,6 +297,28 @@ impl TesseraApp {
                     }
                     let _ = self.settings.save(&self.paths.settings_file);
                 }
+                UiAction::ChatSubmitted(line) => {
+                    let elapsed = (Instant::now() - self.start_time).as_secs_f32();
+                    let changed = execute_chat_line(
+                        &line,
+                        &mut self.chat,
+                        &mut self.sim,
+                        &mut self.settings,
+                        elapsed,
+                    );
+                    if changed {
+                        self.sim.set_render_distance(self.settings.render_distance);
+                        if let Some(r) = &mut self.renderer {
+                            r.set_vsync(self.settings.vsync);
+                        }
+                        let _ = self.settings.save(&self.paths.settings_file);
+                    }
+                    self.chat.close();
+                    self.keys_down.clear();
+                    if self.ui_state.screen == ScreenState::Playing && self.auto_capture_path.is_none() {
+                        self.set_cursor_locked(true);
+                    }
+                }
                 UiAction::Quit => {
                     let _ = self.sim.save_world();
                     let _ = self.settings.save(&self.paths.settings_file);
@@ -305,6 +338,7 @@ impl TesseraApp {
         let elapsed = (frame_start - self.start_time).as_secs_f32();
         self.metrics.record_frame(frame_dt as f32);
         self.ui_state.tick_timers(frame_dt as f32);
+        self.chat.tick(frame_dt as f32);
 
         // Optional Dynamic Day/Night Cycle
         if self.settings.day_cycle_enabled
@@ -324,7 +358,7 @@ impl TesseraApp {
         // consumed when a 60 Hz simulation tick actually runs — preventing dropped Space taps at >60 FPS!
         let sim_start = Instant::now();
         let is_playing = self.ui_state.screen == ScreenState::Playing;
-        let allow_input = is_playing && self.auto_capture_path.is_none();
+        let allow_input = is_playing && !self.chat.open && self.auto_capture_path.is_none();
         if !allow_input {
             self.jump_just_pressed = false;
             self.toggle_fly_pressed = false;
@@ -410,14 +444,18 @@ impl TesseraApp {
             egui::Pos2::ZERO,
             egui::vec2(swap_w.max(1) as f32 / ppp, swap_h.max(1) as f32 / ppp),
         ));
+        self.brand.ensure_loaded(&self.egui_ctx, &self.paths.assets_dir);
         let mut actions = Vec::new();
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             actions = draw_client_ui(
                 ctx,
                 &mut self.ui_state,
+                &mut self.chat,
+                &self.brand,
                 &mut self.settings,
                 &self.sim,
                 &self.metrics,
+                elapsed,
             );
         });
         egui_winit.handle_platform_output(&window, full_output.platform_output);
@@ -430,7 +468,12 @@ impl TesseraApp {
         let mut active_capture = self.pending_screenshot.take();
         if active_capture.is_none() {
             if let Some(ref auto_path) = self.auto_capture_path {
-                if self.rendered_frames >= 24 {
+                let ready = if self.ui_state.screen == ScreenState::DevandIntro {
+                    self.ui_state.intro_elapsed >= 1.9 && self.rendered_frames >= 12
+                } else {
+                    self.rendered_frames >= 24
+                };
+                if ready {
                     active_capture = Some(auto_path.clone());
                     captured_and_should_exit = true;
                 }
@@ -450,7 +493,7 @@ impl TesseraApp {
                     let target = Vec3::new(0.0, 18.8, -2.5);
                     let eye = target + Vec3::new(angle.cos() * 23.0, 7.6, angle.sin() * 23.0);
                     let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-                    let mut proj = Mat4::perspective_rh(60.0f32.to_radians(), aspect, 0.1, 600.0);
+                    let mut proj = Mat4::perspective_rh(60.0f32.to_radians(), aspect, 0.1, 1200.0);
                     proj.y_axis.y *= -1.0;
                     (
                         CameraMatrices {
@@ -612,6 +655,9 @@ impl ApplicationHandler for TesseraApp {
                 "{GAME_NAME}  ·  {STUDIO_NAME} ({ENGINE_NAME} {ENGINE_VERSION})"
             ))
             .with_inner_size(LogicalSize::new(w, h));
+        if let Some(icon) = load_tessera_window_icon(&self.paths.assets_dir) {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         if self.settings.fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -728,6 +774,20 @@ impl ApplicationHandler for TesseraApp {
                         return;
                     }
 
+                    // 3. When chat input is open, Esc cancels chat and all typing goes straight to egui!
+                    if self.chat.open {
+                        if fresh && code == KeyCode::Escape {
+                            self.chat.close();
+                            self.keys_down.clear();
+                            if self.ui_state.screen == ScreenState::Playing
+                                && self.auto_capture_path.is_none()
+                            {
+                                self.set_cursor_locked(true);
+                            }
+                        }
+                        return;
+                    }
+
                     self.keys_down.insert(code);
 
                     if fresh {
@@ -780,7 +840,15 @@ impl ApplicationHandler for TesseraApp {
                                 });
                             }
                         } else if self.ui_state.screen == ScreenState::Playing {
-                            if self.matches_action(ControlAction::ToggleHideHud, code) {
+                            if code == KeyCode::KeyT {
+                                self.chat.open_with("");
+                                self.keys_down.clear();
+                                self.set_cursor_locked(false);
+                            } else if code == KeyCode::Slash {
+                                self.chat.open_with("/");
+                                self.keys_down.clear();
+                                self.set_cursor_locked(false);
+                            } else if self.matches_action(ControlAction::ToggleHideHud, code) {
                                 self.ui_state.hide_hud = !self.ui_state.hide_hud;
                             } else if self.matches_action(ControlAction::CycleCamera, code)
                                 || code == KeyCode::F5
@@ -816,6 +884,7 @@ impl ApplicationHandler for TesseraApp {
                     return;
                 }
                 if self.ui_state.screen == ScreenState::Playing
+                    && !self.chat.open
                     && !consumed_by_ui
                     && state == ElementState::Pressed
                 {

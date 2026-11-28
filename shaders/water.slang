@@ -132,9 +132,10 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         color += lCol * (0.10 + lSpec);
     }
 
-    // Gentle distance fog match
+    // Gentle distance fog match + inside-cloud immersion
     float fogT = smoothstep(uFrame.skyZenith.w * 1.35, uFrame.skyHorizon.w, camDist);
     color = lerp(color, evalPhysicalSkyHDR(-V, L), fogT * 0.85);
+    color = applyInsideCloudFog(color, uFrame.cameraPos.xyz, -V, camDist, L, t);
 
     // Crystal-clear looking down (reveals mossy floor & glowing submerged lanterns), silky mirror at grazing!
     float alpha = clamp(0.24 + fresnel * 0.56 + clamp(sparkle * 0.10, 0.0, 0.22), 0.24, 0.86);

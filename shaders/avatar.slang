@@ -94,5 +94,9 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         color += albedo * emissive * 5.2;
     }
 
+    float3 toCamA = uFrame.cameraPos.xyz - inp.worldPos;
+    float distA = length(toCamA);
+    color = applyInsideCloudFog(color, uFrame.cameraPos.xyz, -toCamA / max(distA, 0.0001), distA, L, t);
+
     return float4(color, 1.0);
 }

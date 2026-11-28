@@ -498,7 +498,7 @@ impl PlayerController {
                 }
                 let fov = (base_fov_deg + interp_fov).clamp(50.0, 115.0).to_radians();
                 let view = Mat4::look_to_rh(eye, forward, Vec3::Y);
-                let mut proj = Mat4::perspective_rh(fov, aspect.max(0.1), 0.08, 600.0);
+                let mut proj = Mat4::perspective_rh(fov, aspect.max(0.1), 0.08, 1200.0);
                 proj.y_axis.y *= -1.0;
                 CameraMatrices {
                     eye,
@@ -522,7 +522,7 @@ impl PlayerController {
                 let target = head + forward * 1.4;
                 let fov = (base_fov_deg + interp_fov * 0.55).clamp(50.0, 110.0).to_radians();
                 let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-                let mut proj = Mat4::perspective_rh(fov, aspect.max(0.1), 0.1, 600.0);
+                let mut proj = Mat4::perspective_rh(fov, aspect.max(0.1), 0.1, 1200.0);
                 proj.y_axis.y *= -1.0;
                 CameraMatrices {
                     eye,
@@ -549,7 +549,7 @@ impl PlayerController {
                 let target = pivot + Vec3::Y * 0.08;
                 let fov = (base_fov_deg * 0.92).clamp(50.0, 100.0).to_radians();
                 let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-                let mut proj = Mat4::perspective_rh(fov, aspect.max(0.1), 0.1, 600.0);
+                let mut proj = Mat4::perspective_rh(fov, aspect.max(0.1), 0.1, 1200.0);
                 proj.y_axis.y *= -1.0;
                 CameraMatrices {
                     eye,

@@ -4,31 +4,34 @@ use devand_core::paths::AppPaths;
 use devand_core::world_meta::{
     create_world, delete_world, ensure_default_world, list_worlds, reset_world_chunks, WorldMeta,
 };
-use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME, STUDIO_DOMAIN, STUDIO_NAME};
+use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME, STUDIO_DOMAIN};
 use iced::widget::{
     button, checkbox, column, container, image, pick_list, row, scrollable, slider, space, stack,
     text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Subscription, Task, Theme, Vector};
+use iced::{
+    Alignment, Background, Border, Color, ContentFit, Element, Length, Subscription, Task, Theme,
+};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-// Devand Obsidian/Slate + Warm Amber + Emerald Palette
-const BG_DEEP: Color = Color::from_rgb(0.043, 0.055, 0.082);
-const BG_SIDEBAR: Color = Color::from_rgb(0.067, 0.086, 0.125);
-const BG_CARD: Color = Color::from_rgb(0.094, 0.122, 0.176);
-const BG_ELEVATED: Color = Color::from_rgb(0.125, 0.161, 0.227);
-const BORDER_SUBTLE: Color = Color::from_rgb(0.180, 0.227, 0.314);
-const TEXT_PRIMARY: Color = Color::from_rgb(0.953, 0.965, 0.988);
-const TEXT_MUTED: Color = Color::from_rgb(0.580, 0.647, 0.753);
-const AMBER: Color = Color::from_rgb(0.961, 0.620, 0.043);
-const EMERALD: Color = Color::from_rgb(0.063, 0.725, 0.506);
-const EMERALD_HOVER: Color = Color::from_rgb(0.118, 0.816, 0.580);
-const DANGER_BG: Color = Color::from_rgb(0.240, 0.105, 0.125);
-const DANGER_TEXT: Color = Color::from_rgb(0.988, 0.647, 0.647);
+// Official Tessera v2 Brand Palette (`assets/brand/supervivencia-v2/tessera-identidad-visual.png`)
+const BG_BASALTO: Color = Color::from_rgb(0x12 as f32 / 255.0, 0x18 as f32 / 255.0, 0x19 as f32 / 255.0);
+const BG_BASALTO_DEEP: Color = Color::from_rgb(0x0D as f32 / 255.0, 0x12 as f32 / 255.0, 0x13 as f32 / 255.0);
+const BG_DOCK: Color = Color::from_rgb(0x1A as f32 / 255.0, 0x22 as f32 / 255.0, 0x23 as f32 / 255.0);
+const BG_PIZARRA: Color = Color::from_rgb(0x27 as f32 / 255.0, 0x32 as f32 / 255.0, 0x32 as f32 / 255.0);
+const BG_PIZARRA_ELEV: Color = Color::from_rgb(0x31 as f32 / 255.0, 0x3F as f32 / 255.0, 0x3F as f32 / 255.0);
+const BORDER_PIZARRA: Color = Color::from_rgb(0x33 as f32 / 255.0, 0x41 as f32 / 255.0, 0x41 as f32 / 255.0);
+const TEXT_HUESO: Color = Color::from_rgb(0xF1 as f32 / 255.0, 0xE9 as f32 / 255.0, 0xD6 as f32 / 255.0);
+const TEXT_MUTED: Color = Color::from_rgb(0x9D as f32 / 255.0, 0xA8 as f32 / 255.0, 0xA3 as f32 / 255.0);
+const PATINA: Color = Color::from_rgb(0xA5 as f32 / 255.0, 0xD9 as f32 / 255.0, 0xC2 as f32 / 255.0);
+const PATINA_HOVER: Color = Color::from_rgb(0xBC as f32 / 255.0, 0xE6 as f32 / 255.0, 0xD4 as f32 / 255.0);
+const BRONCE: Color = Color::from_rgb(0xBA as f32 / 255.0, 0x9C as f32 / 255.0, 0x77 as f32 / 255.0);
+const BRASA: Color = Color::from_rgb(0xEF as f32 / 255.0, 0x96 as f32 / 255.0, 0x6F as f32 / 255.0);
+const DANGER_BG: Color = Color::from_rgb(0x2B as f32 / 255.0, 0x19 as f32 / 255.0, 0x17 as f32 / 255.0);
 
 const RESOLUTIONS: [[u32; 2]; 4] = [
     [1280, 720],
@@ -38,12 +41,108 @@ const RESOLUTIONS: [[u32; 2]; 4] = [
 ];
 
 fn main() -> iced::Result {
+    let paths = AppPaths::discover();
+    let window_icon = load_launcher_icon(&paths.assets_dir);
+
     iced::application(LauncherApp::boot, LauncherApp::update, LauncherApp::view)
-        .title("Tessera Launcher  ·  Devand")
+        .title("Tessera  ·  Devand")
         .theme(LauncherApp::theme)
         .subscription(LauncherApp::subscription)
-        .window_size(iced::Size::new(1120.0, 690.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(1160.0, 690.0),
+            min_size: Some(iced::Size::new(920.0, 580.0)),
+            icon: window_icon,
+            ..Default::default()
+        })
         .run()
+}
+
+fn decode_png_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in bytes.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+fn downscale_rgba_box(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dw * dh * 4) as usize];
+    let sx_scale = sw as f32 / dw as f32;
+    let sy_scale = sh as f32 / dh as f32;
+    for y in 0..dh {
+        let y0 = (y as f32 * sy_scale).floor() as u32;
+        let y1 = (((y + 1) as f32 * sy_scale).ceil() as u32).min(sh).max(y0 + 1);
+        for x in 0..dw {
+            let x0 = (x as f32 * sx_scale).floor() as u32;
+            let x1 = (((x + 1) as f32 * sx_scale).ceil() as u32).min(sw).max(x0 + 1);
+            let mut acc = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = ((sy * sw + sx) * 4) as usize;
+                    for c in 0..4 {
+                        acc[c] += src[i + c] as u64;
+                    }
+                    count += 1;
+                }
+            }
+            let di = ((y * dw + x) * 4) as usize;
+            let div = count.max(1);
+            for c in 0..4 {
+                dst[di + c] = (acc[c] / div) as u8;
+            }
+        }
+    }
+    dst
+}
+
+fn load_launcher_icon(assets_dir: &Path) -> Option<iced::window::Icon> {
+    let candidates = [
+        assets_dir.join("brand/supervivencia-v2/logos/icono-tessera.png"),
+        assets_dir.join("brand/tessera-icono.png"),
+    ];
+    for p in candidates {
+        if let Some((w, h, rgba)) = decode_png_rgba(&p) {
+            let (fw, fh, data) = if w > 128 || h > 128 {
+                (128, 128, downscale_rgba_box(&rgba, w, h, 128, 128))
+            } else {
+                (w, h, rgba)
+            };
+            if let Ok(icon) = iced::window::icon::from_rgba(data, fw, fh) {
+                return Some(icon);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +193,8 @@ struct LauncherApp {
     tab: Tab,
     skip_menu: bool,
     hero_path: PathBuf,
+    tessera_logo_path: PathBuf,
+    devand_logo_path: PathBuf,
     new_world_name: String,
     new_world_seed: String,
     status_banner: String,
@@ -117,11 +218,27 @@ impl LauncherApp {
             .unwrap_or_else(|| "flat-playground".to_string());
 
         settings.last_world_id = Some(selected_world_id.clone());
-        let hero_path = paths.assets_dir.join("launcher").join("hero_banner.jpg");
+
+        // Official Tessera v2 & Devand v2 brand media with clean fallbacks
+        let hero_v2 = paths
+            .assets_dir
+            .join("brand/supervivencia-v2/arte/tessera-la-fractura.png");
+        let hero_path = if hero_v2.is_file() {
+            hero_v2
+        } else {
+            paths.assets_dir.join("launcher/hero_banner.jpg")
+        };
+        let tessera_logo_path = paths
+            .assets_dir
+            .join("brand/supervivencia-v2/logos/imagotipo-horizontal.png");
+        let devand_logo_path = paths
+            .assets_dir
+            .join("brand/devand/devand-isologo-blanco.png");
 
         let logs = Arc::new(Mutex::new(SharedLogs {
             lines: vec![
                 format!("[Devand Launcher] {GAME_NAME} {ENGINE_VERSION} ({ENGINE_NAME} · Vulkan 1.4)"),
+                format!("[Devand Launcher] World vertical bounds: Y -512..+512 · 3-Layer Volumetric Clouds"),
                 format!("[Devand Launcher] Workspace root: {}", paths.root_dir.display()),
                 format!("[Devand Launcher] Ready — {} world(s) discovered.", worlds.len()),
             ],
@@ -137,9 +254,11 @@ impl LauncherApp {
                 tab: Tab::Play,
                 skip_menu: false,
                 hero_path,
+                tessera_logo_path,
+                devand_logo_path,
                 new_world_name: String::new(),
                 new_world_seed: "20261127".to_string(),
-                status_banner: format!("Ready to launch {GAME_NAME}"),
+                status_banner: format!("Ready to enter {GAME_NAME}"),
                 logs,
             },
             Task::none(),
@@ -175,7 +294,6 @@ impl LauncherApp {
             "tessera_client"
         };
 
-        // 1. Sibling binary right next to tessera_launcher.exe
         if let Ok(cur_exe) = std::env::current_exe() {
             if let Some(dir) = cur_exe.parent() {
                 let sibling = dir.join(exe_name);
@@ -184,7 +302,6 @@ impl LauncherApp {
                 }
             }
         }
-        // 2. CARGO_TARGET_DIR if configured on host
         if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
             let td = PathBuf::from(target_dir);
             for profile in ["release", "debug"] {
@@ -194,7 +311,6 @@ impl LauncherApp {
                 }
             }
         }
-        // 3. Workspace target/release or target/debug
         for profile in ["release", "debug"] {
             let candidate = self.paths.root_dir.join("target").join(profile).join(exe_name);
             if candidate.is_file() {
@@ -338,16 +454,14 @@ impl LauncherApp {
                     Err(e) => self.status_banner = format!("Failed to create world: {e}"),
                 }
             }
-            Message::ResetWorld(id) => {
-                match reset_world_chunks(&self.paths.worlds_dir, &id) {
-                    Ok(()) => {
-                        self.worlds = list_worlds(&self.paths.worlds_dir);
-                        self.status_banner = format!("Reset flat world '{id}'");
-                        self.log(format!("[Worlds] Reset chunks for '{id}'"));
-                    }
-                    Err(e) => self.status_banner = format!("Reset failed: {e}"),
+            Message::ResetWorld(id) => match reset_world_chunks(&self.paths.worlds_dir, &id) {
+                Ok(()) => {
+                    self.worlds = list_worlds(&self.paths.worlds_dir);
+                    self.status_banner = format!("Reset world '{id}'");
+                    self.log(format!("[Worlds] Reset chunks for '{id}'"));
                 }
-            }
+                Err(e) => self.status_banner = format!("Reset failed: {e}"),
+            },
             Message::DeleteWorld(id) => {
                 if self.worlds.len() <= 1 {
                     self.status_banner = "Cannot delete the last remaining world.".to_string();
@@ -396,7 +510,7 @@ impl LauncherApp {
             }
             Message::PollProcess => {
                 if !self.is_running() && self.status_banner.starts_with("Running") {
-                    self.status_banner = format!("Ready to launch {GAME_NAME}");
+                    self.status_banner = format!("Ready to enter {GAME_NAME}");
                     self.worlds = list_worlds(&self.paths.worlds_dir);
                     self.settings = GameSettings::load_or_default(&self.paths.settings_file);
                 }
@@ -422,26 +536,35 @@ impl LauncherApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(BG_DEEP)),
-                text_color: Some(TEXT_PRIMARY),
+                background: Some(Background::Color(BG_BASALTO)),
+                text_color: Some(TEXT_HUESO),
                 ..Default::default()
             })
             .into()
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
-        let brand = column![
-            text(STUDIO_NAME.to_uppercase())
-                .size(12)
-                .color(AMBER),
-            text(GAME_NAME.to_uppercase())
-                .size(28)
-                .color(TEXT_PRIMARY),
-            text(format!("{ENGINE_NAME} · Vulkan 1.4"))
-                .size(11)
-                .color(TEXT_MUTED),
-        ]
-        .spacing(2);
+        let brand_header: Element<'_, Message> = if self.tessera_logo_path.is_file() {
+            column![
+                image(&self.tessera_logo_path)
+                    .width(Length::Fixed(186.0))
+                    .content_fit(ContentFit::Contain),
+                text(format!("{ENGINE_NAME}  ·  VULKAN 1.4"))
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            column![
+                text(GAME_NAME.to_uppercase()).size(26).color(TEXT_HUESO),
+                text(format!("{ENGINE_NAME}  ·  VULKAN 1.4"))
+                    .size(10.5)
+                    .color(PATINA),
+            ]
+            .spacing(4)
+            .into()
+        };
 
         let nav = column![
             self.nav_button("Play", Tab::Play),
@@ -456,40 +579,56 @@ impl LauncherApp {
                 Tab::Console
             ),
         ]
-        .spacing(6);
+        .spacing(4);
+
+        let devand_mark: Element<'_, Message> = if self.devand_logo_path.is_file() {
+            image(&self.devand_logo_path)
+                .width(Length::Fixed(108.0))
+                .content_fit(ContentFit::Contain)
+                .into()
+        } else {
+            text("DEVAND").size(13).color(TEXT_HUESO).into()
+        };
 
         let footer = column![
-            container(
-                column![
-                    text(format!("Build {ENGINE_VERSION}"))
-                        .size(11.5)
-                        .color(TEXT_PRIMARY),
-                    text("Flat Playground · Milestone 1")
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                    text(STUDIO_DOMAIN)
-                        .size(10.5)
-                        .color(AMBER),
-                ]
-                .spacing(3),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .style(|_| card_style(BG_CARD, BORDER_SUBTLE, 8.0)),
-        ];
+            devand_mark,
+            space::vertical().height(6),
+            text(format!("Build {ENGINE_VERSION}  ·  Y -512..512"))
+                .size(10.5)
+                .color(TEXT_MUTED),
+            text(STUDIO_DOMAIN).size(10.5).color(BRONCE),
+        ]
+        .spacing(3);
 
         container(
-            column![brand, space::vertical().height(26), nav, space::vertical(), footer]
-                .spacing(4)
-                .height(Length::Fill),
+            column![
+                brand_header,
+                space::vertical().height(28),
+                nav,
+                space::vertical(),
+                container(footer)
+                    .padding([12, 6])
+                    .width(Length::Fill)
+                    .style(|_| container::Style {
+                        border: Border {
+                            color: Color::from_rgba(0.20, 0.25, 0.25, 0.65),
+                            width: 1.0,
+                            radius: 2.0.into(),
+                        },
+                        background: Some(Background::Color(BG_BASALTO)),
+                        ..Default::default()
+                    }),
+            ]
+            .spacing(4)
+            .height(Length::Fill),
         )
-        .width(Length::Fixed(232.0))
+        .width(Length::Fixed(236.0))
         .height(Length::Fill)
         .padding(20)
         .style(|_| container::Style {
-            background: Some(Background::Color(BG_SIDEBAR)),
+            background: Some(Background::Color(BG_BASALTO_DEEP)),
             border: Border {
-                color: BORDER_SUBTLE,
+                color: BORDER_PIZARRA,
                 width: 1.0,
                 radius: 0.0.into(),
             },
@@ -503,48 +642,44 @@ impl LauncherApp {
         button(
             row![
                 container(space::horizontal().width(3.0))
-                    .height(Length::Fixed(18.0))
+                    .height(Length::Fixed(20.0))
                     .style(move |_| container::Style {
                         background: Some(Background::Color(if active {
-                            AMBER
+                            PATINA
                         } else {
                             Color::TRANSPARENT
                         })),
-                        border: Border {
-                            radius: 2.0.into(),
-                            ..Default::default()
-                        },
                         ..Default::default()
                     }),
                 text(label)
-                    .size(15)
-                    .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                    .size(14.5)
+                    .color(if active { TEXT_HUESO } else { TEXT_MUTED }),
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([10, 12])
+        .padding([10, 10])
         .on_press(Message::SelectTab(target))
         .style(move |_, status| {
             let bg = if active {
-                BG_ELEVATED
+                BG_PIZARRA
             } else if matches!(status, button::Status::Hovered) {
-                BG_CARD
+                BG_DOCK
             } else {
                 Color::TRANSPARENT
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: TEXT_PRIMARY,
+                text_color: TEXT_HUESO,
                 border: Border {
                     color: if active {
-                        BORDER_SUBTLE
+                        BORDER_PIZARRA
                     } else {
                         Color::TRANSPARENT
                     },
-                    width: 1.0,
-                    radius: 8.0.into(),
+                    width: if active { 1.0 } else { 0.0 },
+                    radius: 2.0.into(),
                 },
                 ..Default::default()
             }
@@ -563,33 +698,40 @@ impl LauncherApp {
             container(space::vertical())
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(|_| card_style(BG_CARD, BORDER_SUBTLE, 0.0))
+                .style(|_| card_style(BG_DOCK, BORDER_PIZARRA, 2.0))
                 .into()
         };
 
+        // Editorial Tessera v2 hero overlay matching `tessera-maqueta-launcher.png`
         let hero_overlay = container(
             column![
                 space::vertical(),
                 container(
                     column![
-                        text("DEVAND ENGINE  ·  VULKAN 1.4  ·  SLANG SHADERS")
+                        text("Sobrevive a lo\nque despiertes.")
+                            .size(42)
+                            .color(TEXT_HUESO),
+                        space::vertical().height(6),
+                        text("SUPERVIVENCIA VOXEL   ·   Y -512..+512   ·   VOLUMETRIC CLOUDS")
                             .size(11.5)
-                            .color(AMBER),
-                        text(GAME_NAME)
-                            .size(44)
-                            .color(TEXT_PRIMARY),
+                            .color(PATINA),
                         text(
-                            "Next-gen voxel survival crafted in Rust — 32³ palette chunks, Binary Greedy Meshing, sub-voxel detail, dynamic warm lighting & 60 Hz Swept-AABB physics."
+                            "32³ Binary Greedy Meshing · Sub-voxel flora · 3-layer isometric cloud decks with layered real shadows & inside-cloud vapor · Vulkan 1.4 HDR."
                         )
-                        .size(13.5)
-                        .color(Color::from_rgb(0.84, 0.88, 0.94)),
+                        .size(12.5)
+                        .color(Color::from_rgb(0.84, 0.85, 0.80)),
                     ]
-                    .spacing(6),
+                    .spacing(5),
                 )
-                .padding([20, 26])
+                .padding([24, 30])
                 .width(Length::Fill)
                 .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.04, 0.05, 0.08, 0.80))),
+                    background: Some(Background::Color(Color::from_rgba(
+                        0x12 as f32 / 255.0,
+                        0x18 as f32 / 255.0,
+                        0x19 as f32 / 255.0,
+                        0.76,
+                    ))),
                     ..Default::default()
                 }),
             ]
@@ -602,9 +744,9 @@ impl LauncherApp {
             .width(Length::Fill)
             .height(Length::FillPortion(6))
             .clip(true)
-            .style(|_| card_style(BG_CARD, BORDER_SUBTLE, 12.0));
+            .style(|_| card_style(BG_DOCK, BORDER_PIZARRA, 2.0));
 
-        // Bottom Minecraft-style launch dock
+        // Bottom Tessera v2 launch dock (exact architectural layout of `tessera-maqueta-launcher.png`)
         let world_names: Vec<String> = self.worlds.iter().map(|w| w.name.clone()).collect();
         let active_world_name = self
             .worlds
@@ -619,18 +761,18 @@ impl LauncherApp {
                 .width(Length::Fixed(230.0))
                 .padding([8, 12]),
         ]
-        .spacing(5);
+        .spacing(6);
 
         let quick_toggles = column![
             checkbox(self.skip_menu)
-                .label("Skip live menu (enter world immediately)")
+                .label("Enter world immediately (skip live menu)")
                 .on_toggle(Message::ToggleSkipMenu)
-                .size(16)
+                .size(15)
                 .text_size(12.5),
             checkbox(self.settings.show_debug_hud)
                 .label("Start with F3 Telemetry HUD")
                 .on_toggle(Message::ToggleLaunchDebugHud)
-                .size(16)
+                .size(15)
                 .text_size(12.5),
         ]
         .spacing(8);
@@ -639,40 +781,31 @@ impl LauncherApp {
         let play_label = if running {
             "RUNNING..."
         } else {
-            "▶  PLAY TESSERA"
+            "▶   ENTER WORLD"
         };
         let play_btn = button(
-            container(
-                text(play_label)
-                    .size(18)
-                    .color(Color::from_rgb(0.03, 0.11, 0.08)),
-            )
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
+            container(text(play_label).size(15.5).color(BG_BASALTO))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
         )
-        .width(Length::Fixed(235.0))
-        .height(Length::Fixed(54.0))
+        .width(Length::Fixed(228.0))
+        .height(Length::Fixed(50.0))
         .on_press_maybe((!running).then_some(Message::LaunchGame(None)))
         .style(move |_, status| {
             let bg = if running {
-                Color::from_rgb(0.25, 0.32, 0.36)
+                BG_PIZARRA_ELEV
             } else if matches!(status, button::Status::Hovered) {
-                EMERALD_HOVER
+                PATINA_HOVER
             } else {
-                EMERALD
+                PATINA
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: Color::from_rgb(0.03, 0.11, 0.08),
+                text_color: if running { TEXT_MUTED } else { BG_BASALTO },
                 border: Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                    color: if running { BORDER_PIZARRA } else { PATINA_HOVER },
                     width: 1.0,
-                    radius: 10.0.into(),
-                },
-                shadow: Shadow {
-                    color: Color::from_rgba(0.06, 0.72, 0.50, 0.25),
-                    offset: Vector::new(0.0, 4.0),
-                    blur_radius: 16.0,
+                    radius: 2.0.into(),
                 },
                 ..Default::default()
             }
@@ -682,17 +815,17 @@ impl LauncherApp {
             column![
                 row![
                     world_picker,
-                    space::horizontal().width(20),
+                    space::horizontal().width(22),
                     quick_toggles,
                     space::horizontal(),
                     play_btn,
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    text(&self.status_banner).size(12).color(TEXT_MUTED),
+                    text(&self.status_banner).size(11.5).color(TEXT_MUTED),
                     space::horizontal(),
                     text(format!(
-                        "{}x{} · {} · {} chunks",
+                        "{}x{}  ·  {}  ·  {} chunks",
                         self.settings.resolution[0],
                         self.settings.resolution[1],
                         if self.settings.vsync {
@@ -703,7 +836,7 @@ impl LauncherApp {
                         self.settings.render_distance
                     ))
                     .size(11.5)
-                    .color(AMBER),
+                    .color(BRONCE),
                 ]
                 .align_y(Alignment::Center),
             ]
@@ -711,11 +844,11 @@ impl LauncherApp {
         )
         .padding([18, 22])
         .width(Length::Fill)
-        .style(|_| card_style(BG_CARD, BORDER_SUBTLE, 12.0));
+        .style(|_| card_style(BG_DOCK, BORDER_PIZARRA, 2.0));
 
         column![hero_card, dock]
             .spacing(16)
-            .padding(20)
+            .padding(22)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -723,14 +856,14 @@ impl LauncherApp {
 
     fn view_worlds_tab(&self) -> Element<'_, Message> {
         let header = column![
-            text("WORLDS MANAGER").size(12).color(AMBER),
-            text("Flat Playgrounds & Zstd Storage").size(26).color(TEXT_PRIMARY),
+            text("WORLDS MANAGER").size(11.5).color(PATINA),
+            text("Flat Playgrounds & Zstd Storage").size(26).color(TEXT_HUESO),
         ]
         .spacing(4);
 
         let create_bar = container(
             row![
-                text_input("New world name (e.g. Architecture Test)", &self.new_world_name)
+                text_input("New world name (e.g. Monolith Outpost)", &self.new_world_name)
                     .on_input(Message::NewWorldNameChanged)
                     .padding(10)
                     .width(Length::FillPortion(3)),
@@ -738,17 +871,17 @@ impl LauncherApp {
                     .on_input(Message::NewWorldSeedChanged)
                     .padding(10)
                     .width(Length::FillPortion(1)),
-                button(text("+ Create World").size(14).color(Color::from_rgb(0.03, 0.11, 0.08)))
+                button(text("+ Create World").size(13.5).color(BG_BASALTO))
                     .padding([10, 18])
                     .on_press(Message::CreateWorld)
-                    .style(|_, _| primary_btn_style(EMERALD)),
+                    .style(|_, status| primary_btn_style(status)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
         )
         .padding(14)
         .width(Length::Fill)
-        .style(|_| card_style(BG_CARD, BORDER_SUBTLE, 10.0));
+        .style(|_| card_style(BG_DOCK, BORDER_PIZARRA, 2.0));
 
         let mut list_col = column![].spacing(10);
         for w in &self.worlds {
@@ -760,25 +893,25 @@ impl LauncherApp {
             let card = container(
                 row![
                     column![
-                        text(&w.name).size(17).color(TEXT_PRIMARY),
+                        text(&w.name).size(16.5).color(TEXT_HUESO),
                         text(format!(
                             "ID: {}  ·  Seed: {}  ·  Spawn ({:.1}, {:.1}, {:.1})",
                             w.id, w.seed, w.player_pos[0], w.player_pos[1], w.player_pos[2]
                         ))
-                        .size(12)
+                        .size(11.5)
                         .color(TEXT_MUTED),
                     ]
                     .spacing(4),
                     space::horizontal(),
-                    button(text("Launch").size(13).color(Color::from_rgb(0.03, 0.11, 0.08)))
+                    button(text("Enter").size(13).color(BG_BASALTO))
                         .padding([8, 16])
                         .on_press(Message::LaunchGame(Some(id_launch)))
-                        .style(|_, _| primary_btn_style(EMERALD)),
-                    button(text("Reset").size(13).color(TEXT_PRIMARY))
+                        .style(|_, status| primary_btn_style(status)),
+                    button(text("Reset").size(13).color(TEXT_HUESO))
                         .padding([8, 14])
                         .on_press(Message::ResetWorld(id_reset))
-                        .style(|_, _| secondary_btn_style()),
-                    button(text("Delete").size(13).color(DANGER_TEXT))
+                        .style(|_, status| secondary_btn_style(status)),
+                    button(text("Delete").size(13).color(BRASA))
                         .padding([8, 14])
                         .on_press(Message::DeleteWorld(id_delete))
                         .style(|_, _| danger_btn_style()),
@@ -790,9 +923,9 @@ impl LauncherApp {
             .width(Length::Fill)
             .style(move |_| {
                 card_style(
-                    if is_selected { BG_ELEVATED } else { BG_CARD },
-                    if is_selected { AMBER } else { BORDER_SUBTLE },
-                    10.0,
+                    if is_selected { BG_PIZARRA } else { BG_DOCK },
+                    if is_selected { PATINA } else { BORDER_PIZARRA },
+                    2.0,
                 )
             });
 
@@ -814,8 +947,8 @@ impl LauncherApp {
 
     fn view_settings_tab(&self) -> Element<'_, Message> {
         let header = column![
-            text("ENGINE & CLIENT CONFIGURATION").size(12).color(AMBER),
-            text("Graphics, Controls & Profile").size(26).color(TEXT_PRIMARY),
+            text("ENGINE & CLIENT CONFIGURATION").size(11.5).color(PATINA),
+            text("Graphics, Controls & Profile").size(26).color(TEXT_HUESO),
         ]
         .spacing(4);
 
@@ -895,24 +1028,28 @@ impl LauncherApp {
                 .align_y(Alignment::Center),
                 row![
                     text("UI Language").width(Length::Fixed(180.0)).color(TEXT_MUTED),
-                    button(text("English").size(13))
+                    button(text("English").size(13).color(
+                        if self.settings.language == Language::En { BG_BASALTO } else { TEXT_HUESO }
+                    ))
                         .padding([7, 14])
                         .on_press(Message::LanguageSelected(Language::En))
-                        .style(move |_, _| {
+                        .style(move |_, status| {
                             if self.settings.language == Language::En {
-                                primary_btn_style(AMBER)
+                                primary_btn_style(status)
                             } else {
-                                secondary_btn_style()
+                                secondary_btn_style(status)
                             }
                         }),
-                    button(text("Español").size(13))
+                    button(text("Español").size(13).color(
+                        if self.settings.language == Language::Es { BG_BASALTO } else { TEXT_HUESO }
+                    ))
                         .padding([7, 14])
                         .on_press(Message::LanguageSelected(Language::Es))
-                        .style(move |_, _| {
+                        .style(move |_, status| {
                             if self.settings.language == Language::Es {
-                                primary_btn_style(AMBER)
+                                primary_btn_style(status)
                             } else {
-                                secondary_btn_style()
+                                secondary_btn_style(status)
                             }
                         }),
                 ]
@@ -920,14 +1057,10 @@ impl LauncherApp {
                 .align_y(Alignment::Center),
                 space::vertical().height(10),
                 row![
-                    button(
-                        text("Save Settings")
-                            .size(15)
-                            .color(Color::from_rgb(0.03, 0.11, 0.08)),
-                    )
-                    .padding([10, 22])
-                    .on_press(Message::SaveSettings)
-                    .style(|_, _| primary_btn_style(EMERALD)),
+                    button(text("Save Settings").size(14.5).color(BG_BASALTO))
+                        .padding([10, 22])
+                        .on_press(Message::SaveSettings)
+                        .style(|_, status| primary_btn_style(status)),
                     text(&self.status_banner).size(12.5).color(TEXT_MUTED),
                 ]
                 .spacing(16)
@@ -937,7 +1070,7 @@ impl LauncherApp {
         )
         .padding(22)
         .width(Length::Fill)
-        .style(|_| card_style(BG_CARD, BORDER_SUBTLE, 12.0));
+        .style(|_| card_style(BG_DOCK, BORDER_PIZARRA, 2.0));
 
         column![header, form]
             .spacing(16)
@@ -956,28 +1089,30 @@ impl LauncherApp {
 
         let header = row![
             column![
-                text("ENGINE OUTPUT & VULKAN DIAGNOSTICS").size(12).color(AMBER),
-                text("Live Console").size(26).color(TEXT_PRIMARY),
+                text("ENGINE OUTPUT & VULKAN DIAGNOSTICS")
+                    .size(11.5)
+                    .color(PATINA),
+                text("Live Console").size(26).color(TEXT_HUESO),
             ]
             .spacing(4),
             space::horizontal(),
-            button(text("Clear Logs").size(13).color(TEXT_PRIMARY))
+            button(text("Clear Logs").size(13).color(TEXT_HUESO))
                 .padding([8, 16])
                 .on_press(Message::ClearLogs)
-                .style(|_, _| secondary_btn_style()),
+                .style(|_, status| secondary_btn_style(status)),
         ]
         .align_y(Alignment::Center);
 
         let mut log_col = column![].spacing(4);
         for line in lines_snapshot {
             let color = if line.contains("ERROR") || line.contains("[Error]") {
-                DANGER_TEXT
+                BRASA
             } else if line.contains("WARN") {
-                AMBER
+                BRONCE
             } else if line.contains("[Launch]") {
-                EMERALD
+                PATINA
             } else {
-                Color::from_rgb(0.78, 0.84, 0.92)
+                Color::from_rgb(0.84, 0.85, 0.80)
             };
             log_col = log_col.push(text(line).size(12.5).color(color));
         }
@@ -986,7 +1121,7 @@ impl LauncherApp {
             .padding(14)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| card_style(Color::from_rgb(0.03, 0.04, 0.065), BORDER_SUBTLE, 10.0));
+            .style(|_| card_style(BG_BASALTO_DEEP, BORDER_PIZARRA, 2.0));
 
         column![header, log_box]
             .spacing(14)
@@ -1009,26 +1144,37 @@ fn card_style(bg: Color, border: Color, radius: f32) -> container::Style {
     }
 }
 
-fn primary_btn_style(bg: Color) -> button::Style {
+fn primary_btn_style(status: button::Status) -> button::Style {
+    let bg = if matches!(status, button::Status::Hovered) {
+        PATINA_HOVER
+    } else {
+        PATINA
+    };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: Color::from_rgb(0.03, 0.11, 0.08),
+        text_color: BG_BASALTO,
         border: Border {
-            radius: 8.0.into(),
-            ..Default::default()
+            color: PATINA_HOVER,
+            width: 1.0,
+            radius: 2.0.into(),
         },
         ..Default::default()
     }
 }
 
-fn secondary_btn_style() -> button::Style {
+fn secondary_btn_style(status: button::Status) -> button::Style {
+    let bg = if matches!(status, button::Status::Hovered) {
+        BG_PIZARRA_ELEV
+    } else {
+        BG_PIZARRA
+    };
     button::Style {
-        background: Some(Background::Color(BG_ELEVATED)),
-        text_color: TEXT_PRIMARY,
+        background: Some(Background::Color(bg)),
+        text_color: TEXT_HUESO,
         border: Border {
-            color: BORDER_SUBTLE,
+            color: BORDER_PIZARRA,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 2.0.into(),
         },
         ..Default::default()
     }
@@ -1037,11 +1183,11 @@ fn secondary_btn_style() -> button::Style {
 fn danger_btn_style() -> button::Style {
     button::Style {
         background: Some(Background::Color(DANGER_BG)),
-        text_color: DANGER_TEXT,
+        text_color: BRASA,
         border: Border {
-            color: Color::from_rgb(0.45, 0.18, 0.22),
+            color: Color::from_rgb(0.45, 0.24, 0.19),
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 2.0.into(),
         },
         ..Default::default()
     }

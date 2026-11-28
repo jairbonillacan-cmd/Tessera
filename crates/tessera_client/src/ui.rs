@@ -1,3 +1,5 @@
+use crate::brand::{colors, BrandTextures};
+use crate::chat::{draw_chat_overlay, ChatState};
 use crate::intro::draw_devand_intro;
 use crate::keybind::{pretty_key_name, ControlAction};
 use devand_core::config::{FpsLimit, GameSettings, KeyBindings, Language};
@@ -5,8 +7,9 @@ use devand_core::i18n::Strings;
 use devand_core::time::FrameMetrics;
 use devand_core::world_meta::WorldMeta;
 use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME, STUDIO_DOMAIN, STUDIO_NAME};
+use devand_render::cloud_layer_at_pos;
 use devand_voxel::HOTBAR_BLOCKS;
-use tessera_sim::TesseraSim;
+use tessera_sim::{TesseraSim, WORLD_MAX_Y, WORLD_MIN_Y};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenState {
@@ -35,6 +38,7 @@ pub enum UiAction {
     CreateWorld { name: String, seed: u64 },
     ReturnToMainMenu,
     SettingsChanged,
+    ChatSubmitted(String),
     Quit,
 }
 
@@ -95,54 +99,75 @@ impl ClientUiState {
 
 pub fn configure_devand_egui_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgba_unmultiplied(10, 14, 22, 236);
-    visuals.panel_fill = egui::Color32::from_rgba_unmultiplied(10, 14, 22, 230);
-    visuals.override_text_color = Some(egui::Color32::from_rgb(228, 236, 248));
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 54, 74));
-    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(20, 26, 38);
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(26, 34, 48);
-    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(26, 34, 48);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 48, 68);
-    visuals.widgets.hovered.bg_stroke =
-        egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(245, 158, 11));
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(16, 185, 129);
-    visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(245, 158, 11, 70);
-    visuals.selection.stroke = egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(245, 158, 11));
+    visuals.window_fill = egui::Color32::from_rgba_unmultiplied(
+        colors::BASALTO.r(),
+        colors::BASALTO.g(),
+        colors::BASALTO.b(),
+        238,
+    );
+    visuals.panel_fill = egui::Color32::from_rgba_unmultiplied(
+        colors::BASALTO.r(),
+        colors::BASALTO.g(),
+        colors::BASALTO.b(),
+        232,
+    );
+    visuals.override_text_color = Some(colors::HUESO);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT);
+    visuals.widgets.noninteractive.bg_fill = colors::BASALTO;
+    visuals.widgets.inactive.bg_fill = colors::PIZARRA;
+    visuals.widgets.inactive.weak_bg_fill = colors::PIZARRA;
+    visuals.widgets.hovered.bg_fill = colors::PIZARRA_LIGHT;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2_f32, colors::PATINA);
+    visuals.widgets.active.bg_fill = colors::PATINA;
+    visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(
+        colors::PATINA.r(),
+        colors::PATINA.g(),
+        colors::PATINA.b(),
+        72,
+    );
+    visuals.selection.stroke = egui::Stroke::new(1.2_f32, colors::PATINA);
     ctx.set_visuals(visuals);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_client_ui(
     ctx: &egui::Context,
     ui_state: &mut ClientUiState,
+    chat: &mut ChatState,
+    brand: &BrandTextures,
     settings: &mut GameSettings,
     sim: &TesseraSim,
     metrics: &FrameMetrics,
+    elapsed_secs: f32,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
     let strings = Strings::for_lang(settings.language);
 
     match ui_state.screen {
         ScreenState::DevandIntro => {
-            if draw_devand_intro(ctx, ui_state.intro_elapsed) {
+            if draw_devand_intro(ctx, brand, ui_state.intro_elapsed) {
                 actions.push(UiAction::IntroFinished);
             }
             return actions;
         }
         ScreenState::MainMenu => {
-            draw_main_menu(ctx, ui_state, settings, sim, &strings, &mut actions);
+            draw_main_menu(ctx, ui_state, brand, settings, sim, &strings, &mut actions);
         }
         ScreenState::Paused => {
-            draw_pause_menu(ctx, ui_state, settings, &strings, &mut actions);
+            draw_pause_menu(ctx, ui_state, brand, settings, &strings, &mut actions);
         }
         ScreenState::Playing => {
             if !ui_state.hide_hud {
-                draw_gameplay_hud(ctx, sim, ui_state.show_debug_hud);
+                draw_gameplay_hud(ctx, sim, ui_state.show_debug_hud, chat.open);
+                if let Some(submitted) = draw_chat_overlay(ctx, chat) {
+                    actions.push(UiAction::ChatSubmitted(submitted));
+                }
             }
         }
     }
 
     if ui_state.show_debug_hud {
-        draw_voxium_debug_hud(ctx, settings, sim, metrics, &mut actions);
+        draw_voxium_debug_hud(ctx, settings, sim, metrics, elapsed_secs, &mut actions);
     }
 
     if let Some((msg, _)) = &ui_state.toast_message {
@@ -151,16 +176,21 @@ pub fn draw_client_ui(
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 18.0))
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(15, 22, 34, 235))
-                    .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(16, 185, 129)))
-                    .corner_radius(8.0)
+                    .fill(egui::Color32::from_rgba_unmultiplied(
+                        colors::BASALTO.r(),
+                        colors::BASALTO.g(),
+                        colors::BASALTO.b(),
+                        238,
+                    ))
+                    .stroke(egui::Stroke::new(1.2_f32, colors::PATINA))
+                    .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(16, 8))
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(msg)
-                                .size(14.0)
+                                .size(13.5)
                                 .strong()
-                                .color(egui::Color32::from_rgb(235, 248, 242)),
+                                .color(colors::HUESO),
                         );
                     });
             });
@@ -172,6 +202,7 @@ pub fn draw_client_ui(
 fn draw_main_menu(
     ctx: &egui::Context,
     ui_state: &mut ClientUiState,
+    brand: &BrandTextures,
     settings: &mut GameSettings,
     sim: &TesseraSim,
     strings: &Strings,
@@ -185,7 +216,19 @@ fn draw_main_menu(
             egui::pos2(screen_rect.min.x + 500.0, screen_rect.max.y),
         ),
         0.0,
-        egui::Color32::from_rgba_unmultiplied(9, 12, 19, 212),
+        egui::Color32::from_rgba_unmultiplied(
+            colors::BASALTO.r(),
+            colors::BASALTO.g(),
+            colors::BASALTO.b(),
+            224,
+        ),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(screen_rect.min.x + 500.0, screen_rect.min.y),
+            egui::pos2(screen_rect.min.x + 500.0, screen_rect.max.y),
+        ],
+        egui::Stroke::new(1.0_f32, colors::PIZARRA),
     );
 
     egui::Area::new(egui::Id::new("main_menu_panel"))
@@ -194,49 +237,87 @@ fn draw_main_menu(
         .show(ctx, |ui| {
             ui.set_width(405.0);
             ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{}  ·  {}", STUDIO_NAME.to_uppercase(), STUDIO_DOMAIN))
+                // Official Devand v2 Isologo badge
+                if let Some((tex, [tw, th])) = &brand.devand_isologo {
+                    let h = 15.0;
+                    let w = h * (*tw / th.max(1.0));
+                    ui.horizontal(|ui| {
+                        ui.image(egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)));
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!("·  {STUDIO_DOMAIN}"))
+                                .size(11.5)
+                                .monospace()
+                                .color(colors::BRONCE),
+                        );
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  ·  {}",
+                            STUDIO_NAME.to_uppercase(),
+                            STUDIO_DOMAIN
+                        ))
                         .size(12.0)
                         .strong()
-                        .color(egui::Color32::from_rgb(245, 158, 11)),
-                );
+                        .color(colors::BRONCE),
+                    );
+                }
+                ui.add_space(10.0);
+
+                // Official Tessera v2 Horizontal Imagotipo (`T TESSERA`)
+                if let Some((tex, [tw, th])) = &brand.tessera_imagotipo {
+                    let w = 290.0;
+                    let h = w * (*th / tw.max(1.0));
+                    ui.image(egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)));
+                } else {
+                    ui.label(
+                        egui::RichText::new(GAME_NAME.to_uppercase())
+                            .size(46.0)
+                            .strong()
+                            .color(colors::HUESO),
+                    );
+                }
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(GAME_NAME.to_uppercase())
-                        .size(46.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(244, 247, 252)),
-                );
-                ui.label(
-                    egui::RichText::new(format!("{ENGINE_NAME} {ENGINE_VERSION} · Vulkan 1.4 · 4× MSAA"))
-                        .size(12.5)
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                    egui::RichText::new(format!(
+                        "SURVIVE WHAT YOU AWAKEN  ·  {ENGINE_NAME} · Y -512..512"
+                    ))
+                    .size(11.0)
+                    .monospace()
+                    .color(colors::PATINA),
                 );
                 ui.add_space(20.0);
 
                 match ui_state.sub_panel {
                     MenuSubPanel::Home => {
                         egui::Frame::NONE
-                            .fill(egui::Color32::from_rgba_unmultiplied(22, 29, 44, 220))
-                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 58, 82)))
-                            .corner_radius(8.0)
+                            .fill(egui::Color32::from_rgba_unmultiplied(
+                                colors::PIZARRA.r(),
+                                colors::PIZARRA.g(),
+                                colors::PIZARRA.b(),
+                                210,
+                            ))
+                            .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
+                            .corner_radius(4.0)
                             .inner_margin(egui::Margin::symmetric(14, 10))
                             .show(ui, |ui| {
                                 ui.set_width(366.0);
                                 ui.label(
                                     egui::RichText::new("ACTIVE WORLD")
                                         .size(10.5)
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                        .monospace()
+                                        .color(colors::BRONCE),
                                 );
                                 ui.label(
                                     egui::RichText::new(&sim.world_meta.name)
                                         .size(16.0)
                                         .strong()
-                                        .color(egui::Color32::WHITE),
+                                        .color(colors::HUESO),
                                 );
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Woodland Playground · Seed {} · {}",
+                                        "Seed {} · Y {WORLD_MIN_Y}..{WORLD_MAX_Y} · {}",
                                         sim.world_meta.seed,
                                         if settings.vsync {
                                             "VSync".to_string()
@@ -244,8 +325,9 @@ fn draw_main_menu(
                                             settings.fps_limit.label()
                                         }
                                     ))
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(160, 174, 196)),
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(colors::HUESO_MUTED),
                                 );
                             });
 
@@ -253,13 +335,13 @@ fn draw_main_menu(
 
                         let play_btn = egui::Button::new(
                             egui::RichText::new(format!("▶  {}", strings.continue_game))
-                                .size(18.0)
+                                .size(17.5)
                                 .strong()
-                                .color(egui::Color32::from_rgb(8, 22, 18)),
+                                .color(colors::BASALTO),
                         )
-                        .fill(egui::Color32::from_rgb(16, 185, 129))
+                        .fill(colors::PATINA)
                         .min_size(egui::vec2(394.0, 48.0))
-                        .corner_radius(8.0);
+                        .corner_radius(4.0);
                         if ui.add(play_btn).clicked() {
                             actions.push(UiAction::Play);
                         }
@@ -634,6 +716,7 @@ fn draw_controls_panel(
 fn draw_pause_menu(
     ctx: &egui::Context,
     ui_state: &mut ClientUiState,
+    brand: &BrandTextures,
     settings: &mut GameSettings,
     strings: &Strings,
     actions: &mut Vec<UiAction>,
@@ -642,7 +725,7 @@ fn draw_pause_menu(
     painter.rect_filled(
         ctx.screen_rect(),
         0.0,
-        egui::Color32::from_rgba_unmultiplied(6, 9, 15, 165),
+        egui::Color32::from_rgba_unmultiplied(12, 16, 17, 178),
     );
 
     egui::Area::new(egui::Id::new("pause_menu"))
@@ -650,23 +733,30 @@ fn draw_pause_menu(
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(14, 19, 29, 245))
-                .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(52, 66, 92)))
-                .corner_radius(12.0)
+                .fill(egui::Color32::from_rgba_unmultiplied(
+                    colors::BASALTO.r(),
+                    colors::BASALTO.g(),
+                    colors::BASALTO.b(),
+                    246,
+                ))
+                .stroke(egui::Stroke::new(1.2_f32, colors::PIZARRA_LIGHT))
+                .corner_radius(8.0)
                 .inner_margin(24.0)
                 .show(ui, |ui| {
                     ui.set_width(396.0);
                     ui.vertical_centered(|ui| {
+                        if let Some((tex, [tw, th])) = &brand.tessera_imagotipo {
+                            let w = 210.0;
+                            let h = w * (*th / tw.max(1.0));
+                            ui.image(egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)));
+                            ui.add_space(6.0);
+                        }
                         ui.label(
                             egui::RichText::new("PAUSED")
-                                .size(24.0)
+                                .size(13.0)
+                                .monospace()
                                 .strong()
-                                .color(egui::Color32::WHITE),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("{STUDIO_NAME} · {GAME_NAME}"))
-                                .size(12.0)
-                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                                .color(colors::BRONCE),
                         );
                     });
                     ui.add_space(16.0);
@@ -689,11 +779,11 @@ fn draw_pause_menu(
                         egui::RichText::new(strings.resume)
                             .size(16.0)
                             .strong()
-                            .color(egui::Color32::from_rgb(8, 22, 18)),
+                            .color(colors::BASALTO),
                     )
-                    .fill(egui::Color32::from_rgb(16, 185, 129))
+                    .fill(colors::PATINA)
                     .min_size(egui::vec2(394.0, 42.0))
-                    .corner_radius(8.0);
+                    .corner_radius(4.0);
                     if ui.add(resume_btn).clicked() {
                         actions.push(UiAction::Resume);
                     }
@@ -725,7 +815,7 @@ fn draw_pause_menu(
         });
 }
 
-fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool) {
+fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool, chat_open: bool) {
     let player = sim.player();
     let center = ctx.screen_rect().center();
     let painter = ctx.layer_painter(egui::LayerId::new(
@@ -733,7 +823,7 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool) {
         egui::Id::new("crosshair"),
     ));
 
-    if player.camera_mode == devand_physics::CameraMode::FirstPerson {
+    if player.camera_mode == devand_physics::CameraMode::FirstPerson && !chat_open {
         let stroke =
             egui::Stroke::new(2.0_f32, egui::Color32::from_rgba_unmultiplied(245, 248, 255, 225));
         let shadow =
@@ -776,16 +866,16 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool) {
                     tags.push("SNEAK (Edge Lock)".to_string());
                 }
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 24, 200))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(245, 158, 11)))
-                    .corner_radius(6.0)
+                    .fill(egui::Color32::from_rgba_unmultiplied(18, 24, 25, 215))
+                    .stroke(egui::Stroke::new(1.0_f32, colors::PATINA))
+                    .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(tags.join("  ·  "))
                                 .size(12.0)
                                 .strong()
-                                .color(egui::Color32::from_rgb(248, 224, 174)),
+                                .color(colors::HUESO),
                         );
                     });
             });
@@ -801,13 +891,13 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool) {
                     egui::RichText::new(selected_block.def().display_name)
                         .size(13.0)
                         .strong()
-                        .color(egui::Color32::from_rgb(246, 248, 252)),
+                        .color(colors::HUESO),
                 );
                 ui.add_space(5.0);
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(11, 15, 22, 225))
-                    .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(46, 58, 80)))
-                    .corner_radius(10.0)
+                    .fill(egui::Color32::from_rgba_unmultiplied(18, 24, 25, 228))
+                    .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
+                    .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(8, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -822,22 +912,22 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool) {
                                 let p = ui.painter();
                                 p.rect_filled(
                                     rect,
-                                    6.0,
+                                    3.0,
                                     if active {
-                                        egui::Color32::from_rgb(34, 44, 62)
+                                        colors::PIZARRA
                                     } else {
-                                        egui::Color32::from_rgb(18, 24, 34)
+                                        colors::BASALTO_DEEP
                                     },
                                 );
                                 p.rect_stroke(
                                     rect,
-                                    6.0,
+                                    3.0,
                                     egui::Stroke::new(
-                                        if active { 2.2_f32 } else { 1.0_f32 },
+                                        if active { 2.0_f32 } else { 1.0_f32 },
                                         if active {
-                                            egui::Color32::from_rgb(245, 158, 11)
+                                            colors::PATINA
                                         } else {
-                                            egui::Color32::from_rgb(44, 54, 72)
+                                            colors::PIZARRA_LIGHT
                                         },
                                     ),
                                     egui::StrokeKind::Inside,
@@ -861,11 +951,11 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool) {
                                     );
                                     p.rect_filled(leaf, 3.0, col);
                                 } else {
-                                    p.rect_filled(swatch, 3.0, col);
+                                    p.rect_filled(swatch, 2.0, col);
                                     if def.light_radius > 0.0 {
                                         p.rect_filled(
                                             swatch.shrink(5.0),
-                                            2.0,
+                                            1.0,
                                             egui::Color32::from_rgb(255, 242, 180),
                                         );
                                     }
@@ -876,7 +966,7 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool) {
                                     egui::Align2::LEFT_TOP,
                                     format!("{}", i + 1),
                                     egui::FontId::monospace(10.0),
-                                    egui::Color32::from_rgb(190, 202, 220),
+                                    if active { colors::PATINA } else { colors::HUESO_MUTED },
                                 );
                             }
                         });
@@ -894,6 +984,7 @@ fn draw_voxium_debug_hud(
     settings: &mut GameSettings,
     sim: &TesseraSim,
     metrics: &FrameMetrics,
+    elapsed_secs: f32,
     actions: &mut Vec<UiAction>,
 ) {
     let player = sim.player();
@@ -904,11 +995,11 @@ fn draw_voxium_debug_hud(
         block_pos.z.div_euclid(devand_voxel::CHUNK_SIZE as i32),
     );
     let fps_color = if metrics.fps >= 120.0 {
-        egui::Color32::from_rgb(52, 211, 153) // Emerald
+        colors::PATINA
     } else if metrics.fps >= 60.0 {
-        egui::Color32::from_rgb(251, 191, 36) // Warm Amber
+        colors::BRONCE
     } else {
-        egui::Color32::from_rgb(248, 113, 113) // Coral
+        colors::BRASA
     };
 
     // LEFT COLUMN: Complete Performance, Frametime Graph, Engine, World & Player Diagnostics
@@ -918,12 +1009,12 @@ fn draw_voxium_debug_hud(
         .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 12.0))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(9, 13, 21, 218))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 60, 84)))
-                .corner_radius(8.0)
+                .fill(egui::Color32::from_rgba_unmultiplied(15, 20, 21, 224))
+                .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
+                .corner_radius(4.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
-                    ui.set_width(372.0);
+                    ui.set_width(376.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
@@ -931,14 +1022,14 @@ fn draw_voxium_debug_hud(
                             ))
                             .size(12.5)
                             .strong()
-                            .color(egui::Color32::from_rgb(245, 158, 11)),
+                            .color(colors::PATINA),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new("[F3]")
                                     .size(11.0)
                                     .monospace()
-                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                                    .color(colors::BRONCE),
                             );
                         });
                     });
@@ -969,20 +1060,20 @@ fn draw_voxium_debug_hud(
                     // Live 120-frame Frametime Sparkline Graph
                     ui.add_space(4.0);
                     let (graph_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(364.0, 46.0),
+                        egui::vec2(368.0, 46.0),
                         egui::Sense::hover(),
                     );
                     let painter = ui.painter();
                     painter.rect_filled(
                         graph_rect,
-                        4.0,
-                        egui::Color32::from_rgba_unmultiplied(6, 9, 15, 220),
+                        2.0,
+                        egui::Color32::from_rgba_unmultiplied(11, 15, 16, 232),
                     );
                     let max_ms = metrics.peak_frame_ms.clamp(16.7, 50.0);
                     // 60 FPS (16.67ms) & 144 FPS (6.94ms) reference guide lines
                     for (ref_ms, col) in [
-                        (16.67f32, egui::Color32::from_rgba_unmultiplied(245, 158, 11, 70)),
-                        (6.94f32, egui::Color32::from_rgba_unmultiplied(16, 185, 129, 75)),
+                        (16.67f32, egui::Color32::from_rgba_unmultiplied(186, 156, 119, 85)),
+                        (6.94f32, egui::Color32::from_rgba_unmultiplied(165, 217, 194, 90)),
                     ] {
                         let y = graph_rect.max.y - (ref_ms / max_ms).clamp(0.0, 1.0) * graph_rect.height();
                         painter.line_segment(
@@ -998,11 +1089,11 @@ fn draw_voxium_debug_hud(
                             let h = (ms / max_ms).clamp(0.04, 1.0) * (graph_rect.height() - 2.0);
                             let x = graph_rect.min.x + ((start_idx + i) as f32) * bar_w;
                             let bar_col = if ms <= 8.4 {
-                                egui::Color32::from_rgb(16, 185, 129)
+                                colors::PATINA
                             } else if ms <= 16.7 {
-                                egui::Color32::from_rgb(245, 158, 11)
+                                colors::BRONCE
                             } else {
-                                egui::Color32::from_rgb(239, 68, 68)
+                                colors::BRASA
                             };
                             painter.rect_filled(
                                 egui::Rect::from_min_max(
@@ -1044,9 +1135,16 @@ fn draw_voxium_debug_hud(
 
                     // Spatial World & Player Telemetry
                     ui.monospace(format!(
-                        "World: {} (Seed {})",
+                        "World: {} (Seed {} · Y {WORLD_MIN_Y}..{WORLD_MAX_Y})",
                         sim.world_meta.name, sim.world_meta.seed
                     ));
+                    let cloud_zone = cloud_layer_at_pos(
+                        player.pos + glam::Vec3::Y * player.eye_height,
+                        elapsed_secs,
+                    )
+                    .map(|l| format!("INSIDE {}", l.name))
+                    .unwrap_or_else(|| "Clear Sky".to_string());
+                    ui.monospace(format!("Atmosphere: {cloud_zone}  (T or / for Chat)"));
                     ui.monospace(format!(
                         "XYZ:   {:>7.2} / {:>6.2} / {:>7.2}",
                         player.pos.x, player.pos.y, player.pos.z
@@ -1108,9 +1206,9 @@ fn draw_voxium_debug_hud(
         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(9, 13, 21, 218))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 60, 84)))
-                .corner_radius(8.0)
+                .fill(egui::Color32::from_rgba_unmultiplied(15, 20, 21, 224))
+                .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
+                .corner_radius(4.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.set_width(276.0);
@@ -1118,7 +1216,7 @@ fn draw_voxium_debug_hud(
                         egui::RichText::new("LIVE ATMOSPHERE & FPS TUNING")
                             .size(11.0)
                             .strong()
-                            .color(egui::Color32::from_rgb(16, 185, 129)),
+                            .color(colors::PATINA),
                     );
                     ui.add_space(4.0);
                     let mut changed = false;
@@ -1191,12 +1289,12 @@ fn menu_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(
             egui::RichText::new(label)
-                .size(15.0)
-                .color(egui::Color32::from_rgb(226, 232, 240)),
+                .size(14.5)
+                .color(colors::HUESO),
         )
-        .fill(egui::Color32::from_rgb(24, 32, 46))
+        .fill(colors::PIZARRA)
         .min_size(egui::vec2(394.0, 38.0))
-        .corner_radius(8.0),
+        .corner_radius(4.0),
     )
 }
 
@@ -1204,11 +1302,11 @@ fn menu_danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(
             egui::RichText::new(label)
-                .size(14.5)
-                .color(egui::Color32::from_rgb(252, 165, 165)),
+                .size(14.0)
+                .color(colors::BRASA),
         )
-        .fill(egui::Color32::from_rgb(44, 22, 28))
+        .fill(egui::Color32::from_rgb(42, 24, 22))
         .min_size(egui::vec2(394.0, 36.0))
-        .corner_radius(8.0),
+        .corner_radius(4.0),
     )
 }

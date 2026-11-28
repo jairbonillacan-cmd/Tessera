@@ -7,3 +7,4 @@ authors.workspace = true
 [dependencies]
 devand_core = { workspace = true }
 iced = { workspace = true }
+png = { workspace = true }

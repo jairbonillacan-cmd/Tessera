@@ -4,9 +4,19 @@ use devand_voxel::{
 use glam::{IVec3, Vec3};
 
 pub const FLAT_SURFACE_Y: i32 = 16;
+pub const WORLD_MIN_Y: i32 = -512;
+pub const WORLD_MAX_Y: i32 = 512;
+pub const WORLD_MIN_CHUNK_Y: i32 = WORLD_MIN_Y / CHUNK_SIZE as i32; // -16
+pub const WORLD_MAX_CHUNK_Y: i32 = (WORLD_MAX_Y / CHUNK_SIZE as i32) - 1; // 15
 
-/// Generates a crisp layered flat world chunk (`y = 0..11 Stone`, `12..14 Dirt`, `15 Grass`).
+/// Generates a crisp layered flat world chunk spanning `y = -512..+512`:
+/// - `y = -512..-1`: uniform deep stone strata (instant zero-overhead palette storage until dug!)
+/// - `y = 0..11`: stone, `12..14`: dirt, `15`: grass
+/// - `y = 16..511`: buildable open sky up to the stratospheric cloud decks
 pub fn generate_flat_chunk(coord: IVec3) -> Chunk {
+    if coord.y < WORLD_MIN_CHUNK_Y || coord.y > WORLD_MAX_CHUNK_Y {
+        return Chunk::new_empty(coord);
+    }
     if coord.y < 0 {
         return Chunk {
             coord,

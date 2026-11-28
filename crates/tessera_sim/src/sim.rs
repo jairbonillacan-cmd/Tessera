@@ -1,5 +1,6 @@
 use crate::flat_world::{
     build_woodland_grove, generate_flat_chunk, stamp_playground_structures, FLAT_SURFACE_Y,
+    WORLD_MAX_CHUNK_Y, WORLD_MAX_Y, WORLD_MIN_CHUNK_Y, WORLD_MIN_Y,
 };
 use devand_core::world_meta::{save_world_meta, unix_now, world_dir, WorldMeta};
 use devand_physics::{CameraMode, MoveInput, PlayerController};
@@ -132,8 +133,8 @@ impl TesseraSim {
                 .unwrap();
             controller.step(&self.voxel_world, input, dt);
 
-            // Safety catch if player somehow falls below void
-            if controller.pos.y < -24.0 {
+            // Safety catch if player somehow falls below the -512 bedrock abyss
+            if controller.pos.y < (WORLD_MIN_Y as f32 - 32.0) {
                 controller.pos = Vec3::new(0.5, (FLAT_SURFACE_Y + 2) as f32, 10.5);
                 controller.vel = Vec3::ZERO;
             }
@@ -164,8 +165,8 @@ impl TesseraSim {
             }
             return false;
         }
-        if hit.block_pos.y <= 0 {
-            return false; // Keep bedrock floor intact
+        if hit.block_pos.y <= WORLD_MIN_Y {
+            return false; // Keep -512 bedrock floor intact
         }
         self.voxel_world
             .set_block(hit.block_pos, BlockId::AIR, true)
@@ -179,7 +180,7 @@ impl TesseraSim {
             return false;
         }
         let target = hit.place_pos;
-        if target.y < 0 || target.y >= 128 {
+        if target.y < WORLD_MIN_Y || target.y >= WORLD_MAX_Y {
             return false;
         }
 
@@ -205,10 +206,15 @@ impl TesseraSim {
         p.camera_mode
     }
 
-    /// Streams flat chunks in a circular radius around the player and stamps playground landmarks once.
+    /// Streams chunks across the full `y = -512..+512` vertical world (`cy = -16..=15`):
+    /// always keeps surface (`cy = 0`) + sub-surface (`cy = -1`) in horizontal view while streaming
+    /// the player's local vertical band `(center_cy - 1 ..= center_cy + 1)` cleanly at any altitude!
     pub fn stream_chunks_around_player(&mut self, max_new: usize) {
         let player_pos = self.player().pos;
         let center_cx = (player_pos.x.floor() as i32).div_euclid(CHUNK_SIZE as i32);
+        let center_cy = (player_pos.y.floor() as i32)
+            .div_euclid(CHUNK_SIZE as i32)
+            .clamp(WORLD_MIN_CHUNK_Y, WORLD_MAX_CHUNK_Y);
         let center_cz = (player_pos.z.floor() as i32).div_euclid(CHUNK_SIZE as i32);
         let r = self.render_distance;
         let wpath = self.world_path();
@@ -219,20 +225,46 @@ impl TesseraSim {
                 if dx * dx + dz * dz > r * r + 1 {
                     continue;
                 }
-                for cy in 0..=1 {
+                let local_r = dx.abs().max(dz.abs());
+                // Always keep surface (cy=0) & sub-surface (cy=-1) visible even when soaring above clouds
+                for cy in [-1, 0, 1] {
+                    if cy == 1 && local_r > 3 {
+                        continue;
+                    }
                     let coord = IVec3::new(center_cx + dx, cy, center_cz + dz);
                     if !self.voxel_world.has_chunk(coord) {
                         needed.push(coord);
                     }
                 }
+                // Stream local vertical neighborhood around player when digging deep (-512) or flying high (+512)
+                if local_r <= 3 {
+                    let y_lo = (center_cy - 1).max(WORLD_MIN_CHUNK_Y);
+                    let y_hi = (center_cy + 1).min(WORLD_MAX_CHUNK_Y);
+                    for cy in y_lo..=y_hi {
+                        if cy >= -1 && cy <= 1 {
+                            continue;
+                        }
+                        let coord = IVec3::new(center_cx + dx, cy, center_cz + dz);
+                        if !self.voxel_world.has_chunk(coord) {
+                            needed.push(coord);
+                        }
+                    }
+                }
             }
         }
 
-        // Sort closest-first so immediate area loads instantaneously
+        // Sort closest-first, prioritizing the sunlit surface layer (`cy = 0`) so terrain stays
+        // immediately visible beneath you even when flying high above the cloud decks!
         needed.sort_by_key(|c| {
             let dx = c.x - center_cx;
+            let dy = c.y - center_cy;
             let dz = c.z - center_cz;
-            dx * dx + dz * dz + c.y
+            let horiz = dx * dx + dz * dz;
+            if c.y == 0 {
+                horiz
+            } else {
+                horiz + dy * dy + 6
+            }
         });
 
         let mut loaded_any_saved = false;

@@ -80,6 +80,9 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         }
     }
 
+    // Volumetric inside-cloud mist envelops the sky smoothly when flying inside any cloud deck!
+    col = applyInsideCloudFog(col, uFrame.cameraPos.xyz, dir, 500.0, sunDir, uFrame.cameraPos.w);
+
     // Pure Linear HDR output (Bloom & AgX Tonemapping happen in post.slang!)
     return float4(col, 1.0);
 }

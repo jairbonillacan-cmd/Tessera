@@ -300,5 +300,8 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float3 fogColor = evalPhysicalSkyHDR(-V, L);
     color = lerp(color, fogColor, totalFog);
 
+    // Volumetric cloud mist wraps voxels smoothly whenever camera flies inside a cloud deck!
+    color = applyInsideCloudFog(color, uFrame.cameraPos.xyz, -V, camDist, L, uFrame.cameraPos.w);
+
     return float4(color, 1.0);
 }
