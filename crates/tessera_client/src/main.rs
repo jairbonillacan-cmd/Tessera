@@ -211,31 +211,6 @@ impl TesseraApp {
         action.keycode(&self.settings.keybindings) == Some(code)
     }
 
-    fn build_move_input(&mut self) -> MoveInput {
-        let forward = (self.is_action_down(ControlAction::MoveForward) as i32
-            - self.is_action_down(ControlAction::MoveBackward) as i32) as f32;
-        let right = (self.is_action_down(ControlAction::MoveRight) as i32
-            - self.is_action_down(ControlAction::MoveLeft) as i32) as f32;
-        let jump_held = self.is_action_down(ControlAction::Jump);
-        let sneak = self.is_action_down(ControlAction::Sneak);
-        let sprint = self.is_action_down(ControlAction::Sprint);
-
-        let input = MoveInput {
-            forward,
-            right,
-            jump_held,
-            jump_just_pressed: self.jump_just_pressed,
-            sprint,
-            sneak,
-            fly_up: jump_held,
-            fly_down: sneak,
-            toggle_fly: self.toggle_fly_pressed,
-        };
-        self.jump_just_pressed = false;
-        self.toggle_fly_pressed = false;
-        input
-    }
-
     fn finish_intro(&mut self) {
         self.ui_state.screen = self.ui_state.after_intro_screen;
         self.timestep.reset();
@@ -345,18 +320,54 @@ impl TesseraApp {
         }
 
         // 1. Fixed 60 Hz Simulation Step
+        // IMPORTANT: Edge-triggered inputs (`jump_just_pressed`, `toggle_fly_pressed`) are ONLY
+        // consumed when a 60 Hz simulation tick actually runs — preventing dropped Space taps at >60 FPS!
         let sim_start = Instant::now();
         let is_playing = self.ui_state.screen == ScreenState::Playing;
-        let move_input = if is_playing && self.auto_capture_path.is_none() {
-            self.build_move_input()
-        } else {
+        let allow_input = is_playing && self.auto_capture_path.is_none();
+        if !allow_input {
             self.jump_just_pressed = false;
             self.toggle_fly_pressed = false;
-            MoveInput::default()
+        }
+
+        let forward_axis = if allow_input {
+            (self.is_action_down(ControlAction::MoveForward) as i32
+                - self.is_action_down(ControlAction::MoveBackward) as i32) as f32
+        } else {
+            0.0
         };
+        let right_axis = if allow_input {
+            (self.is_action_down(ControlAction::MoveRight) as i32
+                - self.is_action_down(ControlAction::MoveLeft) as i32) as f32
+        } else {
+            0.0
+        };
+        let jump_held = allow_input && self.is_action_down(ControlAction::Jump);
+        let sneak = allow_input && self.is_action_down(ControlAction::Sneak);
+        let sprint = allow_input && self.is_action_down(ControlAction::Sprint);
 
         let sim = &mut self.sim;
+        let jump_edge = &mut self.jump_just_pressed;
+        let fly_edge = &mut self.toggle_fly_pressed;
         let alpha = self.timestep.advance(frame_dt, |dt| {
+            let move_input = if allow_input {
+                let mi = MoveInput {
+                    forward: forward_axis,
+                    right: right_axis,
+                    jump_held,
+                    jump_just_pressed: *jump_edge,
+                    sprint,
+                    sneak,
+                    fly_up: jump_held,
+                    fly_down: sneak,
+                    toggle_fly: *fly_edge,
+                };
+                *jump_edge = false;
+                *fly_edge = false;
+                mi
+            } else {
+                MoveInput::default()
+            };
             sim.tick(move_input, dt, is_playing);
         });
         self.metrics.sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;

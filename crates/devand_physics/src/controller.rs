@@ -1,5 +1,5 @@
 use crate::aabb::{collect_world_colliders, sweep_axis, Aabb};
-use devand_voxel::{raycast_world, BlockSampler};
+use devand_voxel::{raycast_world_ex, BlockSampler};
 use glam::{Mat4, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,8 +100,8 @@ impl PlayerController {
     const GRAVITY: f32 = 26.5;
     const JUMP_VELOCITY: f32 = 8.85;
     const STEP_UP_HEIGHT: f32 = 0.56;
-    const COYOTE_SECS: f32 = 0.105;
-    const JUMP_BUFFER_SECS: f32 = 0.125;
+    const COYOTE_SECS: f32 = 0.115;
+    const JUMP_BUFFER_SECS: f32 = 0.165;
     const STAND_EYE: f32 = 1.62;
     const SNEAK_EYE: f32 = 1.28;
 
@@ -200,17 +200,10 @@ impl PlayerController {
         if self.double_tap_space_timer > 0.0 {
             self.double_tap_space_timer = (self.double_tap_space_timer - dt).max(0.0);
         }
+        // Dedicated Fly key (`F` by default) toggles flying cleanly without interfering with rapid jumping!
         if input.toggle_fly {
             self.flying = !self.flying;
             self.vel.y = 0.0;
-        } else if input.jump_just_pressed {
-            if self.double_tap_space_timer > 0.0 {
-                self.flying = !self.flying;
-                self.vel.y = 0.0;
-                self.double_tap_space_timer = 0.0;
-            } else {
-                self.double_tap_space_timer = 0.26;
-            }
         }
 
         let forward_flat = Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin()).normalize_or_zero();
@@ -294,7 +287,9 @@ impl PlayerController {
             self.vel.x += (target_horiz.x - self.vel.x) * alpha;
             self.vel.z += (target_horiz.z - self.vel.z) * alpha;
 
-            if self.jump_buffer_timer > 0.0 && self.coyote_timer > 0.0 {
+            // Responsive jumping: supports BOTH holding Space to bunny-hop continuously AND buffered taps!
+            let wants_jump = self.jump_buffer_timer > 0.0 || (input.jump_held && self.on_ground);
+            if wants_jump && self.coyote_timer > 0.0 {
                 self.vel.y = Self::JUMP_VELOCITY;
                 self.on_ground = false;
                 self.coyote_timer = 0.0;
@@ -516,7 +511,9 @@ impl PlayerController {
             CameraMode::ThirdPersonBack => {
                 let desired_dist = 4.4;
                 let back_dir = -forward;
-                let dist = if let Some(hit) = raycast_world(sampler, head, back_dir, desired_dist) {
+                let dist = if let Some(hit) =
+                    raycast_world_ex(sampler, head, back_dir, desired_dist, true, false)
+                {
                     (hit.distance - 0.30).max(0.85)
                 } else {
                     desired_dist
@@ -541,7 +538,9 @@ impl PlayerController {
                 let front_dir = Vec3::new(forward.x, (-forward.y * 0.55 + 0.10).clamp(-0.65, 0.72), forward.z)
                     .normalize_or_zero();
                 let pivot = head - Vec3::Y * 0.24;
-                let dist = if let Some(hit) = raycast_world(sampler, pivot, front_dir, desired_dist) {
+                let dist = if let Some(hit) =
+                    raycast_world_ex(sampler, pivot, front_dir, desired_dist, true, false)
+                {
                     (hit.distance - 0.28).max(0.95)
                 } else {
                     desired_dist
@@ -601,4 +600,56 @@ pub struct CameraMatrices {
     pub view: Mat4,
     pub proj: Mat4,
     pub view_proj: Mat4,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devand_voxel::{BlockId, BlockSampler};
+    use glam::IVec3;
+
+    struct FlatFloor;
+    impl BlockSampler for FlatFloor {
+        fn get_block(&self, p: IVec3) -> BlockId {
+            if p.y < 16 {
+                BlockId::STONE
+            } else {
+                BlockId::AIR
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_jumping_while_holding_space_never_stalls_or_flies() {
+        let world = FlatFloor;
+        let mut p = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.0, 0.0);
+        let dt = 1.0 / 60.0;
+
+        // Settle cleanly onto the floor
+        for _ in 0..5 {
+            p.step(&world, MoveInput::default(), dt);
+        }
+        assert!(p.on_ground);
+
+        // Hold Space continuously for 2.5 seconds (150 ticks): must perform >= 3 consecutive jumps!
+        let mut jumps_detected = 0;
+        let mut prev_on_ground = true;
+        for _ in 0..150 {
+            let inp = MoveInput {
+                forward: 1.0,
+                jump_held: true,
+                ..Default::default()
+            };
+            p.step(&world, inp, dt);
+            assert!(!p.flying, "Holding space must never toggle fly mode");
+            if prev_on_ground && !p.on_ground && p.vel.y > 4.0 {
+                jumps_detected += 1;
+            }
+            prev_on_ground = p.on_ground;
+        }
+        assert!(
+            jumps_detected >= 3,
+            "Expected >= 3 consecutive jumps while holding Space, got {jumps_detected}"
+        );
+    }
 }

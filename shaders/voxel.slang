@@ -56,7 +56,7 @@ VSOutput vsMain(VSInput input) {
 
     if (isFoliage) {
         float t = uFrame.cameraPos.w;
-        float amp = isCutout ? ((1.0 - input.uv.y) * 0.062) : 0.030;
+        float amp = isCutout ? ((1.0 - input.uv.y) * 0.062) : 0.014;
         float wave = sin(t * 1.9 + worldPos.x * 0.72 + worldPos.z * 0.52) * 0.65
                    + sin(t * 3.4 + worldPos.x * 1.35 - worldPos.z * 0.92) * 0.35;
         worldPos.x += wave * amp;

@@ -8,18 +8,31 @@ pub struct RaycastHit {
     pub place_pos: IVec3,
     pub normal: IVec3,
     pub block_id: BlockId,
+    pub is_tree: bool,
     pub distance: f32,
     pub hit_point: Vec3,
     pub selection_min: Vec3,
     pub selection_max: Vec3,
 }
 
-/// Exact Amanatides & Woo 3D DDA voxel raycaster with sub-voxel AABB precision.
+/// Exact Amanatides & Woo 3D DDA voxel raycaster with 0.25m sub-voxel & sculpted tree precision.
 pub fn raycast_world<S: BlockSampler>(
     sampler: &S,
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
+) -> Option<RaycastHit> {
+    raycast_world_ex(sampler, origin, direction, max_distance, true, true)
+}
+
+/// Configurable raycaster allowing camera pullback to collide with solid trunks while ignoring leaves.
+pub fn raycast_world_ex<S: BlockSampler>(
+    sampler: &S,
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+    include_trees: bool,
+    include_tree_foliage: bool,
 ) -> Option<RaycastHit> {
     let dir = direction.normalize_or_zero();
     if dir.length_squared() < 1e-6 {
@@ -68,6 +81,7 @@ pub fn raycast_world<S: BlockSampler>(
     let mut t = 0.0f32;
     let mut normal = IVec3::ZERO;
     let mut sub_boxes = Vec::with_capacity(32);
+    let mut tree_boxes = Vec::with_capacity(32);
 
     while t <= max_distance {
         let block = sampler.get_block(voxel);
@@ -87,7 +101,6 @@ pub fn raycast_world<S: BlockSampler>(
                         }
                     }
                     if let Some((hit_t, hit_n, _, _)) = best {
-                        // Show selection box around the combined sub-voxel bounds
                         let (mut smin, mut smax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
                         for &(bmin, bmax) in &sub_boxes {
                             smin = smin.min(bmin);
@@ -99,6 +112,7 @@ pub fn raycast_world<S: BlockSampler>(
                             place_pos: voxel + use_normal,
                             normal: use_normal,
                             block_id: block,
+                            is_tree: false,
                             distance: hit_t,
                             hit_point: origin + dir * hit_t,
                             selection_min: smin,
@@ -113,11 +127,51 @@ pub fn raycast_world<S: BlockSampler>(
                     place_pos: voxel + normal,
                     normal,
                     block_id: block,
+                    is_tree: false,
                     distance: t,
                     hit_point: origin + dir * t,
                     selection_min: min,
                     selection_max: min + Vec3::ONE,
                 });
+            }
+        } else if include_trees {
+            // Check 0.25m sculpted tree micro-voxels inside this 1x1x1m cell!
+            tree_boxes.clear();
+            sampler.tree_cell_boxes(voxel, &mut tree_boxes);
+            if !tree_boxes.is_empty() {
+                let mut best: Option<(f32, IVec3, bool)> = None;
+                let (mut smin, mut smax) =
+                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+                for &(bmin, bmax, _tile, is_foliage) in &tree_boxes {
+                    if is_foliage && !include_tree_foliage {
+                        continue;
+                    }
+                    smin = smin.min(bmin);
+                    smax = smax.max(bmax);
+                    if let Some((hit_t, hit_n)) = ray_aabb(origin, dir, bmin, bmax) {
+                        if hit_t <= max_distance && best.map_or(true, |(bt, _, _)| hit_t < bt) {
+                            best = Some((hit_t, hit_n, is_foliage));
+                        }
+                    }
+                }
+                if let Some((hit_t, hit_n, is_foliage)) = best {
+                    let use_normal = if hit_n != IVec3::ZERO { hit_n } else { normal };
+                    return Some(RaycastHit {
+                        block_pos: voxel,
+                        place_pos: voxel + use_normal,
+                        normal: use_normal,
+                        block_id: if is_foliage {
+                            BlockId::BRANCH_CLUSTER
+                        } else {
+                            BlockId::WOOD
+                        },
+                        is_tree: true,
+                        distance: hit_t,
+                        hit_point: origin + dir * hit_t,
+                        selection_min: smin,
+                        selection_max: smax,
+                    });
+                }
             }
         }
 

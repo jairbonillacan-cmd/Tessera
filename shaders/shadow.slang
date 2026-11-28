@@ -33,7 +33,7 @@ VSOutput vsShadow(VSInput input) {
     // Matching gentle stacked sine-wave wind sway so shadows sway smoothly with leaves
     if (isFoliage) {
         float t = uFrame.cameraPos.w;
-        float amp = isCutout ? ((1.0 - input.uv.y) * 0.055) : 0.028;
+        float amp = isCutout ? ((1.0 - input.uv.y) * 0.055) : 0.014;
         float wave = sin(t * 1.9 + worldPos.x * 0.7 + worldPos.z * 0.5) * 0.65
                    + sin(t * 3.3 + worldPos.x * 1.3 - worldPos.z * 0.9) * 0.35;
         worldPos.x += wave * amp;

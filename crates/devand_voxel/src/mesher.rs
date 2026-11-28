@@ -109,6 +109,8 @@ pub trait BlockSampler: Sync {
     fn extra_colliders(&self) -> &[(Vec3, Vec3)] {
         &[]
     }
+    /// Sub-meter (0.25m) tree micro-voxel AABBs inside a 1x1x1m world block cell `(min, max, tile, is_foliage)`.
+    fn tree_cell_boxes(&self, _block_pos: IVec3, _out: &mut Vec<(Vec3, Vec3, u8, bool)>) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

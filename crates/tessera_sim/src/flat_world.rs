@@ -466,5 +466,7 @@ pub fn build_woodland_grove(seed: u64) -> WoodlandPropMesh {
         }
     }
 
+    // Build the 100% neighbor-culled, zero-Z-fighting 0.25m tree mesh & exact trunk colliders!
+    mesh.rebuild_tree_geometry();
     mesh
 }

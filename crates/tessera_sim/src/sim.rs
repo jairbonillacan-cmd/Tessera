@@ -41,6 +41,7 @@ impl TesseraSim {
         let prop_mesh = build_woodland_grove(meta.seed);
         let mut voxel_world = VoxelWorld::new();
         voxel_world.prop_colliders = prop_mesh.colliders.clone();
+        voxel_world.tree_cells = prop_mesh.build_raycast_cell_map();
 
         let mut sim = Self {
             ecs,
@@ -84,6 +85,7 @@ impl TesseraSim {
         let pitch = meta.player_pitch;
         self.prop_mesh = build_woodland_grove(meta.seed);
         self.voxel_world.prop_colliders = self.prop_mesh.colliders.clone();
+        self.voxel_world.tree_cells = self.prop_mesh.build_raycast_cell_map();
         self.props_dirty = true;
         self.world_meta = meta;
         self.playground_stamped = false;
@@ -100,6 +102,7 @@ impl TesseraSim {
         self.voxel_world.clear();
         self.prop_mesh = build_woodland_grove(self.world_meta.seed);
         self.voxel_world.prop_colliders = self.prop_mesh.colliders.clone();
+        self.voxel_world.tree_cells = self.prop_mesh.build_raycast_cell_map();
         self.props_dirty = true;
         self.playground_stamped = false;
         let spawn = Vec3::new(0.5, (FLAT_SURFACE_Y + 1) as f32, 10.5);
@@ -152,6 +155,15 @@ impl TesseraSim {
         let Some(hit) = self.aimed_hit else {
             return false;
         };
+        if hit.is_tree {
+            if self.prop_mesh.break_tree_cell(hit.block_pos) {
+                self.voxel_world.prop_colliders = self.prop_mesh.colliders.clone();
+                self.voxel_world.tree_cells = self.prop_mesh.build_raycast_cell_map();
+                self.props_dirty = true;
+                return true;
+            }
+            return false;
+        }
         if hit.block_pos.y <= 0 {
             return false; // Keep bedrock floor intact
         }

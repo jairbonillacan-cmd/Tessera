@@ -11,6 +11,7 @@ use std::path::Path;
 pub struct VoxelWorld {
     chunks: HashMap<IVec3, Chunk>,
     pub prop_colliders: Vec<(glam::Vec3, glam::Vec3)>,
+    pub tree_cells: HashMap<IVec3, Vec<(glam::Vec3, glam::Vec3, u8, bool)>>,
 }
 
 impl Default for VoxelWorld {
@@ -24,6 +25,7 @@ impl VoxelWorld {
         Self {
             chunks: HashMap::with_capacity(256),
             prop_colliders: Vec::new(),
+            tree_cells: HashMap::new(),
         }
     }
 
@@ -73,6 +75,7 @@ impl VoxelWorld {
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.prop_colliders.clear();
+        self.tree_cells.clear();
     }
 
     #[inline]
@@ -229,5 +232,12 @@ impl BlockSampler for VoxelWorld {
     #[inline]
     fn extra_colliders(&self) -> &[(glam::Vec3, glam::Vec3)] {
         &self.prop_colliders
+    }
+
+    #[inline]
+    fn tree_cell_boxes(&self, block_pos: IVec3, out: &mut Vec<(glam::Vec3, glam::Vec3, u8, bool)>) {
+        if let Some(boxes) = self.tree_cells.get(&block_pos) {
+            out.extend_from_slice(boxes);
+        }
     }
 }
