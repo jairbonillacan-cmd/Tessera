@@ -1,18 +1,37 @@
 use bytemuck::{Pod, Zeroable};
-use devand_voxel::block::tiles;
+use devand_core::config::{EyeStyle, HairStyle, OutfitStyle, PlayerSkinConfig};
+use devand_voxel::block::{tiles, SubVoxelGrid, SUBVOXEL_CELL_SIZE, SUBVOXEL_RES};
 use devand_voxel::BlockId;
-use glam::{Mat4, Vec3};
+use glam::{IVec3, Mat4, Vec3};
 
+use crate::skin::{regions, SkinRegion};
+
+/// Maximum vertex capacity of `avatar_vbuf` in `renderer.rs` (`12,288` vertices).
+pub const AVATAR_MAX_VERTICES: usize = 12_288;
+
+/// `AvatarVertex::tex_layer` sentinel for sampling `uSkinTex` (`64×64` player pixel-art skin).
+pub const TEX_LAYER_SKIN: f32 = -1.0;
+
+/// `AvatarVertex::tex_layer` sentinel for untextured solid/metallic accent geometry.
+pub const TEX_LAYER_SOLID: f32 = -2.0;
+
+/// Shared 52-byte vertex layout for the Skinned Explorer, First-Person Ergonomic Hand,
+/// and Real `32×32` PBR Textured Held Blocks/Composites/Flora (`shaders/avatar.slang`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct AvatarVertex {
-    pub pos: [f32; 3],
-    pub normal: [f32; 3],
-    pub color: [f32; 4], // rgb = linear albedo, a = emissive boost (0..1)
+    pub pos: [f32; 3],    // location 0: offset 0  (12 B)
+    pub normal: [f32; 3], // location 1: offset 12 (12 B)
+    pub uv: [f32; 2],     // location 2: offset 24 (8 B)
+    /// `rgb` = tint/AO multiplier (or linear albedo when `tex_layer < -1.5`);
+    /// `a > 0`: HDR emissive boost; `a < 0`: leather/eye dielectric gloss (`-0.5..0`) or metallic (`-1..-0.5`).
+    pub color: [f32; 4],  // location 3: offset 32 (16 B)
+    /// `>= -0.5`: `uAlbedoArray` layer (`0..19`); `-1.0`: `uSkinTex`; `-2.0`: solid accent.
+    pub tex_layer: f32,   // location 4: offset 48 (4 B)
 }
 
-/// Complete animation snapshot passed each frame for rendering the articulated voxel explorer.
-#[derive(Debug, Clone, Copy)]
+/// Complete animation & customization snapshot passed each frame for rendering the 3rd-person Explorer.
+#[derive(Debug, Clone)]
 pub struct AvatarRenderState {
     pub feet_pos: Vec3,
     pub body_yaw: f32,
@@ -28,166 +47,43 @@ pub struct AvatarRenderState {
     pub swing_progress: f32,
     pub elapsed_secs: f32,
     pub held_block: BlockId,
+    /// True when the explorer is submerged / swimming in water.
+    pub in_water: bool,
+    /// Continuous swimming stroke phase driven by movement speed & water tread.
+    pub swim_phase: f32,
+    /// Elastic landing knee-compression squash (`0.0..=1.0`), peaking on touchdown and decaying smoothly.
+    pub landing_squash: f32,
+    /// Active player customization driving 3D hair style, scarf visibility, and backpack toggle.
+    pub skin: PlayerSkinConfig,
 }
 
-/// Builds a high-craft articulated voxel explorer with:
-/// - Expressive head (hair crown, bangs, eyes with highlights, explorer goggles/headband)
-/// - Emerald explorer tunic, leather belt with golden buckle, fluttering Amber scarf & backpack
-/// - Articulated arms & legs with boots, walk/sprint swing, idle breathing, jump/fly pose,
-///   head look tracking, right-arm break/place swing, and real 1:1-proportioned 3D held items in hand!
-pub fn build_animated_avatar(s: &AvatarRenderState) -> Vec<AvatarVertex> {
-    let mut out = Vec::with_capacity(1600);
-
-    // Coordinate convention: local character +Z is FORWARD, +Y is UP, +X is LEFT.
-    let body_rot_y = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2 - s.body_yaw);
-
-    let breathe = (s.elapsed_secs * 2.4).sin();
-    let walk_bob = if s.flying {
-        (s.elapsed_secs * 2.8).sin() * 0.055
-    } else {
-        (s.gait_phase * 2.0).sin().abs() * 0.055 * s.gait_blend.min(1.2) * (1.0 - s.air_blend)
-    };
-    let crouch_drop = if s.sneaking { -0.22 } else { 0.0 };
-
-    let torso_lean = if s.flying {
-        0.28 + s.gait_blend * 0.14
-    } else if s.sneaking {
-        0.34
-    } else if s.sprinting {
-        0.16 * s.gait_blend.min(1.0)
-    } else {
-        0.04 * s.gait_blend.min(1.0)
-    };
-
-    let root = Mat4::from_translation(s.feet_pos + Vec3::Y * (walk_bob + crouch_drop)) * body_rot_y;
-    let hip_y = 0.72;
-
-    // Articulated Legs
-    let stride = s.gait_phase.sin() * (0.62 * s.gait_blend.min(1.35)) * (1.0 - s.air_blend);
-    let air_leg_l = if s.flying {
-        -0.32 + (s.elapsed_secs * 3.0).sin() * 0.08
-    } else {
-        s.air_blend * (if s.vel_y > 0.0 { 0.42 } else { -0.18 })
-    };
-    let air_leg_r = if s.flying {
-        -0.46 - (s.elapsed_secs * 3.0).sin() * 0.08
-    } else {
-        s.air_blend * (if s.vel_y > 0.0 { -0.28 } else { 0.24 })
-    };
-
-    let leg_l_pitch = stride + air_leg_l;
-    let leg_r_pitch = -stride + air_leg_r;
-
-    let trouser_col = [0.085, 0.115, 0.180, 0.0];
-    let boot_col = [0.160, 0.098, 0.058, 0.0];
-    let boot_sole = [0.070, 0.055, 0.048, 0.0];
-
-    for (x_off, pitch) in [(0.11f32, leg_l_pitch), (-0.11f32, leg_r_pitch)] {
-        let leg_xf = root
-            * Mat4::from_translation(Vec3::new(x_off, hip_y, 0.0))
-            * Mat4::from_rotation_x(pitch);
-        push_box(&mut out, leg_xf, Vec3::new(-0.095, -0.50, -0.095), Vec3::new(0.095, 0.02, 0.095), trouser_col);
-        push_box(&mut out, leg_xf, Vec3::new(-0.102, -0.68, -0.105), Vec3::new(0.102, -0.49, 0.125), boot_col);
-        push_box(&mut out, leg_xf, Vec3::new(-0.105, -0.72, -0.110), Vec3::new(0.105, -0.67, 0.132), boot_sole);
+impl Default for AvatarRenderState {
+    fn default() -> Self {
+        Self {
+            feet_pos: Vec3::ZERO,
+            body_yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            gait_phase: 0.0,
+            gait_blend: 0.0,
+            air_blend: 0.0,
+            vel_y: 0.0,
+            sneaking: false,
+            sprinting: false,
+            flying: false,
+            swing_progress: 0.0,
+            elapsed_secs: 0.0,
+            held_block: BlockId::AIR,
+            in_water: false,
+            swim_phase: 0.0,
+            landing_squash: 0.0,
+            skin: PlayerSkinConfig::default(),
+        }
     }
-
-    // Torso, Belt, Backpack & Fluttering Amber Scarf
-    let torso_xf = root
-        * Mat4::from_translation(Vec3::new(0.0, hip_y, 0.0))
-        * Mat4::from_rotation_x(torso_lean);
-
-    let tunic_col = [0.055, 0.340, 0.245, 0.0];
-    let tunic_trim = [0.038, 0.240, 0.180, 0.0];
-    push_box(&mut out, torso_xf, Vec3::new(-0.21, 0.0, -0.12), Vec3::new(0.21, 0.58 + breathe * 0.008, 0.12), tunic_col);
-    push_box(&mut out, torso_xf, Vec3::new(-0.07, 0.16, 0.115), Vec3::new(0.07, 0.54, 0.135), tunic_trim);
-    push_box(&mut out, torso_xf, Vec3::new(-0.222, 0.04, -0.132), Vec3::new(0.222, 0.13, 0.132), [0.180, 0.105, 0.055, 0.0]);
-    push_box(&mut out, torso_xf, Vec3::new(-0.055, 0.035, 0.128), Vec3::new(0.055, 0.135, 0.148), [0.880, 0.620, 0.120, 0.0]);
-
-    let scarf_col = [0.860, 0.440, 0.055, 0.0];
-    let scarf_tip = [0.960, 0.620, 0.120, 0.0];
-    push_box(&mut out, torso_xf, Vec3::new(-0.235, 0.50, -0.145), Vec3::new(0.235, 0.61, 0.155), scarf_col);
-    let flutter = 0.28
-        + s.gait_blend * 0.42
-        + if s.flying { 0.55 } else { 0.0 }
-        + (s.elapsed_secs * (4.2 + s.gait_blend * 4.0)).sin() * (0.10 + 0.10 * s.gait_blend);
-    let scarf_xf = torso_xf
-        * Mat4::from_translation(Vec3::new(-0.06, 0.54, -0.14))
-        * Mat4::from_rotation_x(-flutter);
-    push_box(&mut out, scarf_xf, Vec3::new(-0.075, -0.34, -0.025), Vec3::new(0.075, 0.02, 0.025), scarf_col);
-    push_box(&mut out, scarf_xf, Vec3::new(-0.075, -0.44, -0.025), Vec3::new(0.075, -0.34, 0.025), scarf_tip);
-
-    push_box(&mut out, torso_xf, Vec3::new(-0.16, 0.12, -0.26), Vec3::new(0.16, 0.50, -0.12), [0.260, 0.165, 0.092, 0.0]);
-    push_box(&mut out, torso_xf, Vec3::new(-0.17, 0.42, -0.27), Vec3::new(0.17, 0.52, -0.13), [0.340, 0.220, 0.118, 0.0]);
-    push_box(&mut out, torso_xf, Vec3::new(0.06, 0.16, -0.295), Vec3::new(0.13, 0.24, -0.245), [0.98, 0.68, 0.18, 0.75]);
-
-    // Expressive Articulated Head
-    let rel_head_yaw = wrap_angle(s.head_yaw - s.body_yaw).clamp(-1.15, 1.15);
-    let head_xf = torso_xf
-        * Mat4::from_translation(Vec3::new(0.0, 0.60, 0.0))
-        * Mat4::from_rotation_x(-torso_lean * 0.75)
-        * Mat4::from_rotation_y(-rel_head_yaw)
-        * Mat4::from_rotation_x(-s.head_pitch * 0.85);
-
-    let skin_col = [0.600, 0.410, 0.295, 0.0];
-    let hair_col = [0.095, 0.062, 0.044, 0.0];
-    let eye_white = [0.88, 0.90, 0.94, 0.0];
-    let eye_pupil = [0.03, 0.14, 0.12, 0.0];
-
-    push_box(&mut out, head_xf, Vec3::new(-0.20, 0.0, -0.20), Vec3::new(0.20, 0.40, 0.20), skin_col);
-    push_box(&mut out, head_xf, Vec3::new(-0.218, 0.29, -0.218), Vec3::new(0.218, 0.43, 0.218), hair_col);
-    push_box(&mut out, head_xf, Vec3::new(-0.218, 0.06, -0.218), Vec3::new(0.218, 0.30, -0.14), hair_col);
-    push_box(&mut out, head_xf, Vec3::new(-0.216, 0.14, -0.16), Vec3::new(-0.18, 0.30, 0.04), hair_col);
-    push_box(&mut out, head_xf, Vec3::new(0.18, 0.14, -0.16), Vec3::new(0.216, 0.30, 0.04), hair_col);
-    push_box(&mut out, head_xf, Vec3::new(-0.16, 0.25, 0.195), Vec3::new(0.08, 0.32, 0.228), hair_col);
-    push_box(&mut out, head_xf, Vec3::new(-0.224, 0.285, -0.224), Vec3::new(0.224, 0.335, 0.224), [0.24, 0.14, 0.07, 0.0]);
-    push_box(&mut out, head_xf, Vec3::new(-0.13, 0.28, 0.212), Vec3::new(-0.025, 0.355, 0.248), [0.92, 0.68, 0.20, 0.35]);
-    push_box(&mut out, head_xf, Vec3::new(0.025, 0.28, 0.212), Vec3::new(0.13, 0.355, 0.248), [0.92, 0.68, 0.20, 0.35]);
-
-    for &ex in &[-0.085f32, 0.085f32] {
-        push_box(&mut out, head_xf, Vec3::new(ex - 0.048, 0.145, 0.196), Vec3::new(ex + 0.048, 0.215, 0.209), eye_white);
-        let px = ex * 0.86;
-        push_box(&mut out, head_xf, Vec3::new(px - 0.028, 0.148, 0.202), Vec3::new(px + 0.028, 0.210, 0.214), eye_pupil);
-        push_box(&mut out, head_xf, Vec3::new(ex - 0.052, 0.225, 0.198), Vec3::new(ex + 0.052, 0.248, 0.212), hair_col);
-    }
-
-    // Articulated Left & Right Arms + 1:1-Proportioned Held Object in Right Hand
-    let idle_sway = breathe * 0.045;
-    let arm_walk = -stride * 0.85;
-    let air_arm_raise = if s.flying { -0.22 } else { s.air_blend * 0.35 };
-    let swing_t = s.swing_progress.clamp(0.0, 1.0);
-    let swing_angle = (swing_t * std::f32::consts::PI).sin() * 1.35;
-
-    let left_arm_xf = torso_xf
-        * Mat4::from_translation(Vec3::new(0.285, 0.52, 0.0))
-        * Mat4::from_rotation_z(0.06 + idle_sway.abs() + air_arm_raise * 0.35)
-        * Mat4::from_rotation_x(arm_walk - air_arm_raise);
-
-    let right_arm_xf = torso_xf
-        * Mat4::from_translation(Vec3::new(-0.285, 0.52, 0.0))
-        * Mat4::from_rotation_z(-(0.06 + idle_sway.abs() + air_arm_raise * 0.35))
-        * Mat4::from_rotation_x(-arm_walk - air_arm_raise - 0.22 - swing_angle);
-
-    let glove_col = [0.20, 0.13, 0.08, 0.0];
-    for arm_xf in [left_arm_xf, right_arm_xf] {
-        push_box(&mut out, arm_xf, Vec3::new(-0.075, -0.34, -0.075), Vec3::new(0.075, 0.05, 0.075), tunic_col);
-        push_box(&mut out, arm_xf, Vec3::new(-0.070, -0.46, -0.070), Vec3::new(0.070, -0.33, 0.070), skin_col);
-        push_box(&mut out, arm_xf, Vec3::new(-0.078, -0.57, -0.078), Vec3::new(0.078, -0.44, 0.078), glove_col);
-    }
-
-    if !s.held_block.is_air() {
-        let item_xf = right_arm_xf
-            * Mat4::from_translation(Vec3::new(0.0, -0.56, 0.18))
-            * Mat4::from_rotation_x(0.32)
-            * Mat4::from_rotation_y(0.45);
-        // Normalized 1.0m block space scaled to crisp 0.36m explorer hand scale
-        push_held_item_geometry(&mut out, item_xf, s.held_block, 0.36);
-    }
-
-    out
 }
 
-/// Snapshot for rendering a camera-locked First-Person 3D held object in the lower-right foreground.
-#[derive(Debug, Clone, Copy)]
+/// Snapshot for rendering the camera-locked First-Person ergonomic skinned hand + real `32×32` PBR held item.
+#[derive(Debug, Clone)]
 pub struct FirstPersonItemState {
     pub eye_pos: Vec3,
     pub forward: Vec3,
@@ -196,36 +92,1300 @@ pub struct FirstPersonItemState {
     pub gait_blend: f32,
     pub swing_progress: f32,
     pub elapsed_secs: f32,
+    /// Smooth brief dip-and-raise transition (`0.0..=1.0`) when switching hotbar slots.
+    pub equip_dip: f32,
+    /// Active player customization (mirrors customized sleeve/glove skin cleanly).
+    pub skin: PlayerSkinConfig,
 }
 
-/// Builds a strictly camera-locked First-Person 3D held object anchored to the exact orthonormal
-/// camera view matrix (`cam_view`) so:
-/// - Looking straight up/down (`±89°`) NEVER flips or snaps the held object (zero gimbal singularity!).
-/// - Sprinting/flying at 40 m/s or spamming rapid break/place clicks NEVER drifts or launches the
-///   object off-screen (tightly clamped bob `<= 0.018 m` and bounded swing arc `<= 0.13 m`).
-/// - Every block, lantern, composite architectural piece, slab, and flora specimen shares exact
-///   **1:1 real-world relative proportions** (1m cube = `1.0 × 1.0 × 1.0`, slab = `1.0 × 0.5 × 1.0`, etc.)!
+impl Default for FirstPersonItemState {
+    fn default() -> Self {
+        Self {
+            eye_pos: Vec3::ZERO,
+            forward: Vec3::NEG_Z,
+            held_block: BlockId::AIR,
+            gait_phase: 0.0,
+            gait_blend: 0.0,
+            swing_progress: 0.0,
+            elapsed_secs: 0.0,
+            equip_dip: 0.0,
+            skin: PlayerSkinConfig::default(),
+        }
+    }
+}
+
+// Clean neutral white multipliers (so the 64×64 pixel-art skin & 32×32 PBR tiles pop vibrantly!)
+const TINT_MATTE: [f32; 4] = [1.0, 1.0, 1.0, 0.0];
+const TINT_LEATHER: [f32; 4] = [1.0, 1.0, 1.0, -0.22];
+const COL_BRONCE_SOLID: [f32; 4] = [0.46, 0.29, 0.12, -0.88];
+const COL_IRON_SOLID: [f32; 4] = [0.022, 0.026, 0.032, -0.74];
+
+/// Per-face `SkinRegion` mapping for a box: `[neg_z (back), pos_z (front), neg_y (bottom), pos_y (top), neg_x (right), pos_x (left)]`.
+#[derive(Clone, Copy)]
+struct BoxSkinUvs {
+    back: SkinRegion,
+    front: SkinRegion,
+    bottom: SkinRegion,
+    top: SkinRegion,
+    right: SkinRegion,
+    left: SkinRegion,
+}
+
+impl BoxSkinUvs {
+    const fn uniform(r: SkinRegion) -> Self {
+        Self {
+            back: r,
+            front: r,
+            bottom: r,
+            top: r,
+            right: r,
+            left: r,
+        }
+    }
+}
+
+/// Alias matching the Wave 2 contract naming (`build_avatar_mesh`).
+#[inline]
+pub fn build_avatar_mesh(s: &AvatarRenderState) -> Vec<AvatarVertex> {
+    build_animated_avatar(s)
+}
+
+/// Builds the stylized, 64×64 pixel-art skinned Tessera v2 Explorer with:
+/// - Charming *Hytale / Vintage Story* proportions, expressive blinking pixel-art face, optional
+///   3D adventurer spectacles, and 7 distinct 3D hairstyles (`Windswept`, `ShortCrop`, `LongCloak`,
+///   `Braided`, `Hooded`, `Spiky`, `None`)
+/// - Pixel-art textured tunic, utility belt, optional waxed backpack + rolled bedroll + bronze compass,
+///   and optional 4-segment dynamic billowing traveler scarf
+/// - True 2-segment articulated arms (with standard / `slim_arms` proportions, real elbows, rolled
+///   cuffs, gloved hands) and legs (real knees, grounded flat-planting ankles, laced boots)
+/// - Real `32×32` PBR textured held block / hanging lantern / sculpted composite / cutout flora in right hand!
+pub fn build_animated_avatar(s: &AvatarRenderState) -> Vec<AvatarVertex> {
+    let mut out = Vec::with_capacity(2800);
+
+    // Local character convention: +Z = FORWARD, +Y = UP, +X = CHARACTER LEFT.
+    let body_rot_y = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2 - s.body_yaw);
+
+    let t = s.elapsed_secs;
+    let gait = s.gait_blend.clamp(0.0, 1.35);
+    let gait_unit = gait.min(1.0);
+    let air = s.air_blend.clamp(0.0, 1.0);
+    let squash = s.landing_squash.clamp(0.0, 1.0);
+    let squash_ease = squash * (2.0 - squash);
+    let swim_active = s.in_water && !s.flying;
+    let sneak_active = s.sneaking && !s.flying && !swim_active;
+    let sprint_w = if s.sprinting { gait_unit } else { 0.0 };
+
+    let breathe = (t * 2.35).sin();
+    let breathe_chest = breathe * 0.008;
+
+    let ground_weight = if s.flying || swim_active {
+        0.0
+    } else {
+        1.0 - air
+    };
+    let walk_bob = if s.flying {
+        (t * 2.6).sin() * 0.055 * (1.0 - 0.55 * gait_unit)
+    } else if swim_active {
+        (s.swim_phase + t * 1.4).sin() * 0.045
+    } else {
+        (s.gait_phase * 2.0).sin().abs() * (0.042 + 0.026 * sprint_w) * gait.min(1.2) * ground_weight
+    };
+
+    // Exact analytical 2-segment stance leg + ankle vertical drop so boots stay flat at `feet_pos.y`!
+    const THIGH_LEN: f32 = 0.365;
+    const ANKLE_LEN: f32 = 0.305;
+    const FOOT_SOLE_H: f32 = 0.075;
+    const LEG_STRAIGHT: f32 = THIGH_LEN + ANKLE_LEN + FOOT_SOLE_H; // 0.745m == hip_y
+
+    let crouch_hip_base = if sneak_active { -0.78 } else { 0.0 };
+    let crouch_knee_base = if sneak_active { 1.54 } else { 0.0 };
+    let sq_hip_base = -0.64 * squash_ease * ground_weight;
+    let sq_knee_base = 1.28 * squash_ease * ground_weight;
+
+    let stance_hip = (crouch_hip_base * (1.0 - air) + sq_hip_base).clamp(-1.05, 0.0);
+    let stance_knee = (crouch_knee_base * (1.0 - air) + sq_knee_base).clamp(0.0, 1.80);
+    let stance_leg_h = THIGH_LEN * stance_hip.cos()
+        + ANKLE_LEN * (stance_hip + stance_knee).cos()
+        + FOOT_SOLE_H;
+    let stance_drop = if !s.flying && !swim_active {
+        -(LEG_STRAIGHT - stance_leg_h).max(0.0) * (1.0 - air * 0.85)
+    } else {
+        0.0
+    };
+    let swim_raise = if swim_active { 0.24 * gait_unit + 0.10 } else { 0.0 };
+
+    let torso_lean = if s.flying {
+        0.18 + gait_unit * (0.64 + 0.28 * if s.sprinting { 1.0 } else { 0.0 })
+    } else if swim_active {
+        0.48 + gait_unit * 0.72
+    } else if sneak_active {
+        0.36 + 0.04 * gait_unit
+    } else {
+        (0.045 + 0.195 * sprint_w) * gait_unit + 0.18 * squash_ease + air * 0.08
+    };
+
+    let swing_t = s.swing_progress.clamp(0.0, 1.0);
+    let swing_arc = (swing_t * std::f32::consts::PI).sin();
+    let swing_smooth = swing_arc * swing_arc * (3.0 - 2.0 * swing_arc);
+
+    let stride_sin = s.gait_phase.sin();
+    // Smooth classical *Contrapposto* weight when standing relaxed on solid ground!
+    let contra_w = if ground_weight > 0.5 && gait_unit < 0.15 && !sneak_active && squash_ease < 0.10 {
+        ((ground_weight - 0.5) * 2.0).clamp(0.0, 1.0)
+            * (1.0 - gait_unit / 0.15).clamp(0.0, 1.0)
+            * (1.0 - squash_ease / 0.10).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let contra_hip_flex = -0.22 * contra_w;
+    let contra_knee_flex = 0.44 * contra_w;
+    // Exact anatomical hip-drop on the relaxed contrapposto side so BOTH soles stay flat at `y = 0.0`!
+    let contra_leg_h = THIGH_LEN * contra_hip_flex.cos()
+        + ANKLE_LEN * (contra_hip_flex + contra_knee_flex).cos()
+        + FOOT_SOLE_H;
+    let contra_hip_drop = -(LEG_STRAIGHT - contra_leg_h).max(0.0);
+
+    let torso_twist = if s.flying {
+        0.0
+    } else if swim_active {
+        s.swim_phase.sin() * 0.14 * gait_unit
+    } else {
+        stride_sin * (0.085 + 0.065 * sprint_w) * gait_unit * ground_weight
+            - swing_smooth * 0.18
+            + 0.06 * contra_w
+    };
+    let torso_roll = -0.024 * contra_w;
+
+    let root = Mat4::from_translation(
+        s.feet_pos + Vec3::Y * (walk_bob + stance_drop + swim_raise),
+    ) * body_rot_y;
+    let hip_y = LEG_STRAIGHT;
+
+    // -------------------------------------------------------------------------
+    // 1. TRUE 2-SEGMENT SKINNED LEGS (Real Hips, Fuller Thighs, Boot Cuffs & Grounded Soles)
+    // -------------------------------------------------------------------------
+    let compute_leg_angles = |phase_offset: f32, is_left: bool| -> (f32, f32) {
+        if s.flying {
+            let flutter = (t * (3.0 + 3.0 * gait_unit) + phase_offset).sin() * (0.06 + 0.04 * gait_unit);
+            let stagger = if is_left { 0.0 } else { 0.14 };
+            let hip = 0.14 + gait_unit * (0.48 + if s.sprinting { 0.22 } else { 0.0 }) + stagger + flutter;
+            let knee = 0.28 + (1.0 - gait_unit) * 0.24 + if is_left { 0.06 } else { 0.16 };
+            return (hip, knee);
+        }
+        if swim_active {
+            let kick_s = (s.swim_phase * 2.0 + phase_offset).sin();
+            let kick_amp = 0.22 + 0.24 * gait_unit;
+            let hip = 0.16 + gait_unit * 0.62 + kick_s * kick_amp;
+            let knee = 0.28 + kick_s.max(0.0) * (0.48 + 0.26 * gait_unit) + (1.0 - gait_unit) * 0.22;
+            return (hip, knee);
+        }
+
+        let p = s.gait_phase + phase_offset;
+        let stride_amp = (0.56 + 0.34 * sprint_w) * gait.min(1.25) * ground_weight;
+        let walk_hip = -p.sin() * stride_amp;
+        let swing_lift = ((p + 0.55).cos()).max(0.0);
+        let walk_knee = (0.06 + (0.58 + 0.42 * sprint_w) * swing_lift) * gait_unit * ground_weight
+            + 0.02 * (1.0 - gait_unit) * ground_weight * (1.0 - contra_w);
+
+        let (air_hip, air_knee) = if s.vel_y > 0.35 {
+            if is_left { (-0.72, 1.04) } else { (0.22, 0.64) }
+        } else if is_left {
+            (-0.28, 0.46)
+        } else {
+            (0.14, 0.34)
+        };
+
+        let (c_hip, c_knee) = if !is_left {
+            (contra_hip_flex, contra_knee_flex)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let hip = walk_hip + air_hip * air + stance_hip + c_hip;
+        let knee = (walk_knee + air_knee * air + stance_knee + c_knee).clamp(0.0, 1.85);
+        (hip, knee)
+    };
+
+    for (x_off, phase_offset, is_left) in [
+        (0.104f32, 0.0f32, true),
+        (-0.104f32, std::f32::consts::PI, false),
+    ] {
+        let (hip_pitch, knee_flex) = compute_leg_angles(phase_offset, is_left);
+        let hip_y_leg = if !is_left { hip_y + contra_hip_drop } else { hip_y };
+        let thigh_xf = root
+            * Mat4::from_translation(Vec3::new(x_off, hip_y_leg, 0.0))
+            * Mat4::from_rotation_x(hip_pitch);
+
+        let (leg_top, leg_bot, leg_r, leg_f, leg_l, leg_b) = if is_left {
+            (
+                regions::L_LEG_TOP,
+                regions::L_LEG_BOTTOM,
+                regions::L_LEG_RIGHT,
+                regions::L_LEG_FRONT,
+                regions::L_LEG_LEFT,
+                regions::L_LEG_BACK,
+            )
+        } else {
+            (
+                regions::R_LEG_TOP,
+                regions::R_LEG_BOTTOM,
+                regions::R_LEG_RIGHT,
+                regions::R_LEG_FRONT,
+                regions::R_LEG_LEFT,
+                regions::R_LEG_BACK,
+            )
+        };
+
+        // Fuller upper thigh (±0.098m) tucked cleanly beneath the 3D tunic hem so hip never gaps!
+        let thigh_uvs = BoxSkinUvs {
+            back: leg_b.sub_y(0, 6),
+            front: leg_f.sub_y(0, 6),
+            bottom: leg_top,
+            top: leg_top,
+            right: leg_r.sub_y(0, 6),
+            left: leg_l.sub_y(0, 6),
+        };
+        push_skinned_box(
+            &mut out,
+            thigh_xf,
+            Vec3::new(-0.098, -THIGH_LEN, -0.098),
+            Vec3::new(0.098, 0.045, 0.098),
+            thigh_uvs,
+            TINT_MATTE,
+            0.90,
+            0.98,
+        );
+
+        // Real articulated Knee Joint -> Shin, 3D Boot Cuff & Laced Leather Explorer Boot
+        let shin_xf = thigh_xf
+            * Mat4::from_translation(Vec3::new(0.0, -THIGH_LEN, 0.0))
+            * Mat4::from_rotation_x(knee_flex);
+
+        // Lower shin & laced boot shaft (rows 6..11 of the 12px leg texture!)
+        let shin_uvs = BoxSkinUvs {
+            back: leg_b.sub_y(6, 5),
+            front: leg_f.sub_y(6, 5),
+            bottom: leg_bot,
+            top: leg_top,
+            right: leg_r.sub_y(6, 5),
+            left: leg_l.sub_y(6, 5),
+        };
+        push_skinned_box(
+            &mut out,
+            shin_xf,
+            Vec3::new(-0.090, -ANKLE_LEN - 0.015, -0.090),
+            Vec3::new(0.090, 0.025, 0.090),
+            shin_uvs,
+            TINT_LEATHER,
+            0.94,
+            0.88,
+        );
+
+        // Sculpted 3D Turned-Down Boot Cuff Collar around upper boot shaft (±0.098m)
+        let boot_cuff_uvs = BoxSkinUvs {
+            back: leg_b.sub_y(7, 2),
+            front: leg_f.sub_y(7, 2),
+            bottom: leg_bot,
+            top: leg_f.sub_y(7, 1),
+            right: leg_r.sub_y(7, 2),
+            left: leg_l.sub_y(7, 2),
+        };
+        push_skinned_box(
+            &mut out,
+            shin_xf,
+            Vec3::new(-0.098, -0.205, -0.098),
+            Vec3::new(0.098, -0.145, 0.098),
+            boot_cuff_uvs,
+            TINT_LEATHER,
+            0.92,
+            1.04,
+        );
+
+        // Articulated ankle pivot keeping BOTH boots planted flat at `y = 0.0` in idle/contrapposto/crouch/squash
+        let ankle_pitch = if s.flying || swim_active {
+            0.30
+        } else {
+            (-(hip_pitch + knee_flex) * ground_weight).clamp(-0.92, 0.42)
+        };
+        let boot_xf = shin_xf
+            * Mat4::from_translation(Vec3::new(0.0, -ANKLE_LEN, 0.0))
+            * Mat4::from_rotation_x(ankle_pitch);
+
+        let boot_uvs = BoxSkinUvs {
+            back: leg_b.sub_y(9, 3),
+            front: leg_f.sub_y(9, 3),
+            bottom: leg_bot,
+            top: leg_f.sub_y(8, 2),
+            right: leg_r.sub_y(9, 3),
+            left: leg_l.sub_y(9, 3),
+        };
+        push_skinned_box(
+            &mut out,
+            boot_xf,
+            Vec3::new(-0.096, -FOOT_SOLE_H, -0.098),
+            Vec3::new(0.096, 0.028, 0.148),
+            boot_uvs,
+            TINT_LEATHER,
+            0.90,
+            1.02,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. SKINNED TORSO, 3D TUNIC HEM/BELT, OPTIONAL BACKPACK & BILLOWING SCARF
+    // -------------------------------------------------------------------------
+    let torso_xf = root
+        * Mat4::from_translation(Vec3::new(0.0, hip_y, 0.0))
+        * Mat4::from_rotation_x(torso_lean)
+        * Mat4::from_rotation_y(torso_twist)
+        * Mat4::from_rotation_z(torso_roll);
+
+    let torso_uvs = BoxSkinUvs {
+        back: regions::TORSO_BACK,
+        front: regions::TORSO_FRONT,
+        bottom: regions::TORSO_BOTTOM,
+        top: regions::TORSO_TOP,
+        right: regions::TORSO_RIGHT,
+        left: regions::TORSO_LEFT,
+    };
+    push_skinned_box(
+        &mut out,
+        torso_xf,
+        Vec3::new(-0.206, -0.035, -0.114),
+        Vec3::new(0.206, 0.545 + breathe_chest, 0.114),
+        torso_uvs,
+        TINT_MATTE,
+        0.92,
+        1.02,
+    );
+
+    // 3D Sculpted Tunic Hem / Waist Belt sealing the hip-leg junction cleanly!
+    let hem_uvs = BoxSkinUvs {
+        back: regions::TORSO_BACK.sub_y(8, 4),
+        front: regions::TORSO_FRONT.sub_y(8, 4),
+        bottom: regions::TORSO_BOTTOM,
+        top: regions::TORSO_FRONT.sub_y(8, 1),
+        right: regions::TORSO_RIGHT.sub_y(8, 4),
+        left: regions::TORSO_LEFT.sub_y(8, 4),
+    };
+    push_skinned_box(
+        &mut out,
+        torso_xf,
+        Vec3::new(-0.214, -0.095, -0.122),
+        Vec3::new(0.214, 0.055, 0.122),
+        hem_uvs,
+        TINT_MATTE,
+        0.90,
+        1.02,
+    );
+
+    // Front 3D Burnished Bronze Belt Buckle (omitted on `MinimalSolid` for clean silhouette!)
+    if s.skin.outfit_style != OutfitStyle::MinimalSolid {
+        push_solid_box(
+            &mut out,
+            torso_xf,
+            Vec3::new(-0.044, -0.008, 0.118),
+            Vec3::new(0.044, 0.046, 0.136),
+            COL_BRONCE_SOLID,
+        );
+    }
+
+    // Subtle 3D side satchel on right hip (-X) mapped onto `LEATHER_STRAP`
+    push_skinned_box(
+        &mut out,
+        torso_xf,
+        Vec3::new(-0.244, -0.025, -0.062),
+        Vec3::new(-0.200, 0.092, 0.068),
+        BoxSkinUvs::uniform(regions::LEATHER_STRAP),
+        TINT_LEATHER,
+        0.92,
+        1.02,
+    );
+
+    // Optional Sculpted Explorer Backpack (respects `s.skin.show_backpack`!)
+    if s.skin.show_backpack {
+        let pack_uvs = BoxSkinUvs {
+            back: regions::BACKPACK_BODY,
+            front: regions::BACKPACK_SIDE,
+            bottom: regions::BACKPACK_SIDE,
+            top: regions::BACKPACK_BODY.sub_y(0, 3),
+            right: regions::BACKPACK_SIDE,
+            left: regions::BACKPACK_SIDE,
+        };
+        push_skinned_box(
+            &mut out,
+            torso_xf,
+            Vec3::new(-0.162, 0.115, -0.256),
+            Vec3::new(0.162, 0.465, -0.112),
+            pack_uvs,
+            TINT_MATTE,
+            0.90,
+            1.02,
+        );
+        // Rolled Hueso sleeping bedroll strapped across top of pack
+        push_skinned_box(
+            &mut out,
+            torso_xf,
+            Vec3::new(-0.198, 0.458, -0.258),
+            Vec3::new(0.198, 0.552, -0.146),
+            BoxSkinUvs::uniform(regions::BACKPACK_BEDROLL),
+            TINT_MATTE,
+            0.92,
+            1.04,
+        );
+        // Tiny hanging burnished Bronce compass trinket swaying with movement
+        let trinket_sway = (t * (3.2 + gait_unit * 3.5)).sin() * (0.08 + 0.22 * gait_unit)
+            + if s.flying { 0.45 } else { 0.0 };
+        let trinket_xf = torso_xf
+            * Mat4::from_translation(Vec3::new(-0.105, 0.135, -0.264))
+            * Mat4::from_rotation_x(0.18 + trinket_sway.abs() * 0.55)
+            * Mat4::from_rotation_z(trinket_sway * 0.5);
+        push_solid_box(
+            &mut out,
+            trinket_xf,
+            Vec3::new(-0.032, -0.064, -0.010),
+            Vec3::new(0.032, 0.002, 0.010),
+            COL_BRONCE_SOLID,
+        );
+    }
+
+    // Optional Wrapped Traveler Scarf Collar + 4-Segment Billowing Tail (respects `s.skin.show_scarf`!)
+    if s.skin.show_scarf {
+        let scarf_uvs = BoxSkinUvs::uniform(regions::SCARF_WEAVE);
+        push_skinned_box(
+            &mut out,
+            torso_xf,
+            Vec3::new(-0.226, 0.486 + breathe_chest, -0.142),
+            Vec3::new(0.226, 0.578 + breathe_chest, 0.148),
+            scarf_uvs,
+            TINT_MATTE,
+            0.90,
+            1.04,
+        );
+        // Burnished Bronce scarf clasp pin
+        push_solid_box(
+            &mut out,
+            torso_xf,
+            Vec3::new(0.095, 0.492 + breathe_chest, 0.144),
+            Vec3::new(0.148, 0.545 + breathe_chest, 0.166),
+            COL_BRONCE_SOLID,
+        );
+
+        let pack_back_z = if s.skin.show_backpack { -0.248 } else { -0.145 };
+        if s.skin.show_backpack {
+            push_skinned_box(
+                &mut out,
+                torso_xf,
+                Vec3::new(0.068, 0.512 + breathe_chest, pack_back_z),
+                Vec3::new(0.188, 0.572 + breathe_chest, -0.125),
+                scarf_uvs,
+                TINT_MATTE,
+                0.92,
+                1.04,
+            );
+        }
+
+        let fall_lift = if air > 0.05 && s.vel_y < 0.0 && !s.flying && !swim_active {
+            (-s.vel_y * 0.055).clamp(0.0, 0.55) * air
+        } else {
+            0.0
+        };
+        let jump_tug = if air > 0.05 && s.vel_y > 0.0 && !s.flying && !swim_active {
+            -(s.vel_y * 0.025).clamp(0.0, 0.14) * air
+        } else {
+            0.0
+        };
+        let scarf_base_billow = if s.flying {
+            0.72 + gait_unit * (0.48 + if s.sprinting { 0.16 } else { 0.0 })
+        } else if swim_active {
+            0.52 + gait_unit * 0.46
+        } else {
+            0.22 + gait_unit * (0.44 + 0.34 * sprint_w) + fall_lift + jump_tug
+        };
+        let scarf_freq = if s.flying {
+            7.5 + gait_unit * 5.0
+        } else if swim_active {
+            3.2 + gait_unit * 2.4
+        } else {
+            2.8 + gait_unit * (4.2 + 3.2 * sprint_w)
+        };
+        let scarf_wave_amp = if s.flying {
+            0.16 + 0.12 * gait_unit
+        } else if swim_active {
+            0.18 + 0.10 * gait_unit
+        } else {
+            0.065 + gait_unit * (0.11 + 0.09 * sprint_w) + fall_lift * 0.18
+        };
+
+        let mut scarf_seg_xf = torso_xf
+            * Mat4::from_translation(Vec3::new(0.126, 0.535 + breathe_chest, pack_back_z))
+            * Mat4::from_rotation_x(scarf_base_billow.clamp(0.14, 1.48))
+            * Mat4::from_rotation_z((t * (scarf_freq * 0.55)).sin() * (0.06 + 0.08 * gait_unit));
+
+        for seg in 0..4usize {
+            let seg_len = 0.112f32;
+            let half_w = 0.062 - (seg as f32) * 0.004;
+            let half_d = 0.018 - (seg as f32) * 0.002;
+            if seg > 0 {
+                let phase = t * scarf_freq - (seg as f32) * 1.12;
+                let pitch_wave = phase.sin() * scarf_wave_amp * (0.75 + 0.18 * seg as f32);
+                let yaw_wave = (phase * 0.72 + 0.6).cos() * (0.04 + 0.06 * gait_unit);
+                scarf_seg_xf = scarf_seg_xf
+                    * Mat4::from_translation(Vec3::new(0.0, -seg_len, 0.0))
+                    * Mat4::from_rotation_x(pitch_wave)
+                    * Mat4::from_rotation_z(yaw_wave);
+            }
+            let seg_reg = if seg == 3 {
+                regions::SCARF_WEAVE.sub_y(4, 4)
+            } else {
+                regions::SCARF_WEAVE.sub_y(0, 6)
+            };
+            push_skinned_box(
+                &mut out,
+                scarf_seg_xf,
+                Vec3::new(-half_w, -seg_len - 0.008, -half_d),
+                Vec3::new(half_w, 0.008, half_d),
+                BoxSkinUvs::uniform(seg_reg),
+                TINT_MATTE,
+                0.94,
+                1.02,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. EXPRESSIVE PIXEL-ART HEAD + BLINKING + 3D EARS/EYEBROWS/GLASSES + 7 3D HAIRSTYLES
+    // -------------------------------------------------------------------------
+    let rel_head_yaw = wrap_angle(s.head_yaw - s.body_yaw).clamp(-1.15, 1.15);
+    let head_lean_comp = if swim_active || s.flying { 0.84 } else { 0.76 };
+    let head_xf = torso_xf
+        * Mat4::from_translation(Vec3::new(0.0, 0.562 + breathe_chest, 0.0))
+        * Mat4::from_rotation_z(-torso_roll * 0.90)
+        * Mat4::from_rotation_y(-torso_twist * 0.75)
+        * Mat4::from_rotation_x(-torso_lean * head_lean_comp)
+        * Mat4::from_rotation_y(-rel_head_yaw)
+        * Mat4::from_rotation_x(-s.head_pitch * 0.85);
+
+    // Subtle shaded neck plug so extreme pitches never show a gap
+    push_skinned_box(
+        &mut out,
+        head_xf,
+        Vec3::new(-0.072, -0.055, -0.070),
+        Vec3::new(0.072, 0.042, 0.070),
+        BoxSkinUvs::uniform(regions::HEAD_BOTTOM),
+        TINT_MATTE,
+        0.86,
+        0.96,
+    );
+
+    // Periodic natural blinking (~0.13s every 3.85s, strictly driven by `elapsed_secs`!)
+    let blink_phase = t.rem_euclid(3.85);
+    let is_blinking = blink_phase < 0.13 && ((blink_phase / 0.13) * std::f32::consts::PI).sin() > 0.45;
+
+    // Stylized charming *Hytale / Vintage Story* head (`0.432m` cube) mapped 1:1 onto 64×64 skin!
+    let head_uvs = BoxSkinUvs {
+        back: regions::HEAD_BACK,
+        front: if is_blinking {
+            regions::HEAD_BLINK_FACE
+        } else {
+            regions::HEAD_FRONT
+        },
+        bottom: regions::HEAD_BOTTOM,
+        top: regions::HEAD_TOP,
+        right: regions::HEAD_RIGHT,
+        left: regions::HEAD_LEFT,
+    };
+    push_skinned_box(
+        &mut out,
+        head_xf,
+        Vec3::new(-0.216, 0.005, -0.216),
+        Vec3::new(0.216, 0.437, 0.216),
+        head_uvs,
+        TINT_MATTE,
+        0.94,
+        1.02,
+    );
+
+    // Sculpted 3D Skin-Tone Ears on both sides (±0.214..±0.236, omitted cleanly on `Hooded`!)
+    // Sample rows `1..5` of `HEAD_BOTTOM` (pure warm skin tone, omitting `dy>=6` dark nape hair!).
+    if s.skin.hair_style != HairStyle::Hooded {
+        let ear_uvs = BoxSkinUvs::uniform(regions::HEAD_BOTTOM.sub_y(1, 4));
+        for &sx in &[-1.0f32, 1.0f32] {
+            let (ex0, ex1) = if sx > 0.0 { (0.214, 0.236) } else { (-0.236, -0.214) };
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(ex0, 0.148, -0.040),
+                Vec3::new(ex1, 0.246, 0.036),
+                ear_uvs,
+                TINT_MATTE,
+                0.90,
+                1.04,
+            );
+        }
+    }
+
+    // Whisper-thin 3D Sculpted Eyebrows (`0.005m` subtle relief high above eyes so pupils stay bright;
+    // omitted cleanly on `HairStyle::None` & `EyeStyle::Visor`!)
+    if s.skin.hair_style != HairStyle::None && s.skin.eye_style != EyeStyle::Visor {
+        let brow_uvs = BoxSkinUvs::uniform(regions::HAIR_SOLID);
+        let brow_tilt = if s.skin.eye_style == EyeStyle::Determined {
+            0.08
+        } else {
+            0.02
+        };
+        for &sx in &[-1.0f32, 1.0f32] {
+            let brow_xf = head_xf
+                * Mat4::from_translation(Vec3::new(sx * 0.108, 0.298, 0.2185))
+                * Mat4::from_rotation_z(sx * brow_tilt);
+            push_skinned_box(
+                &mut out,
+                brow_xf,
+                Vec3::new(-0.050, -0.0055, -0.0025),
+                Vec3::new(0.050, 0.0055, 0.0025),
+                brow_uvs,
+                TINT_MATTE,
+                0.96,
+                1.04,
+            );
+        }
+    }
+
+    // Alpha-cutout 3D Hair / Hat Overlay shell (kept for hairstyles AND custom PNG hats;
+    // omitted on pure procedural `HairStyle::None` for a razor-clean bare head!)
+    let has_custom_png = !s.skin.custom_skin_path.trim().is_empty();
+    if s.skin.hair_style != HairStyle::None || has_custom_png {
+        let hair_ov_uvs = BoxSkinUvs {
+            back: regions::HAIR_BACK,
+            front: regions::HAIR_FRONT,
+            bottom: regions::HAIR_BOTTOM,
+            top: regions::HAIR_TOP,
+            right: regions::HAIR_RIGHT,
+            left: regions::HAIR_LEFT,
+        };
+        push_skinned_box(
+            &mut out,
+            head_xf,
+            Vec3::new(-0.232, -0.006, -0.232),
+            Vec3::new(0.232, 0.454, 0.232),
+            hair_ov_uvs,
+            TINT_MATTE,
+            0.95,
+            1.03,
+        );
+    }
+
+    // Refined Slim 3D Adventurer Glasses (`0.011m` delicate metallic rim framing eyes without blocking pupils!)
+    if s.skin.show_glasses {
+        let z0 = 0.220f32;
+        let z1 = 0.231f32;
+        let rim = 0.011f32;
+        // Delicate nose bridge
+        push_solid_box(
+            &mut out,
+            head_xf,
+            Vec3::new(-0.042, 0.228, z0),
+            Vec3::new(0.042, 0.228 + rim, z1),
+            COL_BRONCE_SOLID,
+        );
+        for &sx in &[-1.0f32, 1.0f32] {
+            let x_in = sx * 0.038;
+            let x_out = sx * 0.180;
+            let (xmin, xmax) = if x_in < x_out { (x_in, x_out) } else { (x_out, x_in) };
+            // Slim top rim (clears pupil top cleanly!)
+            push_solid_box(&mut out, head_xf, Vec3::new(xmin, 0.271, z0), Vec3::new(xmax, 0.271 + rim, z1), COL_BRONCE_SOLID);
+            // Slim bottom rim (clears pupil bottom cleanly!)
+            push_solid_box(&mut out, head_xf, Vec3::new(xmin, 0.152, z0), Vec3::new(xmax, 0.152 + rim, z1), COL_BRONCE_SOLID);
+            // Slim outer vertical bar
+            let (ox0, ox1) = if sx > 0.0 { (xmax - rim, xmax) } else { (xmin, xmin + rim) };
+            push_solid_box(&mut out, head_xf, Vec3::new(ox0, 0.152, z0), Vec3::new(ox1, 0.282, z1), COL_BRONCE_SOLID);
+            // Slim inner vertical bar
+            let (ix0, ix1) = if sx > 0.0 { (xmin, xmin + rim) } else { (xmax - rim, xmax) };
+            push_solid_box(&mut out, head_xf, Vec3::new(ix0, 0.152, z0), Vec3::new(ix1, 0.282, z1), COL_BRONCE_SOLID);
+            // Corner endpiece hinge bridging smoothly to side temple
+            let (hx0, hx1) = if sx > 0.0 { (xmax - 0.004, 0.227) } else { (-0.227, xmin + 0.004) };
+            push_solid_box(&mut out, head_xf, Vec3::new(hx0, 0.232, z0), Vec3::new(hx1, 0.232 + rim, z1), COL_BRONCE_SOLID);
+            // Slim side temple arm resting cleanly over top of 3D ear
+            let (tx0, tx1) = if sx > 0.0 { (0.216, 0.227) } else { (-0.227, -0.216) };
+            push_solid_box(&mut out, head_xf, Vec3::new(tx0, 0.232, -0.012), Vec3::new(tx1, 0.232 + rim, z1), COL_BRONCE_SOLID);
+        }
+    }
+
+    // 7 Distinct 3D Sculpted Hairstyles driven by `s.skin.hair_style`!
+    let hair_solid_uvs = BoxSkinUvs::uniform(regions::HAIR_SOLID);
+    match s.skin.hair_style {
+        HairStyle::None => {}
+        HairStyle::Spiky => {
+            // 7 Layered Beveled / Tapered Hair Locks (crown, temples, downward forehead fringe & nape!)
+            // Forehead & nape locks angle DOWNWARD flush along the skull (`PI - 0.15`), never poking out horizontally!
+            let crown_locks: [(Vec3, f32, f32, f32, [f32; 2], [f32; 2], f32); 7] = [
+                // 1. Primary left-crown crest sweeping up-back
+                (Vec3::new(-0.075, 0.436, 0.045), -0.30, 0.20, 0.12, [0.068, 0.066], [0.018, 0.020], 0.125),
+                // 2. Secondary right-crown spike fanning up-right
+                (Vec3::new(0.082, 0.434, 0.025), -0.24, -0.26, -0.10, [0.064, 0.062], [0.016, 0.018], 0.118),
+                // 3. Central-rear crest plume sweeping cleanly back
+                (Vec3::new(0.004, 0.438, -0.082), -0.58, 0.04, 0.0, [0.082, 0.072], [0.022, 0.022], 0.132),
+                // 4. Left temple layered sweep framing ear
+                (Vec3::new(0.216, 0.345, 0.060), -0.18, -0.92, 0.16, [0.042, 0.056], [0.012, 0.018], 0.105),
+                // 5. Right temple layered sweep framing ear
+                (Vec3::new(-0.216, 0.345, 0.055), -0.18, 0.92, -0.16, [0.042, 0.056], [0.012, 0.018], 0.105),
+                // 6. Asymmetric downward-swept forehead fringe flush against brow (`z: 0.216..0.242`)
+                (Vec3::new(-0.032, 0.434, 0.224), std::f32::consts::PI - 0.14, 0.26, 0.0, [0.064, 0.016], [0.018, 0.008], 0.082),
+                // 7. Layered nape flick sweeping cleanly downward-back at rear base of skull
+                (Vec3::new(0.000, 0.210, -0.222), -(std::f32::consts::PI - 0.42), 0.0, 0.0, [0.092, 0.024], [0.028, 0.010], 0.088),
+            ];
+            for (pos, rx, rz, ry, base_h, tip_h, len) in crown_locks {
+                let lxf = head_xf
+                    * Mat4::from_translation(pos)
+                    * Mat4::from_rotation_y(ry)
+                    * Mat4::from_rotation_x(rx)
+                    * Mat4::from_rotation_z(rz);
+                push_tapered_skinned_lock(
+                    &mut out,
+                    lxf,
+                    base_h,
+                    tip_h,
+                    len,
+                    hair_solid_uvs,
+                    TINT_MATTE,
+                );
+            }
+        }
+        HairStyle::Windswept => {
+            // Tousled sunlit crown crest + flush stepped voxel bangs (`z: 0.214..0.240`, zero tilted wedges!)
+            let crest_xf = head_xf
+                * Mat4::from_translation(Vec3::new(0.018, 0.448, -0.008))
+                * Mat4::from_rotation_z(-0.08)
+                * Mat4::from_rotation_x(-0.07);
+            push_skinned_box(
+                &mut out,
+                crest_xf,
+                Vec3::new(-0.188, -0.018, -0.182),
+                Vec3::new(0.188, 0.046, 0.186),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.94,
+                1.05,
+            );
+            // Flush stepped rectangular voxel bangs framing the parted hairline cleanly above the brows!
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(-0.222, 0.352, 0.214),
+                Vec3::new(-0.025, 0.442, 0.240),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.94,
+                1.04,
+            );
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(-0.032, 0.384, 0.214),
+                Vec3::new(0.088, 0.444, 0.238),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.95,
+                1.04,
+            );
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(0.082, 0.348, 0.214),
+                Vec3::new(0.222, 0.442, 0.240),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.94,
+                1.04,
+            );
+            // Swept rear nape locks
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(-0.168, 0.178, -0.252),
+                Vec3::new(0.095, 0.388, -0.212),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.92,
+                1.04,
+            );
+        }
+        HairStyle::ShortCrop => {
+            // Crisp sculpted cropped top crown + flush stepped frontal hairline band (`z: 0.214..0.236`)!
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(-0.208, 0.432, -0.205),
+                Vec3::new(0.208, 0.468, 0.216),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.96,
+                1.04,
+            );
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(-0.198, 0.386, 0.214),
+                Vec3::new(0.198, 0.444, 0.236),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.95,
+                1.04,
+            );
+        }
+        HairStyle::LongCloak => {
+            // Flowing shoulder-length side locks + lush swaying back hair drape
+            let hair_sway = 0.08 + gait_unit * 0.26 + (t * 3.0).sin() * 0.04;
+            let back_xf = head_xf
+                * Mat4::from_translation(Vec3::new(0.0, 0.22, -0.222))
+                * Mat4::from_rotation_x(hair_sway);
+            push_skinned_box(
+                &mut out,
+                back_xf,
+                Vec3::new(-0.218, -0.34, -0.042),
+                Vec3::new(0.218, 0.16, 0.025),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.92,
+                1.04,
+            );
+            for &sx in &[-1.0f32, 1.0f32] {
+                push_skinned_box(
+                    &mut out,
+                    head_xf,
+                    Vec3::new(sx * 0.212 - 0.030, -0.095, 0.035),
+                    Vec3::new(sx * 0.212 + 0.030, 0.340, 0.165),
+                    hair_solid_uvs,
+                    TINT_MATTE,
+                    0.92,
+                    1.04,
+                );
+            }
+        }
+        HairStyle::Braided => {
+            // Parted crown + sculpted 2-segment articulated back braid swaying cleanly!
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(-0.205, 0.432, -0.202),
+                Vec3::new(0.205, 0.468, 0.195),
+                hair_solid_uvs,
+                TINT_MATTE,
+                0.95,
+                1.04,
+            );
+            let braid_sway = 0.14 + gait_unit * 0.35 + if s.flying { 0.45 } else { 0.0 };
+            let braid_uvs = BoxSkinUvs::uniform(regions::BRAID_WEAVE);
+            let b1_xf = head_xf
+                * Mat4::from_translation(Vec3::new(0.0, 0.145, -0.228))
+                * Mat4::from_rotation_x(braid_sway)
+                * Mat4::from_rotation_z((t * 3.4).sin() * (0.05 + 0.08 * gait_unit));
+            push_skinned_box(
+                &mut out,
+                b1_xf,
+                Vec3::new(-0.058, -0.205, -0.042),
+                Vec3::new(0.058, 0.045, 0.042),
+                braid_uvs,
+                TINT_MATTE,
+                0.92,
+                1.04,
+            );
+            let b2_xf = b1_xf
+                * Mat4::from_translation(Vec3::new(0.0, -0.195, 0.0))
+                * Mat4::from_rotation_x((t * 4.2 - 0.9).sin() * (0.08 + 0.10 * gait_unit));
+            push_skinned_box(
+                &mut out,
+                b2_xf,
+                Vec3::new(-0.044, -0.185, -0.032),
+                Vec3::new(0.044, 0.015, 0.032),
+                braid_uvs,
+                TINT_MATTE,
+                0.94,
+                1.02,
+            );
+        }
+        HairStyle::Hooded => {
+            // Sculpted Explorer Adventure Hood with brow overhang, side cowl flaps & tapered rear point!
+            let hood_uvs = BoxSkinUvs::uniform(regions::HOOD_CLOTH);
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(-0.246, 0.388, -0.252),
+                Vec3::new(0.246, 0.478, 0.268),
+                hood_uvs,
+                TINT_MATTE,
+                0.92,
+                1.04,
+            );
+            push_skinned_box(
+                &mut out,
+                head_xf,
+                Vec3::new(-0.246, 0.015, -0.262),
+                Vec3::new(0.246, 0.415, -0.208),
+                hood_uvs,
+                TINT_MATTE,
+                0.90,
+                1.02,
+            );
+            for &sx in &[-1.0f32, 1.0f32] {
+                push_skinned_box(
+                    &mut out,
+                    head_xf,
+                    Vec3::new(sx * 0.228 - 0.024, 0.015, -0.248),
+                    Vec3::new(sx * 0.228 + 0.024, 0.405, 0.242),
+                    hood_uvs,
+                    TINT_MATTE,
+                    0.92,
+                    1.02,
+                );
+            }
+            // Tapered hood tail point behind crown
+            let tip_xf = head_xf
+                * Mat4::from_translation(Vec3::new(0.0, 0.34, -0.262))
+                * Mat4::from_rotation_x(0.42);
+            push_skinned_box(
+                &mut out,
+                tip_xf,
+                Vec3::new(-0.145, -0.135, -0.115),
+                Vec3::new(0.145, 0.085, 0.025),
+                hood_uvs,
+                TINT_MATTE,
+                0.90,
+                1.02,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. TRUE 2-SEGMENT SKINNED ARMS (Real Elbows, Rolled Cuffs & Gloved Hands)
+    // -------------------------------------------------------------------------
+    let idle_sway = breathe * 0.042;
+    let arm_walk = stride_sin * (0.56 + 0.40 * sprint_w) * gait.min(1.25) * ground_weight;
+
+    let (l_sh_pitch, l_sh_roll, l_elbow) = if s.flying {
+        let sweep = 0.28 + gait_unit * (0.42 + if s.sprinting { 0.18 } else { 0.0 });
+        (sweep, 0.22 + 0.14 * gait_unit, -0.28 - 0.10 * (1.0 - gait_unit))
+    } else if swim_active {
+        let pull = s.swim_phase.sin();
+        let sweep_out = 0.36 + (s.swim_phase.cos() * 0.5 + 0.5) * 0.52;
+        (-1.15 * gait_unit - 0.35 + pull * (0.65 + 0.35 * gait_unit), sweep_out, -0.45 - pull.max(0.0) * 0.55)
+    } else {
+        let forward_factor = (-arm_walk).max(0.0);
+        let sh_p = arm_walk - air * (if s.vel_y > 0.0 { 0.48 } else { 0.24 })
+            - if sneak_active { 0.24 } else { 0.0 }
+            + 0.045 * contra_w;
+        let sh_r = 0.068 + 0.018 * contra_w + idle_sway.abs() + air * 0.24 + squash_ease * 0.16;
+        let elb = -(0.18
+            + 0.10 * contra_w
+            + forward_factor * (0.68 + 0.36 * sprint_w)
+            + if sneak_active { 0.36 } else { 0.0 }
+            + air * 0.32
+            + squash_ease * 0.28);
+        (sh_p, sh_r, elb.clamp(-1.65, -0.10))
+    };
+
+    let hold_bias = if s.held_block.is_air() {
+        0.0
+    } else if s.held_block == BlockId::AMBER_LANTERN {
+        0.48 // held higher so hanging lantern clears hip cleanly!
+    } else {
+        0.28
+    };
+    let (r_sh_pitch, r_sh_roll, r_elbow) = if s.flying {
+        let sweep = 0.24 + gait_unit * (0.38 + if s.sprinting { 0.18 } else { 0.0 }) - hold_bias - swing_smooth * 1.15;
+        (sweep, -(0.22 + 0.14 * gait_unit), -0.32 - hold_bias * 0.5 - swing_smooth * 0.45)
+    } else if swim_active {
+        let pull = (s.swim_phase + 0.35).sin();
+        let sweep_out = -(0.36 + ((s.swim_phase + 0.35).cos() * 0.5 + 0.5) * 0.52);
+        (
+            -1.10 * gait_unit - 0.35 + pull * (0.62 + 0.34 * gait_unit) - swing_smooth * 0.85,
+            sweep_out,
+            -0.45 - pull.max(0.0) * 0.52 - swing_smooth * 0.35,
+        )
+    } else {
+        let forward_factor = arm_walk.max(0.0);
+        let sh_p = -arm_walk
+            - air * (if s.vel_y > 0.0 { 0.42 } else { 0.20 })
+            - if sneak_active { 0.24 } else { 0.0 }
+            - hold_bias
+            - 0.035 * contra_w
+            - swing_smooth * 1.25;
+        let sh_r = -(0.068 + 0.018 * contra_w + idle_sway.abs() + air * 0.22 + squash_ease * 0.16 - swing_smooth * 0.14);
+        let elb = -(0.20
+            + 0.09 * contra_w
+            + hold_bias * 0.68
+            + forward_factor * (0.62 + 0.34 * sprint_w)
+            + if sneak_active { 0.36 } else { 0.0 }
+            + air * 0.30
+            + squash_ease * 0.28
+            + swing_smooth * 0.42);
+        (sh_p, sh_r, elb.clamp(-1.75, -0.10))
+    };
+
+    // Slim-arm scale (`~0.80×` Alex silhouette when `s.skin.slim_arms == true`!)
+    let arm_w_scale = if s.skin.slim_arms { 0.80 } else { 1.00 };
+    let sh_x = if s.skin.slim_arms { 0.264 } else { 0.278 };
+
+    let build_arm = |out: &mut Vec<AvatarVertex>,
+                     x_sh: f32,
+                     sh_pitch: f32,
+                     sh_roll: f32,
+                     elbow_flex: f32,
+                     is_left: bool|
+     -> Mat4 {
+        let upper_xf = torso_xf
+            * Mat4::from_translation(Vec3::new(x_sh, 0.495 + breathe_chest, 0.0))
+            * Mat4::from_rotation_z(sh_roll)
+            * Mat4::from_rotation_x(sh_pitch);
+
+        let (arm_top, arm_bot, arm_r, arm_f, arm_l, arm_b) = if is_left {
+            (
+                regions::L_ARM_TOP,
+                regions::L_ARM_BOTTOM,
+                regions::L_ARM_RIGHT,
+                regions::L_ARM_FRONT,
+                regions::L_ARM_LEFT,
+                regions::L_ARM_BACK,
+            )
+        } else {
+            (
+                regions::R_ARM_TOP,
+                regions::R_ARM_BOTTOM,
+                regions::R_ARM_RIGHT,
+                regions::R_ARM_FRONT,
+                regions::R_ARM_LEFT,
+                regions::R_ARM_BACK,
+            )
+        };
+
+        let hw_up = 0.075 * arm_w_scale;
+        let hw_lo = 0.070 * arm_w_scale;
+
+        // Upper arm sleeve + rolled cuff (rows 0..6 of the 12px arm texture!)
+        let upper_uvs = BoxSkinUvs {
+            back: arm_b.sub_y(0, 6),
+            front: arm_f.sub_y(0, 6),
+            bottom: arm_top,
+            top: arm_top,
+            right: arm_r.sub_y(0, 6),
+            left: arm_l.sub_y(0, 6),
+        };
+        push_skinned_box(
+            out,
+            upper_xf,
+            Vec3::new(-hw_up, -0.265, -hw_up),
+            Vec3::new(hw_up, 0.048, hw_up),
+            upper_uvs,
+            TINT_MATTE,
+            0.90,
+            1.02,
+        );
+
+        // Real Articulated Elbow -> Lower Sleeve + 3D Leather Wrist Bracer + Expressive Skin Hand!
+        let forearm_xf = upper_xf
+            * Mat4::from_translation(Vec3::new(0.0, -0.265, 0.0))
+            * Mat4::from_rotation_x(elbow_flex);
+
+        // Upper forearm segment (rows 5..7)
+        let lo_sleeve_uvs = BoxSkinUvs {
+            back: arm_b.sub_y(5, 2),
+            front: arm_f.sub_y(5, 2),
+            bottom: arm_bot,
+            top: arm_top,
+            right: arm_r.sub_y(5, 2),
+            left: arm_l.sub_y(5, 2),
+        };
+        push_skinned_box(
+            out,
+            forearm_xf,
+            Vec3::new(-hw_lo, -0.105, -hw_lo),
+            Vec3::new(hw_lo, 0.025, hw_lo),
+            lo_sleeve_uvs,
+            TINT_MATTE,
+            0.92,
+            0.98,
+        );
+
+        // Sculpted 3D Leather Wrist Bracer Collar (rows 6..8, TINT_LEATHER!) + outer bronze rivet
+        let bracer_hw = hw_lo + 0.007 * arm_w_scale;
+        let bracer_uvs = BoxSkinUvs {
+            back: arm_b.sub_y(6, 2),
+            front: arm_f.sub_y(6, 2),
+            bottom: arm_f.sub_y(6, 2),
+            top: arm_f.sub_y(6, 2),
+            right: arm_r.sub_y(6, 2),
+            left: arm_l.sub_y(6, 2),
+        };
+        push_skinned_box(
+            out,
+            forearm_xf,
+            Vec3::new(-bracer_hw, -0.178, -bracer_hw),
+            Vec3::new(bracer_hw, -0.098, bracer_hw),
+            bracer_uvs,
+            TINT_LEATHER,
+            0.94,
+            1.02,
+        );
+        let (stud_x0, stud_x1) = if is_left {
+            (bracer_hw - 0.004, bracer_hw + 0.009)
+        } else {
+            (-bracer_hw - 0.009, -bracer_hw + 0.004)
+        };
+        push_solid_box(
+            out,
+            forearm_xf,
+            Vec3::new(stud_x0, -0.148, -0.012),
+            Vec3::new(stud_x1, -0.126, 0.012),
+            COL_BRONCE_SOLID,
+        );
+
+        // Expressive Warm-Skin 3rd-Person Hand: Sculpted Palm + Curled Fingers + Opposable Thumb (`TINT_MATTE`!)
+        let palm_hw = hw_lo * 0.86;
+        let palm_hd = hw_lo * 0.78;
+        let palm_uvs = BoxSkinUvs {
+            back: arm_b.sub_y(8, 2),
+            front: arm_f.sub_y(8, 2),
+            bottom: arm_bot,
+            top: arm_bot,
+            right: if is_left { regions::GLOVE_PALM } else { arm_r.sub_y(8, 2) },
+            left: if is_left { arm_l.sub_y(8, 2) } else { regions::GLOVE_PALM },
+        };
+        push_skinned_box(
+            out,
+            forearm_xf,
+            Vec3::new(-palm_hw, -0.252, -palm_hd),
+            Vec3::new(palm_hw, -0.172, palm_hd),
+            palm_uvs,
+            TINT_MATTE,
+            0.94,
+            1.02,
+        );
+
+        // Gently curled expressive finger block in warm skin tone
+        let inward_sign = if is_left { -1.0f32 } else { 1.0f32 };
+        let fingers_xf = forearm_xf
+            * Mat4::from_translation(Vec3::new(0.0, -0.250, 0.0))
+            * Mat4::from_rotation_z(inward_sign * 0.22);
+        let fingers_uvs = BoxSkinUvs {
+            back: arm_b.sub_y(9, 3),
+            front: arm_f.sub_y(9, 3),
+            bottom: arm_bot,
+            top: arm_f.sub_y(9, 2),
+            right: if is_left { regions::GLOVE_PALM } else { arm_r.sub_y(9, 3) },
+            left: if is_left { arm_l.sub_y(9, 3) } else { regions::GLOVE_PALM },
+        };
+        push_skinned_box(
+            out,
+            fingers_xf,
+            Vec3::new(-palm_hw * 0.86, -0.056, -palm_hd * 0.88),
+            Vec3::new(palm_hw * 0.86, 0.008, palm_hd * 0.88),
+            fingers_uvs,
+            TINT_MATTE,
+            0.92,
+            1.00,
+        );
+
+        // Articulated opposable thumb tucked cleanly on inner-forward edge of warm-skin hand
+        let thumb_in = 0.032 * arm_w_scale;
+        let thumb_out = 0.072 * arm_w_scale;
+        let thumb_x0 = if is_left { -thumb_out } else { thumb_in };
+        let thumb_x1 = if is_left { -thumb_in } else { thumb_out };
+        push_skinned_box(
+            out,
+            forearm_xf,
+            Vec3::new(thumb_x0, -0.264, 0.024 * arm_w_scale),
+            Vec3::new(thumb_x1, -0.204, 0.074 * arm_w_scale),
+            BoxSkinUvs::uniform(regions::R_ARM_RIGHT.sub_y(8, 3)),
+            TINT_MATTE,
+            0.94,
+            1.02,
+        );
+
+        forearm_xf
+    };
+
+    let _left_forearm_xf = build_arm(&mut out, sh_x, l_sh_pitch, l_sh_roll, l_elbow, true);
+    let right_forearm_xf = build_arm(&mut out, -sh_x, r_sh_pitch, r_sh_roll, r_elbow, false);
+
+    // -------------------------------------------------------------------------
+    // 5. REAL 32×32 PBR TEXTURED HELD ITEM IN EXPLORER'S RIGHT HAND
+    // -------------------------------------------------------------------------
+    if !s.held_block.is_air() {
+        let pendulum = (s.gait_phase.sin() * 0.16 * gait_unit) + (t * 2.0).sin() * 0.03;
+        build_third_person_held_item(&mut out, right_forearm_xf, s.held_block, pendulum);
+    }
+
+    out
+}
+
+/// Emits the real `32×32` PBR textured held item tucked cleanly into the 3rd-person Explorer's right hand.
+pub fn build_third_person_held_item(
+    out: &mut Vec<AvatarVertex>,
+    right_forearm_xf: Mat4,
+    block: BlockId,
+    pendulum: f32,
+) {
+    if block.is_air() {
+        return;
+    }
+    if block == BlockId::AMBER_LANTERN {
+        // Gripped cleanly by its top wrought-iron handle bail so the glowing lantern hangs naturally!
+        let bail_xf = right_forearm_xf
+            * Mat4::from_translation(Vec3::new(0.0, -0.285, 0.105))
+            * Mat4::from_rotation_x(0.45 + pendulum * 0.7)
+            * Mat4::from_rotation_z(pendulum * 0.45);
+        push_textured_hanging_lantern(out, bail_xf, 0.34);
+    } else if block.is_flora() {
+        // Delicate botanical sprite pinched cleanly by the lower stem
+        let flora_xf = right_forearm_xf
+            * Mat4::from_translation(Vec3::new(0.0, -0.265, 0.145))
+            * Mat4::from_rotation_x(0.55)
+            * Mat4::from_rotation_y(0.35);
+        push_textured_flora_sprite(out, flora_xf, block, 0.38);
+    } else {
+        // Real 32×32 PBR textured cube, half-slab, or sculpted composite cradled squarely in hand!
+        let item_xf = right_forearm_xf
+            * Mat4::from_translation(Vec3::new(-0.01, -0.290, 0.165))
+            * Mat4::from_rotation_x(0.38)
+            * Mat4::from_rotation_y(0.45);
+        push_textured_held_block(out, item_xf, block, 0.35);
+    }
+}
+
+/// Alias matching the Wave 2 contract naming (`build_first_person_mesh`).
+#[inline]
+pub fn build_first_person_mesh(
+    s: &FirstPersonItemState,
+    cam_eye: Vec3,
+    cam_view: Mat4,
+) -> Vec<AvatarVertex> {
+    build_first_person_held_item_locked(s, cam_eye, cam_view)
+}
+
+/// Builds the strictly camera-locked First-Person **Ergonomic Skinned Adventurer Hand + Real `32×32`
+/// PBR Textured Held Item** anchored to `cam_view` so:
+/// - Looking straight up/down (`±89°`) NEVER flips, clips, or snaps!
+/// - Empty hand renders a relaxed breathing adventurer hand that swings crisply when punching/mining!
+/// - Full blocks, slabs & architectural composites use **real `32×32` PBR `uAlbedoArray` textures**
+///   cradled ergonomically from below/behind-right by an articulated gloved palm, curled fingers &
+///   thumb wrapping cleanly over the front-right edge, with the customized sleeve sloping diagonally
+///   into the bottom-right corner of the viewport!
+/// - Lanterns hang naturally by their top wrought-iron bail gripped cleanly from above with pendulum sway!
+/// - Botanical flora renders as crisp crossed double-sided `32×32` alpha-tested pixel-art quads pinched
+///   by the lower stem!
 pub fn build_first_person_held_item_locked(
     s: &FirstPersonItemState,
     cam_eye: Vec3,
     cam_view: Mat4,
 ) -> Vec<AvatarVertex> {
-    if s.held_block.is_air() {
-        return Vec::new();
-    }
-    // Extract exact orthonormal camera basis straight from `camera.view` rows (zero cross-product singularity!)
     let cam_right = cam_view.row(0).truncate().normalize_or_zero();
     let cam_up = cam_view.row(1).truncate().normalize_or_zero();
     let cam_forward = (-cam_view.row(2).truncate()).normalize_or_zero();
-
     build_first_person_item_in_basis(s, cam_eye, cam_right, cam_up, cam_forward)
 }
 
 /// Backwards-compatible wrapper using a stable fallback basis when `camera.view` is unavailable.
 pub fn build_first_person_held_item(s: &FirstPersonItemState) -> Vec<AvatarVertex> {
-    if s.held_block.is_air() {
-        return Vec::new();
-    }
     let fwd = s.forward.normalize_or_zero();
     let safe_fwd = if fwd.length_squared() < 1e-6 { Vec3::NEG_Z } else { fwd };
     let world_up = if safe_fwd.y.abs() > 0.995 { Vec3::Z } else { Vec3::Y };
@@ -241,26 +1401,157 @@ fn build_first_person_item_in_basis(
     up: Vec3,
     fwd: Vec3,
 ) -> Vec<AvatarVertex> {
-    let mut out = Vec::with_capacity(960);
+    let mut out = Vec::with_capacity(900);
 
-    // Strictly bounded walk bob (<= 0.018 m even at 40 m/s sprint-flight!) and smooth bounded swing arc!
+    // Strictly bounded walk bob (<= 0.016 m even at extreme sprint-flight!) and silky C1 swing arc
     let bob_blend = s.gait_blend.clamp(0.0, 1.0);
-    let bob_x = (s.gait_phase.cos() * 0.012 * bob_blend).clamp(-0.018, 0.018);
-    let bob_y = (((s.gait_phase * 2.0).sin().abs() * -0.010 * bob_blend)
-        + (s.elapsed_secs * 2.0).sin() * 0.004)
-        .clamp(-0.018, 0.018);
+    let bob_x = (s.gait_phase.cos() * 0.011 * bob_blend).clamp(-0.016, 0.016);
+    let bob_y = (((s.gait_phase * 2.0).sin().abs() * -0.009 * bob_blend)
+        + (s.elapsed_secs * 2.1).sin() * 0.004)
+        .clamp(-0.016, 0.016);
 
     let swing_t = s.swing_progress.clamp(0.0, 1.0);
     let swing = (swing_t * std::f32::consts::PI).sin().clamp(0.0, 1.0);
-    let swing_curve = swing * swing * (3.0 - 2.0 * swing); // silky C1 ease-in/out
+    let swing_curve = swing * swing * (3.0 - 2.0 * swing);
 
-    // Comfortable foreground camera-space anchor (~0.74 m in front of eye with true 1:1-proportioned
-    // `0.34 m` viewmodel scale -> reads as a solid full-sized real block, rendered in viewmodel depth
-    // range `[0.0..0.05]` so it NEVER clips walls even inside tight 1-block caves!)
+    let dip = s.equip_dip.clamp(0.0, 1.0);
+    let dip_ease = dip * dip * (3.0 - 2.0 * dip);
+    let dip_drop = dip_ease * 0.165;
+    let dip_pitch = -dip_ease * 0.28;
+    let breath_ripple = (s.elapsed_secs * 2.1).sin();
+
+    // -------------------------------------------------------------------------
+    // POSE A: EMPTY 5-FINGER ADVENTURER HAND (Natural 3/4 dorsal-radial ready stance!)
+    // Forearm enters diagonally from lower-right; thumb sits in upper-left foreground while
+    // 4 naturally semi-flexed fingers curl inward — alive and expressive, never a flat paddle!
+    // -------------------------------------------------------------------------
+    if s.held_block.is_air() {
+        let hand_anchor = eye_pos
+            + fwd * (0.58 - swing_curve * 0.12)
+            + right * (0.28 + bob_x - swing_curve * 0.11)
+            + up * (-0.27 + bob_y + swing_curve * 0.06 - dip_drop);
+
+        let basis = Mat4::from_cols(
+            right.extend(0.0),
+            up.extend(0.0),
+            (-fwd).extend(0.0),
+            hand_anchor.extend(1.0),
+        );
+        // `arm_xf` local `+Y = palm`, `-Y = dorsum`, `+X = thumb`: `Rz(1.74)` turns the hand
+        // to a natural 3/4 dorsal-radial side view with the thumb in upper-left foreground!
+        let arm_xf = basis
+            * Mat4::from_rotation_y(0.42 - swing_curve * 0.28)
+            * Mat4::from_rotation_x(0.18 - swing_curve * 0.44 - dip_pitch * 0.65)
+            * Mat4::from_rotation_z(1.74 - swing_curve * 0.22);
+        push_ergonomic_fp_arm_and_hand(
+            &mut out,
+            arm_xf,
+            FpGripStyle::RelaxedOpen,
+            s.skin.slim_arms,
+            breath_ripple,
+        );
+        return out;
+    }
+
+    // -------------------------------------------------------------------------
+    // POSE C: HANGING AMBER LANTERN (Forearm enters upper-right BEHIND glass plane!)
+    // 4 articulated fingers wrap around the top horizontal iron bail bar while thumb
+    // closes neatly underneath — warm glowing amber glass stays 100% unobstructed!
+    // -------------------------------------------------------------------------
+    if s.held_block == BlockId::AMBER_LANTERN {
+        let grip_pos = eye_pos
+            + fwd * (0.68 - swing_curve * 0.07)
+            + right * (0.34 + bob_x - swing_curve * 0.06)
+            + up * (-0.05 + bob_y - swing_curve * 0.02 - dip_drop);
+
+        let basis = Mat4::from_cols(
+            right.extend(0.0),
+            up.extend(0.0),
+            (-fwd).extend(0.0),
+            grip_pos.extend(1.0),
+        );
+
+        // Natural gentle lantern pendulum suspended cleanly from top wrought-iron handle bail!
+        let pend_z = (s.gait_phase.sin() * 0.11 * bob_blend) + (s.elapsed_secs * 1.9).sin() * 0.025;
+        let pend_x = swing_curve * 0.26 + (s.gait_phase * 2.0).cos() * 0.04 * bob_blend;
+        let lantern_xf = basis
+            * Mat4::from_rotation_y(-0.46 + swing_curve * 0.16)
+            * Mat4::from_rotation_x(0.05 - pend_x + dip_pitch * 0.45)
+            * Mat4::from_rotation_z(pend_z);
+        push_textured_hanging_lantern(&mut out, lantern_xf, 0.26);
+
+        // Forearm enters from upper-right BEHIND the lantern plane (y >= -0.08, z behind glass front!)
+        // so the sleeve/bracer NEVER crosses in front of the warm glowing amber glass!
+        let arm_xf = basis
+            * Mat4::from_translation(Vec3::new(0.082, 0.016, -0.014))
+            * Mat4::from_rotation_y(1.22 - swing_curve * 0.14)
+            * Mat4::from_rotation_x(-0.14 - swing_curve * 0.22 - dip_pitch * 0.40)
+            * Mat4::from_rotation_z(2.22);
+        push_ergonomic_fp_arm_and_hand(
+            &mut out,
+            arm_xf,
+            FpGripStyle::LanternBail,
+            s.skin.slim_arms,
+            breath_ripple,
+        );
+        return out;
+    }
+
+    // -------------------------------------------------------------------------
+    // POSE D: BOTANICAL FLORA SPECIMEN (Exact Index-Tip + Thumb-Tip Lower-Stem Pinch!)
+    // Middle/Ring/Pinky flex naturally into the warm palm while index & thumb pinch
+    // the exact lower stem anchor with ZERO floating gap!
+    // -------------------------------------------------------------------------
+    if s.held_block.is_flora() {
+        let hand_pos = eye_pos
+            + fwd * (0.62 - swing_curve * 0.08)
+            + right * (0.31 + bob_x - swing_curve * 0.07)
+            + up * (-0.24 + bob_y - swing_curve * 0.025 - dip_drop);
+
+        let basis = Mat4::from_cols(
+            right.extend(0.0),
+            up.extend(0.0),
+            (-fwd).extend(0.0),
+            hand_pos.extend(1.0),
+        );
+        let arm_xf = basis
+            * Mat4::from_rotation_y(0.48 - swing_curve * 0.18)
+            * Mat4::from_rotation_x(0.28 - swing_curve * 0.30 - dip_pitch * 0.48)
+            * Mat4::from_rotation_z(1.26 - swing_curve * 0.10);
+        push_ergonomic_fp_arm_and_hand(
+            &mut out,
+            arm_xf,
+            FpGripStyle::PinchStem,
+            s.skin.slim_arms,
+            breath_ripple,
+        );
+
+        // Compute exact 3D pinch point directly between Index fingertip & Thumb tip!
+        // Tilt blossoms gently forward & upward so foliage never overlaps the wrist/bracer!
+        let flora_scale = 0.32f32;
+        let pinch_world = fp_pinch_contact_point(arm_xf, s.skin.slim_arms);
+        let pinch_local = basis.inverse().transform_point3(pinch_world);
+        let flora_rot = Mat4::from_rotation_y(-0.24 + swing_curve * 0.24)
+            * Mat4::from_rotation_x(-0.10 - swing_curve * 0.38 + dip_pitch)
+            * Mat4::from_rotation_z(0.10);
+        // Anchor lower stem (`y = -0.38 * flora_scale`) directly at the exact pinch contact point!
+        let stem_offset = flora_rot.transform_vector3(Vec3::new(0.0, 0.38 * flora_scale, 0.0));
+        let flora_xf = basis * Mat4::from_translation(pinch_local + stem_offset) * flora_rot;
+        push_textured_flora_sprite(&mut out, flora_xf, s.held_block, flora_scale);
+        return out;
+    }
+
+    // -------------------------------------------------------------------------
+    // POSE B: FULL CUBE, HALF-HEIGHT STONE SLAB, WATER OR SCULPTED COMPOSITE
+    // Elegant `0.255m` 3/4 hero block cradled tightly against the lower-right exterior:
+    // warm palm supports the lower-right bevel, 4 flexed fingers cup underneath/along the
+    // lower-right edge, and the 2-phalanx thumb braces the lower front-right corner with
+    // ZERO interior penetration on full `1.0` cubes, `STONE_SLAB` (`y <= 0`), and composites!
+    // -------------------------------------------------------------------------
     let item_pos = eye_pos
-        + fwd * (0.74 - swing_curve * 0.085)
-        + right * (0.45 + bob_x - swing_curve * 0.075)
-        + up * (-0.36 + bob_y - swing_curve * 0.032);
+        + fwd * (0.68 - swing_curve * 0.08)
+        + right * (0.29 + bob_x - swing_curve * 0.07)
+        + up * (-0.18 + bob_y - swing_curve * 0.028 - dip_drop);
 
     let basis = Mat4::from_cols(
         right.extend(0.0),
@@ -269,527 +1560,936 @@ fn build_first_person_item_in_basis(
         item_pos.extend(1.0),
     );
     let item_xf = basis
-        * Mat4::from_rotation_y(-0.56 + swing_curve * 0.36)
-        * Mat4::from_rotation_x(0.20 - swing_curve * 0.54)
-        * Mat4::from_rotation_z(-0.05 + swing_curve * 0.14);
+        * Mat4::from_rotation_y(-0.58 + swing_curve * 0.34)
+        * Mat4::from_rotation_x(0.22 - swing_curve * 0.48 + dip_pitch)
+        * Mat4::from_rotation_z(-0.06 + swing_curve * 0.12);
 
-    // Every item is authored in exact 1:1 normalized 1.0-meter block coordinates (`[-0.5..+0.5]`),
-    // scaled uniformly so full blocks, half-slabs, pillars, lanterns & flora show true relative sizes!
-    push_held_item_geometry(&mut out, item_xf, s.held_block, 0.34);
+    let block_scale = 0.255f32;
+    let half_b = 0.5 * block_scale; // 0.1275m
+    push_textured_held_block(&mut out, item_xf, s.held_block, block_scale);
+
+    // Attach hand tightly against the lower-right exterior corner so flexed palm, 4 fingers
+    // and thumb visibly cradle the block/slab with strictly positive exterior clearance!
+    let arm_xf = item_xf
+        * Mat4::from_translation(Vec3::new(half_b + 0.056, -half_b - 0.064, 0.062))
+        * Mat4::from_rotation_y(0.48)
+        * Mat4::from_rotation_x(-0.14)
+        * Mat4::from_rotation_z(0.62);
+    push_ergonomic_fp_arm_and_hand(
+        &mut out,
+        arm_xf,
+        FpGripStyle::CradleBlock,
+        s.skin.slim_arms,
+        breath_ripple,
+    );
+
     out
 }
 
-#[inline]
-fn srgb_u8_to_lin(c: u8) -> f32 {
-    (c as f32 / 255.0).powf(2.2)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FpGripStyle {
+    RelaxedOpen,
+    CradleBlock,
+    LanternBail,
+    PinchStem,
 }
 
-#[inline]
-fn scale_rgb(col: [f32; 4], factor: f32) -> [f32; 4] {
-    [
-        (col[0] * factor).max(0.0),
-        (col[1] * factor).max(0.0),
-        (col[2] * factor).max(0.0),
-        col[3],
-    ]
+/// Computes the exact 3D pinch point midway between the Index fingertip and Thumb tip
+/// for `FpGripStyle::PinchStem`, anchoring held flora stems with zero floating gap.
+fn fp_pinch_contact_point(arm_xf: Mat4, slim_arms: bool) -> Vec3 {
+    let (idx_tip, th_tip) = fp_pinch_fingertips(arm_xf, slim_arms);
+    (idx_tip + th_tip) * 0.5
 }
 
-/// Emits a detailed 3D model authored in exact **1:1 real-world block coordinates (`[-0.5..+0.5]`)**
-/// so every full block (`1.0m`), half-slab (`0.5m`), pillar, lantern post, crossbeam, lantern,
-/// water cube, and flora specimen displays accurate real-world proportions!
-fn push_held_item_geometry(
+fn fp_pinch_fingertips(arm_xf: Mat4, slim_arms: bool) -> (Vec3, Vec3) {
+    let ws = if slim_arms { 0.82 } else { 1.00 };
+    // Exact kinematics matching `FpGripStyle::PinchStem` index & thumb in `push_ergonomic_fp_arm_and_hand`
+    let idx_xf = arm_xf
+        * Mat4::from_translation(Vec3::new(0.039 * ws, 0.0, -0.080))
+        * Mat4::from_rotation_y(0.06)
+        * Mat4::from_rotation_x(0.62)
+        * Mat4::from_translation(Vec3::new(0.0, 0.0, -0.044))
+        * Mat4::from_rotation_x(0.84);
+    let idx_tip = idx_xf.transform_point3(Vec3::new(0.0, 0.008 * ws, -0.030));
+
+    let th_xf = arm_xf
+        * Mat4::from_translation(Vec3::new(0.048 * ws, 0.008 * ws, -0.034))
+        * Mat4::from_rotation_y(0.16)
+        * Mat4::from_rotation_x(0.30)
+        * Mat4::from_rotation_z(0.66)
+        * Mat4::from_translation(Vec3::new(0.0, 0.0, -0.042))
+        * Mat4::from_rotation_x(0.32);
+    let th_tip = th_xf.transform_point3(Vec3::new(0.0, 0.008 * ws, -0.030));
+
+    (idx_tip, th_tip)
+}
+
+/// Builds the anatomically sculpted **5-Finger First-Person Adventurer Hand & Forearm**:
+/// - Solid sleeve (`±0.068*ws × ±0.062*ws`) + 3D rolled cuff (`±0.073*ws × ±0.067*ws`) (`TINT_MATTE`)
+/// - Short 3D leather wrist bracer (`±0.061*ws × ±0.055*ws`, `TINT_LEATHER`) + 3D bronze rivet
+/// - Wide sculpted warm-skin palm (`±0.054*ws × 0.082 × ±0.019*ws`, `GLOVE_PALM`, `TINT_MATTE`) + knuckles
+/// - 4 individually articulated fingers (`Index`, `Middle`, `Ring`, `Pinky`), 2 phalanges each (`TINT_MATTE`)
+/// - Articulated 2-phalanx opposable thumb on the radial edge (`TINT_MATTE`)
+///
+/// Local right-hand frame of `arm_xf`:
+/// `-Z` = distal (toward fingertips), `+Z` = proximal (forearm toward elbow),
+/// `+Y` = palmar face (warm palm), `-Y` = dorsum (knuckles/back of hand),
+/// `+X` = radial (thumb/index side), `-X` = ulnar (pinky side).
+fn push_ergonomic_fp_arm_and_hand(
     out: &mut Vec<AvatarVertex>,
-    item_xf: Mat4,
+    arm_xf: Mat4,
+    grip: FpGripStyle,
+    slim_arms: bool,
+    breath_ripple: f32,
+) {
+    // Rotate `+Y` -> `+Z` (toward elbow) and `-Y` -> `-Z` (toward hand) so `R_ARM_*` vertical rows `0..12` align!
+    let along_arm = arm_xf * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let ws = if slim_arms { 0.82 } else { 1.00 };
+
+    // 1. Solid Forearm Sleeve (`±0.068*ws × ±0.062*ws`, `R_ARM_*` rows `0..5`, `TINT_MATTE`)
+    let sleeve_len = match grip {
+        FpGripStyle::LanternBail => 0.410,
+        FpGripStyle::CradleBlock => 0.295,
+        FpGripStyle::RelaxedOpen => 0.345,
+        FpGripStyle::PinchStem => 0.345,
+    };
+    let sleeve_uvs = BoxSkinUvs {
+        back: regions::R_ARM_BACK.sub_y(0, 5),
+        front: regions::R_ARM_FRONT.sub_y(0, 5),
+        bottom: regions::R_ARM_FRONT.sub_y(4, 1),
+        top: regions::R_ARM_TOP,
+        right: regions::R_ARM_RIGHT.sub_y(0, 5),
+        left: regions::R_ARM_LEFT.sub_y(0, 5),
+    };
+    push_skinned_box(
+        out,
+        along_arm,
+        Vec3::new(-0.068 * ws, 0.116, -0.062 * ws),
+        Vec3::new(0.068 * ws, sleeve_len, 0.062 * ws),
+        sleeve_uvs,
+        TINT_MATTE,
+        0.94,
+        1.02,
+    );
+
+    // 2. Sculpted 3D Folded Cuff Rim (`±0.073*ws × ±0.067*ws`, row `5`, `TINT_MATTE`)
+    let cuff_cap = regions::R_ARM_FRONT.sub_y(5, 1);
+    let cuff_uvs = BoxSkinUvs {
+        back: regions::R_ARM_BACK.sub_y(5, 1),
+        front: regions::R_ARM_FRONT.sub_y(5, 1),
+        bottom: cuff_cap,
+        top: cuff_cap,
+        right: regions::R_ARM_RIGHT.sub_y(5, 1),
+        left: regions::R_ARM_LEFT.sub_y(5, 1),
+    };
+    push_skinned_box(
+        out,
+        along_arm,
+        Vec3::new(-0.073 * ws, 0.084, -0.067 * ws),
+        Vec3::new(0.073 * ws, 0.120, 0.067 * ws),
+        cuff_uvs,
+        TINT_MATTE,
+        0.96,
+        1.04,
+    );
+
+    // 3. Short 3D Leather Wrist Bracer (`±0.061*ws × ±0.055*ws`, rows `6..8`, `TINT_LEATHER`) + 3D Bronze Rivet
+    let bracer_cap = regions::R_ARM_FRONT.sub_y(6, 2);
+    let bracer_uvs = BoxSkinUvs {
+        back: regions::R_ARM_BACK.sub_y(6, 2),
+        front: regions::R_ARM_FRONT.sub_y(6, 2),
+        bottom: bracer_cap,
+        top: bracer_cap,
+        right: regions::R_ARM_RIGHT.sub_y(6, 2),
+        left: regions::R_ARM_LEFT.sub_y(6, 2),
+    };
+    push_skinned_box(
+        out,
+        along_arm,
+        Vec3::new(-0.061 * ws, 0.010, -0.055 * ws),
+        Vec3::new(0.061 * ws, 0.088, 0.055 * ws),
+        bracer_uvs,
+        TINT_LEATHER,
+        0.96,
+        1.02,
+    );
+    // Burnished 3D bronze rivet on radial-outer side of wrist bracer
+    push_solid_box(
+        out,
+        along_arm,
+        Vec3::new(0.056 * ws, 0.038, -0.011),
+        Vec3::new(0.068 * ws, 0.058, 0.011),
+        COL_BRONCE_SOLID,
+    );
+    // Subtle matching bronze clasp stud on dorsal wrist bracer
+    push_solid_box(
+        out,
+        along_arm,
+        Vec3::new(-0.011, 0.038, 0.050 * ws),
+        Vec3::new(0.011, 0.058, 0.062 * ws),
+        COL_BRONCE_SOLID,
+    );
+
+    // Smooth warm-skin wrist bridge connecting bracer cleanly into palm (zero seam gap!)
+    push_skinned_box(
+        out,
+        along_arm,
+        Vec3::new(-0.048 * ws, -0.006, -0.022 * ws),
+        Vec3::new(0.048 * ws, 0.014, 0.022 * ws),
+        BoxSkinUvs::uniform(regions::R_ARM_BOTTOM),
+        TINT_MATTE,
+        0.94,
+        1.00,
+    );
+
+    // 4. Wide Sculpted Warm-Skin Palm (`±0.054*ws × 0.082 × ±0.019*ws`, `TINT_MATTE`!)
+    // In `arm_xf` space: `+Y` (top) = warm palm (`GLOVE_PALM`), `-Y` (bottom) = dorsum (`R_ARM_FRONT.sub_y(8, 2)`).
+    let palm_uvs = BoxSkinUvs {
+        back: regions::R_ARM_FRONT.sub_y(8, 1),   // -Z distal knuckle rim
+        front: regions::R_ARM_BOTTOM,             // +Z wrist base
+        bottom: regions::R_ARM_FRONT.sub_y(8, 2), // -Y dorsal back of hand
+        top: regions::GLOVE_PALM,                 // +Y warm human palm!
+        right: regions::R_ARM_LEFT.sub_y(8, 2),   // -X ulnar (pinky edge)
+        left: regions::R_ARM_RIGHT.sub_y(8, 2),   // +X radial (thumb edge)
+    };
+    push_skinned_box(
+        out,
+        arm_xf,
+        Vec3::new(-0.054 * ws, -0.019 * ws, -0.082),
+        Vec3::new(0.054 * ws, 0.019 * ws, 0.002),
+        palm_uvs,
+        TINT_MATTE,
+        0.94,
+        1.03,
+    );
+
+    // Soft sculpted thenar eminence (anatomical thumb-base muscle pad on palmar `+X, +Y` face)
+    push_skinned_box(
+        out,
+        arm_xf,
+        Vec3::new(0.012 * ws, 0.012 * ws, -0.052),
+        Vec3::new(0.052 * ws, 0.026 * ws, -0.004),
+        BoxSkinUvs::uniform(regions::GLOVE_PALM),
+        TINT_MATTE,
+        0.96,
+        1.03,
+    );
+
+    // 5. Four Individually Articulated Fingers (`Index`, `Middle`, `Ring`, `Pinky`) — 2 Phalanges Each!
+    // Anatomical cascade: Middle longest, Index & Ring balanced, Pinky shortest & tucked slightly proximal.
+    struct FingerSpec {
+        x: f32,
+        z_mcp: f32,
+        hw: f32,
+        ht: f32,
+        prox_len: f32,
+        dist_len: f32,
+        splay_y: f32,
+    }
+    let fingers: [FingerSpec; 4] = [
+        // 0: Index (radial +X)
+        FingerSpec { x: 0.039 * ws, z_mcp: -0.080, hw: 0.0104 * ws, ht: 0.0098 * ws, prox_len: 0.044, dist_len: 0.034, splay_y: -0.045 },
+        // 1: Middle (longest!)
+        FingerSpec { x: 0.013 * ws, z_mcp: -0.082, hw: 0.0108 * ws, ht: 0.0102 * ws, prox_len: 0.050, dist_len: 0.038, splay_y: 0.000 },
+        // 2: Ring
+        FingerSpec { x: -0.013 * ws, z_mcp: -0.080, hw: 0.0102 * ws, ht: 0.0096 * ws, prox_len: 0.045, dist_len: 0.034, splay_y: 0.035 },
+        // 3: Pinky (ulnar -X, shortest!)
+        FingerSpec { x: -0.038 * ws, z_mcp: -0.075, hw: 0.0092 * ws, ht: 0.0088 * ws, prox_len: 0.036, dist_len: 0.028, splay_y: 0.075 },
+    ];
+
+    let b_cur = breath_ripple * 0.045;
+    // Per-finger `(mcp_curl, pip_curl, extra_splay_y)` for each ergonomic grip (positive curl bends toward palm `+Y`!)
+    let finger_poses: [(f32, f32, f32); 4] = match grip {
+        FpGripStyle::RelaxedOpen => [
+            // Natural relaxed semi-flexed ready arch (index poised, pinky gently tucked!)
+            (0.56 + b_cur, 0.62 + b_cur * 0.6, -0.02),
+            (0.66 + b_cur, 0.72 + b_cur * 0.6, 0.00),
+            (0.77 + b_cur, 0.83 + b_cur * 0.6, 0.02),
+            (0.88 + b_cur, 0.94 + b_cur * 0.6, 0.04),
+        ],
+        FpGripStyle::CradleBlock => [
+            // Strongly flexed fingers cupping tightly under/around the lower-right edge of blocks & slabs!
+            (0.68, 0.72, -0.02),
+            (0.74, 0.78, 0.00),
+            (0.80, 0.84, 0.02),
+            (0.86, 0.90, 0.04),
+        ],
+        FpGripStyle::LanternBail => [
+            // Firmly hooked around the top horizontal wrought-iron bail bar!
+            (0.88, 1.08, 0.02),
+            (0.92, 1.12, 0.00),
+            (0.94, 1.10, -0.02),
+            (0.96, 1.06, -0.04),
+        ],
+        FpGripStyle::PinchStem => [
+            // Index curves cleanly back to meet thumb tip tightly around the lower stem; Middle/Ring/Pinky flexed!
+            (0.62, 0.84, 0.105),
+            (0.96, 0.92, 0.00),
+            (1.06, 0.96, 0.02),
+            (1.14, 1.00, 0.04),
+        ],
+    };
+
+    // Sample clean interior `2×2` warm-skin pixels (omitting dark outer edge texels so fingers have zero stripes!)
+    let finger_skin_clean = SkinRegion::new(regions::R_ARM_FRONT.x + 1, regions::R_ARM_FRONT.y + 9, 2, 2);
+    let prox_uvs = BoxSkinUvs {
+        back: finger_skin_clean,
+        front: finger_skin_clean,
+        bottom: finger_skin_clean,
+        top: regions::GLOVE_PALM,
+        right: finger_skin_clean,
+        left: finger_skin_clean,
+    };
+    let dist_uvs = BoxSkinUvs {
+        back: finger_skin_clean,
+        front: finger_skin_clean,
+        bottom: finger_skin_clean,
+        top: regions::GLOVE_PALM,
+        right: finger_skin_clean,
+        left: finger_skin_clean,
+    };
+    let knuckle_uvs = BoxSkinUvs::uniform(SkinRegion::new(
+        regions::R_ARM_FRONT.x + 1,
+        regions::R_ARM_FRONT.y + 8,
+        2,
+        1,
+    ));
+
+    for (i, f) in fingers.iter().enumerate() {
+        let (mcp_curl, pip_curl, extra_splay) = finger_poses[i];
+
+        // Sculpted relief knuckle bump on dorsal distal edge (`-Y`)
+        push_skinned_box(
+            out,
+            arm_xf,
+            Vec3::new(f.x - f.hw * 0.95, -0.024 * ws, f.z_mcp - 0.008),
+            Vec3::new(f.x + f.hw * 0.95, -0.013 * ws, f.z_mcp + 0.012),
+            knuckle_uvs,
+            TINT_MATTE,
+            0.96,
+            1.04,
+        );
+
+        // Proximal phalanx (`MCP` -> `PIP`)
+        let prox_xf = arm_xf
+            * Mat4::from_translation(Vec3::new(f.x, 0.0, f.z_mcp))
+            * Mat4::from_rotation_y(f.splay_y + extra_splay)
+            * Mat4::from_rotation_x(mcp_curl);
+        push_skinned_box(
+            out,
+            prox_xf,
+            Vec3::new(-f.hw, -f.ht, -f.prox_len - 0.003),
+            Vec3::new(f.hw, f.ht, 0.007),
+            prox_uvs,
+            TINT_MATTE,
+            0.94,
+            1.03,
+        );
+
+        // Distal phalanx (`PIP` -> tapered warm fingertip!)
+        let dist_xf = prox_xf
+            * Mat4::from_translation(Vec3::new(0.0, 0.0, -f.prox_len))
+            * Mat4::from_rotation_x(pip_curl);
+        let dhw = f.hw * 0.88;
+        let dht = f.ht * 0.86;
+        push_skinned_box(
+            out,
+            dist_xf,
+            Vec3::new(-dhw, -dht, -f.dist_len),
+            Vec3::new(dhw, dht, 0.006),
+            dist_uvs,
+            TINT_MATTE,
+            0.92,
+            1.02,
+        );
+    }
+
+    // 6. Articulated 2-Phalanx Opposable Thumb on the Radial Edge (`+X`, `TINT_MATTE`!)
+    let (th_pos, th_ry, th_rx, th_rz, th_dist_rx) = match grip {
+        FpGripStyle::RelaxedOpen => (
+            // Upper-left foreground radial thumb curving naturally toward the semi-flexed index!
+            Vec3::new(0.048 * ws, 0.008 * ws, -0.028),
+            0.06,
+            0.30 + b_cur * 0.5,
+            0.68,
+            0.36,
+        ),
+        FpGripStyle::CradleBlock => (
+            // Embraces the front-right lower bevel cleanly outside full cubes & below STONE_SLAB top!
+            Vec3::new(0.048 * ws, 0.008 * ws, -0.024),
+            -0.36,
+            0.12,
+            0.46,
+            0.16,
+        ),
+        FpGripStyle::LanternBail => (
+            // Closed firmly under/front of the top horizontal wrought-iron bail bar!
+            Vec3::new(0.048 * ws, 0.012 * ws, -0.028),
+            0.22,
+            0.58,
+            0.84,
+            0.52,
+        ),
+        FpGripStyle::PinchStem => (
+            // Matches `fp_pinch_fingertips` identically to meet the Index fingertip right on the flora stem!
+            Vec3::new(0.048 * ws, 0.008 * ws, -0.034),
+            0.16,
+            0.30,
+            0.66,
+            0.32,
+        ),
+    };
+
+    let thumb_skin_clean = SkinRegion::new(regions::R_ARM_RIGHT.x + 1, regions::R_ARM_RIGHT.y + 9, 2, 2);
+    let thumb_prox_uvs = BoxSkinUvs {
+        back: thumb_skin_clean,
+        front: thumb_skin_clean,
+        bottom: thumb_skin_clean,
+        top: regions::GLOVE_PALM,
+        right: thumb_skin_clean,
+        left: thumb_skin_clean,
+    };
+    let thumb_dist_uvs = BoxSkinUvs {
+        back: thumb_skin_clean,
+        front: thumb_skin_clean,
+        bottom: thumb_skin_clean,
+        top: regions::GLOVE_PALM,
+        right: thumb_skin_clean,
+        left: thumb_skin_clean,
+    };
+
+    let th_prox_xf = arm_xf
+        * Mat4::from_translation(th_pos)
+        * Mat4::from_rotation_y(th_ry)
+        * Mat4::from_rotation_x(th_rx)
+        * Mat4::from_rotation_z(th_rz);
+    push_skinned_box(
+        out,
+        th_prox_xf,
+        Vec3::new(-0.0125 * ws, -0.0115 * ws, -0.044),
+        Vec3::new(0.0125 * ws, 0.0115 * ws, 0.008),
+        thumb_prox_uvs,
+        TINT_MATTE,
+        0.95,
+        1.03,
+    );
+
+    let th_dist_xf = th_prox_xf
+        * Mat4::from_translation(Vec3::new(0.0, 0.0, -0.042))
+        * Mat4::from_rotation_x(th_dist_rx);
+    push_skinned_box(
+        out,
+        th_dist_xf,
+        Vec3::new(-0.0108 * ws, -0.0098 * ws, -0.034),
+        Vec3::new(0.0108 * ws, 0.0098 * ws, 0.006),
+        thumb_dist_uvs,
+        TINT_MATTE,
+        0.94,
+        1.03,
+    );
+}
+
+// =========================================================================
+// REAL 32×32 PBR TEXTURED HELD BLOCKS, COMPOSITES, LANTERN & FLORA
+// =========================================================================
+
+/// Emits a real `32×32` PBR textured block, half-slab, or sculpted architectural composite
+/// centered in `[-0.5..+0.5] * scale` using exact `devand_voxel::BlockId` tile layers!
+fn push_textured_held_block(
+    out: &mut Vec<AvatarVertex>,
+    xf: Mat4,
     block: BlockId,
     scale: f32,
 ) {
     let def = block.def();
-    let key = def.key;
+
+    // 1. Sculpted Architectural Composites & Branch Cluster: exact 1:1 `SubVoxelGrid` with face culling!
+    if let Some(grid) = SubVoxelGrid::for_block(block, IVec3::ZERO) {
+        push_textured_subvoxel_grid(out, xf, &grid, scale);
+        return;
+    }
+
+    // 2. Water block: 0.86m recessed pond water height textured with real `tiles::WATER`
+    if block == BlockId::WATER {
+        push_voxel_textured_box(
+            out,
+            xf,
+            Vec3::new(-0.50, -0.50, -0.50) * scale,
+            Vec3::new(0.50, 0.36, 0.50) * scale,
+            [
+                tiles::WATER,
+                tiles::WATER,
+                tiles::WATER,
+                tiles::WATER,
+                tiles::WATER,
+                tiles::WATER,
+            ],
+            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 0.14, 1.0, 1.0],
+        );
+        return;
+    }
+
+    // 3. Standard Full 1.0 × 1.0 × 1.0 Voxel Cube (`Grass`, `Dirt`, `ForestPath`, `Stone`, `MossyStone`, `Wood`, etc.)
+    // Uses exact `tile_top`, `tile_side`, `tile_bottom` so Grass has green top + overhang sides + dirt bottom!
+    let half = 0.5 * scale;
+    push_voxel_textured_box(
+        out,
+        xf,
+        Vec3::splat(-half),
+        Vec3::splat(half),
+        [
+            def.tile_side,   // -Z
+            def.tile_side,   // +Z
+            def.tile_bottom, // -Y
+            def.tile_top,    // +Y
+            def.tile_side,   // -X
+            def.tile_side,   // +X
+        ],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+    );
+}
+
+/// Emits a real `32×32` PBR textured hanging Amber Lantern suspended from local `(0, 0, 0)` (the top bail grip!).
+fn push_textured_hanging_lantern(out: &mut Vec<AvatarVertex>, bail_xf: Mat4, scale: f32) {
     let s = scale;
-    let hud_lin = [
-        srgb_u8_to_lin(def.hud_rgb[0]),
-        srgb_u8_to_lin(def.hud_rgb[1]),
-        srgb_u8_to_lin(def.hud_rgb[2]),
-        0.0,
+    // Wrought-iron top bail handle (gripped cleanly at y = 0!)
+    push_solid_box(
+        out,
+        bail_xf,
+        Vec3::new(-0.24, -0.04, -0.045) * s,
+        Vec3::new(0.24, 0.045, 0.045) * s,
+        COL_IRON_SOLID,
+    );
+    // Left & right bail arms connecting down to the lantern iron crown
+    for &sx in &[-0.22f32, 0.22f32] {
+        push_solid_box(
+            out,
+            bail_xf,
+            Vec3::new(sx - 0.035, -0.24, -0.035) * s,
+            Vec3::new(sx + 0.035, 0.01, 0.035) * s,
+            COL_IRON_SOLID,
+        );
+    }
+    // Forged iron pagoda cap collar
+    push_solid_box(
+        out,
+        bail_xf,
+        Vec3::new(-0.34, -0.32, -0.34) * s,
+        Vec3::new(0.34, -0.22, 0.34) * s,
+        COL_IRON_SOLID,
+    );
+    // Main hanging lantern cube textured with real `32×32` PBR `tiles::AMBER_LANTERN`
+    // (`uAlbedoArray` + `uNormalArray` + `uMaterialArray` emissive flame core & metallic frame!)
+    let tile = tiles::AMBER_LANTERN;
+    push_voxel_textured_box(
+        out,
+        bail_xf,
+        Vec3::new(-0.44, -1.16, -0.44) * s,
+        Vec3::new(0.44, -0.30, 0.44) * s,
+        [tile, tile, tile, tile, tile, tile],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+    );
+}
+
+/// Emits crisp crossed double-sided `32×32` alpha-tested pixel-art quads for held botanical flora!
+fn push_textured_flora_sprite(
+    out: &mut Vec<AvatarVertex>,
+    xf: Mat4,
+    block: BlockId,
+    scale: f32,
+) {
+    let tile_layer = block.def().tile_side as f32;
+    let half_w = 0.48 * scale;
+    let y0 = -0.50 * scale;
+    let y1 = 0.50 * scale;
+
+    for &rot_y in &[std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
+        let qxf = xf * Mat4::from_rotation_y(rot_y);
+        let p_bl = qxf.transform_point3(Vec3::new(-half_w, y0, 0.0)).to_array();
+        let p_br = qxf.transform_point3(Vec3::new(half_w, y0, 0.0)).to_array();
+        let p_tr = qxf.transform_point3(Vec3::new(half_w, y1, 0.0)).to_array();
+        let p_tl = qxf.transform_point3(Vec3::new(-half_w, y1, 0.0)).to_array();
+
+        let n_front = qxf.transform_vector3(Vec3::Z).normalize_or_zero().to_array();
+        let n_back = qxf.transform_vector3(Vec3::NEG_Z).normalize_or_zero().to_array();
+
+        let front_verts = [
+            (p_bl, [0.0, 1.0]),
+            (p_br, [1.0, 1.0]),
+            (p_tr, [1.0, 0.0]),
+            (p_bl, [0.0, 1.0]),
+            (p_tr, [1.0, 0.0]),
+            (p_tl, [0.0, 0.0]),
+        ];
+        for (pos, uv) in front_verts {
+            out.push(AvatarVertex {
+                pos,
+                normal: n_front,
+                uv,
+                color: TINT_MATTE,
+                tex_layer: tile_layer,
+            });
+        }
+
+        let back_verts = [
+            (p_br, [0.0, 1.0]),
+            (p_bl, [1.0, 1.0]),
+            (p_tl, [1.0, 0.0]),
+            (p_br, [0.0, 1.0]),
+            (p_tl, [1.0, 0.0]),
+            (p_tr, [0.0, 0.0]),
+        ];
+        for (pos, uv) in back_verts {
+            out.push(AvatarVertex {
+                pos,
+                normal: n_back,
+                uv,
+                color: TINT_MATTE,
+                tex_layer: tile_layer,
+            });
+        }
+    }
+}
+
+/// Emits face-culled real `32×32` PBR textured quads directly from `devand_voxel::SubVoxelGrid`
+/// with world-proportional UVs (`0.25` UV step per sub-voxel cell so bricks & timber match placed blocks 1:1!).
+fn push_textured_subvoxel_grid(
+    out: &mut Vec<AvatarVertex>,
+    xf: Mat4,
+    grid: &SubVoxelGrid,
+    scale: f32,
+) {
+    let cell = SUBVOXEL_CELL_SIZE; // 0.25
+
+    for y in 0..SUBVOXEL_RES {
+        for z in 0..SUBVOXEL_RES {
+            for x in 0..SUBVOXEL_RES {
+                let c = grid.get(x, y, z);
+                if !c.is_filled() {
+                    continue;
+                }
+                let x0 = (x as f32 * cell - 0.5) * scale;
+                let y0 = (y as f32 * cell - 0.5) * scale;
+                let z0 = (z as f32 * cell - 0.5) * scale;
+                let x1 = x0 + cell * scale;
+                let y1 = y0 + cell * scale;
+                let z1 = z0 + cell * scale;
+
+                let u_x0 = x as f32 * cell;
+                let u_x1 = (x + 1) as f32 * cell;
+                let u_z0 = z as f32 * cell;
+                let u_z1 = (z + 1) as f32 * cell;
+                // V runs top-to-bottom: y=3 -> v=0.0..0.25, y=0 -> v=0.75..1.0
+                let v_top = (SUBVOXEL_RES - 1 - y) as f32 * cell;
+                let v_bot = (SUBVOXEL_RES - y) as f32 * cell;
+
+                let filled_at = |nx: i32, ny: i32, nz: i32| -> bool {
+                    if nx < 0
+                        || ny < 0
+                        || nz < 0
+                        || nx >= SUBVOXEL_RES as i32
+                        || ny >= SUBVOXEL_RES as i32
+                        || nz >= SUBVOXEL_RES as i32
+                    {
+                        false
+                    } else {
+                        grid.get(nx as usize, ny as usize, nz as usize).is_filled()
+                    }
+                };
+
+                let corners = [
+                    Vec3::new(x0, y0, z0),
+                    Vec3::new(x1, y0, z0),
+                    Vec3::new(x1, y1, z0),
+                    Vec3::new(x0, y1, z0),
+                    Vec3::new(x0, y0, z1),
+                    Vec3::new(x1, y0, z1),
+                    Vec3::new(x1, y1, z1),
+                    Vec3::new(x0, y1, z1),
+                ]
+                .map(|p| xf.transform_point3(p).to_array());
+
+                // Emit only exposed exterior faces (eliminates internal overdraw & Z-fighting!)
+                // Face indices match `SubVoxelCell::tile_for_face`: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
+                let neighbors: [((i32, i32, i32), usize, [usize; 6], Vec3, [[f32; 2]; 4], f32); 6] = [
+                    // +X
+                    (
+                        (1, 0, 0),
+                        0,
+                        [1, 2, 6, 1, 6, 5],
+                        Vec3::X,
+                        [[u_z1, v_bot], [u_z1, v_top], [u_z0, v_top], [u_z0, v_bot]],
+                        0.96,
+                    ),
+                    // -X
+                    (
+                        (-1, 0, 0),
+                        1,
+                        [0, 4, 7, 0, 7, 3],
+                        Vec3::NEG_X,
+                        [[u_z0, v_bot], [u_z1, v_bot], [u_z1, v_top], [u_z0, v_top]],
+                        0.93,
+                    ),
+                    // +Y
+                    (
+                        (0, 1, 0),
+                        2,
+                        [3, 7, 6, 3, 6, 2],
+                        Vec3::Y,
+                        [[u_x0, u_z0], [u_x0, u_z1], [u_x1, u_z1], [u_x1, u_z0]],
+                        1.02,
+                    ),
+                    // -Y
+                    (
+                        (0, -1, 0),
+                        3,
+                        [0, 1, 5, 0, 5, 4],
+                        Vec3::NEG_Y,
+                        [[u_x0, u_z1], [u_x1, u_z1], [u_x1, u_z0], [u_x0, u_z0]],
+                        0.86,
+                    ),
+                    // +Z
+                    (
+                        (0, 0, 1),
+                        4,
+                        [4, 5, 6, 4, 6, 7],
+                        Vec3::Z,
+                        [[u_x0, v_bot], [u_x1, v_bot], [u_x1, v_top], [u_x0, v_top]],
+                        0.98,
+                    ),
+                    // -Z
+                    (
+                        (0, 0, -1),
+                        5,
+                        [0, 3, 2, 0, 2, 1],
+                        Vec3::NEG_Z,
+                        [[u_x1, v_bot], [u_x1, v_top], [u_x0, v_top], [u_x0, v_bot]],
+                        0.94,
+                    ),
+                ];
+
+                for ((dx, dy, dz), face_id, tri_idx, local_n, q_uv, shade) in neighbors {
+                    if filled_at(x as i32 + dx, y as i32 + dy, z as i32 + dz) {
+                        continue;
+                    }
+                    let tile = c.tile_for_face(face_id) as f32;
+                    let world_n = xf.transform_vector3(local_n).normalize_or_zero().to_array();
+                    let col = [shade, shade, shade, 0.0];
+                    // Map the 6 triangle indices onto the 4 quad UV slots `[0, 1, 2, 0, 2, 3]`
+                    let quad_uvs = [q_uv[0], q_uv[1], q_uv[2], q_uv[0], q_uv[2], q_uv[3]];
+                    for (slot, &ci) in tri_idx.iter().enumerate() {
+                        out.push(AvatarVertex {
+                            pos: corners[ci],
+                            normal: world_n,
+                            uv: quad_uvs[slot],
+                            color: col,
+                            tex_layer: tile,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Low-Level Oriented Box Emitters (Skinned `uSkinTex`, PBR `uAlbedoArray`, Solid)
+// =========================================================================
+
+fn push_skinned_box(
+    out: &mut Vec<AvatarVertex>,
+    xf: Mat4,
+    min: Vec3,
+    max: Vec3,
+    uvs: BoxSkinUvs,
+    tint: [f32; 4],
+    ao_bottom: f32,
+    ao_top: f32,
+) {
+    let corners = [
+        Vec3::new(min.x, min.y, min.z), // 0: bottom
+        Vec3::new(max.x, min.y, min.z), // 1: bottom
+        Vec3::new(max.x, max.y, min.z), // 2: top
+        Vec3::new(min.x, max.y, min.z), // 3: top
+        Vec3::new(min.x, min.y, max.z), // 4: bottom
+        Vec3::new(max.x, min.y, max.z), // 5: bottom
+        Vec3::new(max.x, max.y, max.z), // 6: top
+        Vec3::new(min.x, max.y, max.z), // 7: top
+    ]
+    .map(|p| xf.transform_point3(p).to_array());
+
+    let corner_ao = [
+        ao_bottom, ao_bottom, ao_top, ao_top, ao_bottom, ao_bottom, ao_top, ao_top,
     ];
 
-    // 1. Sculpted Architectural Composite Blocks (exact 1:1 match to world placed geometry!)
-    if key.contains("lantern_post") {
-        build_3d_lantern_post(out, item_xf, s);
-        return;
-    }
-    if key.contains("carved_pillar") || key.contains("pillar") {
-        build_3d_carved_pillar(out, item_xf, s);
-        return;
-    }
-    if key.contains("timber_beam") || key.contains("beam") {
-        build_3d_timber_beam(out, item_xf, s);
-        return;
-    }
-    if key.contains("stone_slab") || key.contains("slab") {
-        build_3d_stone_slab(out, item_xf, s);
-        return;
-    }
-    if key.contains("mossy_plinth") || key.contains("plinth") {
-        build_3d_mossy_plinth(out, item_xf, s);
-        return;
-    }
+    // Exact CCW faces + verified top-to-bottom (`v0 -> v1`), left-to-right (`u0 -> u1`) UVs!
+    // Subtle bright per-face shading `[0.92..1.04]` keeps 64×64 pixel art vibrant and readable.
+    let faces: [([usize; 6], Vec3, SkinRegion, f32); 6] = [
+        ([0, 3, 2, 0, 2, 1], Vec3::NEG_Z, uvs.back, 0.94),
+        ([4, 5, 6, 4, 6, 7], Vec3::Z, uvs.front, 1.00),
+        ([0, 1, 5, 0, 5, 4], Vec3::NEG_Y, uvs.bottom, 0.88),
+        ([3, 7, 6, 3, 6, 2], Vec3::Y, uvs.top, 1.04),
+        ([0, 4, 7, 0, 7, 3], Vec3::NEG_X, uvs.right, 0.94),
+        ([1, 2, 6, 1, 6, 5], Vec3::X, uvs.left, 0.98),
+    ];
 
-    // 2. AMBER LANTERN: exact 1:1 full-block iron-caged leaded-glass lantern!
-    if block == BlockId::AMBER_LANTERN || key.contains("lantern") {
-        build_3d_lantern_full(out, item_xf, s);
-        return;
-    }
-
-    // 3. CLEAR WATER: 1:1 crystalline turquoise water cube (recessed 0.86m water height!)
-    if block == BlockId::WATER || key == "water" {
-        build_3d_water_block(out, item_xf, s);
-        return;
-    }
-
-    // 4. FLORA & BOTANICAL 3D SPECIMENS (exact real proportions relative to 1m block!)
-    if key.contains("mushroom") || def.tile_top == tiles::FLORA_MUSHROOM {
-        build_3d_mushroom(out, item_xf, s);
-        return;
-    }
-    if key.contains("bluebell") || key.contains("flower") || def.tile_top == tiles::FLORA_BLUEBELL {
-        build_3d_bluebell(out, item_xf, s);
-        return;
-    }
-    if key.contains("fern") || def.tile_top == tiles::FLORA_FERN {
-        build_3d_fern(out, item_xf, s);
-        return;
-    }
-    if key.contains("tuft")
-        || key.contains("tall_grass")
-        || def.tile_top == tiles::FLORA_GRASS_TUFT
-    {
-        build_3d_grass_tuft(out, item_xf, s);
-        return;
-    }
-    if block == BlockId::BRANCH_CLUSTER || key.contains("sapling") || key.contains("branch") {
-        build_3d_sapling_branch(out, item_xf, s, hud_lin);
-        return;
-    }
-
-    // 5. FULL 1.0 x 1.0 x 1.0 VOXEL BLOCKS
-    if block == BlockId::GRASS || key == "grass" {
-        build_3d_grass_block(out, item_xf, s);
-    } else if block == BlockId::DIRT || key == "dirt" {
-        build_3d_dirt_block(out, item_xf, s);
-    } else if block == BlockId::FOREST_PATH || key.contains("path") {
-        build_3d_forest_path_block(out, item_xf, s);
-    } else if block == BlockId::MOSSY_STONE || key.contains("mossy") {
-        build_3d_stone_block(out, item_xf, s, true);
-    } else if block == BlockId::STONE || key == "stone" || key.contains("brick") {
-        build_3d_stone_block(out, item_xf, s, false);
-    } else if key.contains("plank") {
-        build_3d_planks_block(out, item_xf, s, hud_lin);
-    } else if block == BlockId::WOOD || key.contains("log") || key.contains("wood") {
-        build_3d_oak_log_block(out, item_xf, s);
-    } else if key.contains("leaf") || key.contains("leaves") || key.contains("needle") {
-        build_3d_leaves_block(out, item_xf, s, hud_lin);
-    } else {
-        let emissive = if def.emission[0] + def.emission[1] + def.emission[2] > 0.05 {
-            0.85
-        } else {
-            0.0
+    for (face_i, (indices, local_n, region, shade)) in faces.into_iter().enumerate() {
+        let [u0, v0, u1, v1] = region.uv_rect();
+        // Per-face 4-corner UV table matching the exact corner order of `indices = [a, b, c, a, c, d]`
+        let q_uv: [[f32; 2]; 4] = match face_i {
+            0 => [[u1, v1], [u1, v0], [u0, v0], [u0, v1]], // -Z (0,3,2,1)
+            1 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]], // +Z (4,5,6,7)
+            2 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]], // -Y (0,1,5,4)
+            3 => [[u0, v0], [u0, v1], [u1, v1], [u1, v0]], // +Y (3,7,6,2)
+            4 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]], // -X (0,4,7,3)
+            _ => [[u1, v1], [u1, v0], [u0, v0], [u0, v1]], // +X (1,2,6,5)
         };
-        let core = [hud_lin[0], hud_lin[1], hud_lin[2], emissive];
-        build_3d_beveled_block(out, item_xf, s, core);
+        let tri_uvs = [q_uv[0], q_uv[1], q_uv[2], q_uv[0], q_uv[2], q_uv[3]];
+        let world_n = xf.transform_vector3(local_n).normalize_or_zero().to_array();
+        for (slot, ci) in indices.into_iter().enumerate() {
+            let f = shade * corner_ao[ci];
+            out.push(AvatarVertex {
+                pos: corners[ci],
+                normal: world_n,
+                uv: tri_uvs[slot],
+                color: [tint[0] * f, tint[1] * f, tint[2] * f, tint[3]],
+                tex_layer: TEX_LAYER_SKIN,
+            });
+        }
     }
 }
 
-// =========================================================================
-// 1:1 Sculpted Architectural Composite Blocks (`[-0.5..+0.5]` = 1.0 meter)
-// =========================================================================
+/// Emits a tapered beveled hair lock frustum (`y = -0.014..length`, tapering from `base_half_xz`
+/// down to crisp pointed `tip_half_xz`) with exact analytical outward face normals!
+fn push_tapered_skinned_lock(
+    out: &mut Vec<AvatarVertex>,
+    xf: Mat4,
+    base_half_xz: [f32; 2],
+    tip_half_xz: [f32; 2],
+    length: f32,
+    uvs: BoxSkinUvs,
+    tint: [f32; 4],
+) {
+    let bx = base_half_xz[0];
+    let bz = base_half_xz[1];
+    let tx = tip_half_xz[0];
+    let tz = tip_half_xz[1];
+    let y0 = -0.014f32;
+    let y1 = length;
 
-fn build_3d_carved_pillar(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let mortar = [0.068, 0.075, 0.085, 0.0];
-    let stone_a = [0.195, 0.208, 0.226, 0.0];
-    let stone_b = [0.162, 0.175, 0.192, 0.0];
-    let stone_hi = [0.232, 0.242, 0.258, 0.0];
+    let corners_v = [
+        Vec3::new(-bx, y0, -bz), // 0: base
+        Vec3::new(bx, y0, -bz),  // 1: base
+        Vec3::new(tx, y1, -tz),  // 2: tip
+        Vec3::new(-tx, y1, -tz), // 3: tip
+        Vec3::new(-bx, y0, bz),  // 4: base
+        Vec3::new(bx, y0, bz),   // 5: base
+        Vec3::new(tx, y1, tz),   // 6: tip
+        Vec3::new(-tx, y1, tz),  // 7: tip
+    ]
+    .map(|p| xf.transform_point3(p));
 
-    // Broad stepped plinth base (1.0 x 0.18 x 1.0 -> 0.78 x 0.12)
-    push_shaded_box(out, xf, Vec3::new(-0.46, -0.50, -0.46) * s, Vec3::new(0.46, -0.34, 0.46) * s, stone_b);
-    push_shaded_box(out, xf, Vec3::new(-0.37, -0.34, -0.37) * s, Vec3::new(0.37, -0.24, 0.37) * s, stone_a);
-    // Fluted core shaft with carved vertical corner ribs
-    push_shaded_box(out, xf, Vec3::new(-0.26, -0.24, -0.26) * s, Vec3::new(0.26, 0.24, 0.26) * s, mortar);
-    push_shaded_box(out, xf, Vec3::new(-0.30, -0.24, -0.18) * s, Vec3::new(0.30, 0.24, 0.18) * s, stone_a);
-    push_shaded_box(out, xf, Vec3::new(-0.18, -0.24, -0.30) * s, Vec3::new(0.18, 0.24, 0.30) * s, stone_a);
-    // Stepped architectural capital crown
-    push_shaded_box(out, xf, Vec3::new(-0.38, 0.24, -0.38) * s, Vec3::new(0.38, 0.35, 0.38) * s, stone_a);
-    push_shaded_box(out, xf, Vec3::new(-0.48, 0.35, -0.48) * s, Vec3::new(0.48, 0.50, 0.48) * s, stone_hi);
-}
-
-fn build_3d_lantern_post(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let stone_base = [0.160, 0.174, 0.190, 0.0];
-    let stone_cap = [0.215, 0.228, 0.244, 0.0];
-    let iron = [0.032, 0.038, 0.048, 0.0];
-    let amber_core = [1.0, 0.54, 0.12, 0.96];
-    let amber_heart = [1.0, 0.82, 0.32, 1.0];
-
-    // Heavy stone base pedestal + vertical post
-    push_shaded_box(out, xf, Vec3::new(-0.42, -0.50, -0.42) * s, Vec3::new(0.42, -0.32, 0.42) * s, stone_base);
-    push_shaded_box(out, xf, Vec3::new(-0.22, -0.32, -0.22) * s, Vec3::new(0.22, -0.02, 0.22) * s, stone_cap);
-    push_shaded_box(out, xf, Vec3::new(-0.34, -0.02, -0.34) * s, Vec3::new(0.34, 0.06, 0.34) * s, iron);
-
-    // Sculpted glowing lantern housing + 4 iron corner struts
-    for &(cx, cz) in &[(-0.26, -0.26), (0.26, -0.26), (-0.26, 0.26), (0.26, 0.26)] {
-        push_box(out, xf, Vec3::new(cx - 0.045, 0.05, cz - 0.045) * s, Vec3::new(cx + 0.045, 0.36, cz + 0.045) * s, iron);
-    }
-    push_box(out, xf, Vec3::new(-0.21, 0.06, -0.21) * s, Vec3::new(0.21, 0.35, 0.21) * s, amber_core);
-    push_box(out, xf, Vec3::new(-0.12, 0.12, -0.23) * s, Vec3::new(0.12, 0.29, 0.23) * s, amber_heart);
-    push_box(out, xf, Vec3::new(-0.23, 0.12, -0.12) * s, Vec3::new(0.23, 0.29, 0.12) * s, amber_heart);
-
-    // Overhanging carved stone pagoda hood
-    push_shaded_box(out, xf, Vec3::new(-0.46, 0.35, -0.46) * s, Vec3::new(0.46, 0.44, 0.46) * s, stone_cap);
-    push_shaded_box(out, xf, Vec3::new(-0.26, 0.44, -0.26) * s, Vec3::new(0.26, 0.50, 0.26) * s, stone_base);
-}
-
-fn build_3d_timber_beam(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let oak_dark = [0.115, 0.068, 0.036, 0.0];
-    let oak_mid = [0.195, 0.122, 0.064, 0.0];
-    let oak_end = [0.340, 0.225, 0.112, 0.0];
-    let iron = [0.036, 0.040, 0.050, 0.0];
-
-    // Main horizontal carved oak crossbeam spanning full 1.0m width
-    push_shaded_box(out, xf, Vec3::new(-0.50, 0.04, -0.22) * s, Vec3::new(0.50, 0.46, 0.22) * s, oak_mid);
-    push_box(out, xf, Vec3::new(-0.505, 0.09, -0.17) * s, Vec3::new(0.505, 0.41, 0.17) * s, oak_end);
-    // Forged iron reinforcing bands
-    push_box(out, xf, Vec3::new(-0.32, 0.02, -0.24) * s, Vec3::new(-0.24, 0.48, 0.24) * s, iron);
-    push_box(out, xf, Vec3::new(0.24, 0.02, -0.24) * s, Vec3::new(0.32, 0.48, 0.24) * s, iron);
-    // Sturdy carved support brackets underneath both ends
-    push_shaded_box(out, xf, Vec3::new(-0.48, -0.34, -0.18) * s, Vec3::new(-0.28, 0.06, 0.18) * s, oak_dark);
-    push_shaded_box(out, xf, Vec3::new(0.28, -0.34, -0.18) * s, Vec3::new(0.48, 0.06, 0.18) * s, oak_dark);
-    push_shaded_box(out, xf, Vec3::new(-0.30, -0.18, -0.16) * s, Vec3::new(-0.14, 0.05, 0.16) * s, oak_mid);
-    push_shaded_box(out, xf, Vec3::new(0.14, -0.18, -0.16) * s, Vec3::new(0.30, 0.05, 0.16) * s, oak_mid);
-}
-
-fn build_3d_stone_slab(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    // True 1:1 half-height (0.50m tall, 1.0m wide/deep) carved ashlar stone slab!
-    let mortar = [0.065, 0.072, 0.082, 0.0];
-    let stone_a = [0.198, 0.212, 0.230, 0.0];
-    let stone_b = [0.165, 0.178, 0.195, 0.0];
-    let stone_hi = [0.232, 0.244, 0.260, 0.0];
-
-    push_box(out, xf, Vec3::new(-0.46, -0.50, -0.46) * s, Vec3::new(0.46, -0.02, 0.46) * s, mortar);
-    push_shaded_box(out, xf, Vec3::new(-0.50, -0.50, -0.50) * s, Vec3::new(0.04, -0.04, 0.50) * s, stone_b);
-    push_shaded_box(out, xf, Vec3::new(0.08, -0.50, -0.50) * s, Vec3::new(0.50, -0.04, 0.50) * s, stone_a);
-    // Crisp beveled upper slab surface sitting at exact Y = 0.0 (half block height!)
-    push_shaded_box(out, xf, Vec3::new(-0.47, -0.06, -0.47) * s, Vec3::new(0.47, 0.00, 0.47) * s, stone_hi);
-}
-
-fn build_3d_mossy_plinth(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let stone_a = [0.182, 0.196, 0.212, 0.0];
-    let stone_b = [0.148, 0.162, 0.176, 0.0];
-    let moss_main = [0.072, 0.228, 0.066, 0.0];
-    let moss_hi = [0.115, 0.300, 0.084, 0.0];
-
-    // Heavy tiered stone ruin plinth
-    push_shaded_box(out, xf, Vec3::new(-0.50, -0.50, -0.50) * s, Vec3::new(0.50, -0.14, 0.50) * s, stone_b);
-    push_shaded_box(out, xf, Vec3::new(-0.39, -0.14, -0.39) * s, Vec3::new(0.39, 0.28, 0.39) * s, stone_a);
-    push_shaded_box(out, xf, Vec3::new(-0.44, 0.28, -0.44) * s, Vec3::new(0.44, 0.44, 0.44) * s, stone_a);
-    // Lush draped moss cap & creeping side vines
-    push_shaded_box(out, xf, Vec3::new(-0.46, 0.42, -0.46) * s, Vec3::new(0.46, 0.50, 0.46) * s, moss_main);
-    push_box(out, xf, Vec3::new(-0.34, 0.48, -0.28) * s, Vec3::new(0.28, 0.53, 0.34) * s, moss_hi);
-    push_box(out, xf, Vec3::new(-0.46, 0.14, 0.10) * s, Vec3::new(0.08, 0.44, 0.47) * s, moss_main);
-    push_box(out, xf, Vec3::new(0.14, -0.22, -0.51) * s, Vec3::new(0.51, -0.06, -0.08) * s, moss_main);
-}
-
-// =========================================================================
-// Full 1.0m Voxel Blocks & Amber Lantern (`[-0.5..+0.5]` = 1.0 meter)
-// =========================================================================
-
-fn build_3d_lantern_full(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    // 1:1 full-block wrought-iron & leaded-glass Amber Lantern matching placed world block!
-    let iron = [0.028, 0.032, 0.042, 0.0];
-    let iron_hi = [0.058, 0.066, 0.080, 0.0];
-    let brass = [0.46, 0.31, 0.11, 0.0];
-    let amber_outer = [1.0, 0.46, 0.08, 0.90];
-    let amber_heart = [1.0, 0.80, 0.30, 1.0];
-
-    // Full 1.0m base & top wrought-iron frames
-    push_shaded_box(out, xf, Vec3::new(-0.50, -0.50, -0.50) * s, Vec3::new(0.50, -0.37, 0.50) * s, iron);
-    push_shaded_box(out, xf, Vec3::new(-0.50, 0.37, -0.50) * s, Vec3::new(0.50, 0.50, 0.50) * s, iron);
-    // 4 stout corner iron pillars
-    for &(cx, cz) in &[(-0.43, -0.43), (0.43, -0.43), (-0.43, 0.43), (0.43, 0.43)] {
-        push_box(out, xf, Vec3::new(cx - 0.07, -0.38, cz - 0.07) * s, Vec3::new(cx + 0.07, 0.38, cz + 0.07) * s, iron);
-    }
-    // Leaded-bronze cross mullions matching the 32x32 Amber Lantern texture!
-    push_box(out, xf, Vec3::new(-0.45, -0.03, -0.45) * s, Vec3::new(0.45, 0.03, -0.37) * s, brass);
-    push_box(out, xf, Vec3::new(-0.45, -0.03, 0.37) * s, Vec3::new(0.45, 0.03, 0.45) * s, brass);
-    push_box(out, xf, Vec3::new(-0.45, -0.03, -0.39) * s, Vec3::new(-0.37, 0.03, 0.39) * s, brass);
-    push_box(out, xf, Vec3::new(0.37, -0.03, -0.39) * s, Vec3::new(0.45, 0.03, 0.39) * s, brass);
-    // Top subtle bronze collar & ring cap
-    push_box(out, xf, Vec3::new(-0.26, 0.50, -0.26) * s, Vec3::new(0.26, 0.55, 0.26) * s, iron_hi);
-
-    // Blazing HDR molten-amber crystal core
-    push_box(out, xf, Vec3::new(-0.38, -0.37, -0.38) * s, Vec3::new(0.38, 0.37, 0.38) * s, amber_outer);
-    push_box(out, xf, Vec3::new(-0.20, -0.22, -0.40) * s, Vec3::new(0.20, 0.22, 0.40) * s, amber_heart);
-    push_box(out, xf, Vec3::new(-0.40, -0.22, -0.20) * s, Vec3::new(0.40, 0.22, 0.20) * s, amber_heart);
-}
-
-fn build_3d_grass_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let loam_deep = [0.105, 0.056, 0.028, 0.0];
-    let loam_mid = [0.155, 0.086, 0.042, 0.0];
-    let pebble = [0.20, 0.19, 0.17, 0.0];
-    let turf_main = [0.082, 0.245, 0.054, 0.0];
-    let turf_hi = [0.125, 0.315, 0.072, 0.0];
-    let turf_edge = [0.062, 0.195, 0.044, 0.0];
-
-    push_shaded_box(out, xf, Vec3::new(-0.48, -0.50, -0.48) * s, Vec3::new(0.48, -0.14, 0.48) * s, loam_deep);
-    push_shaded_box(out, xf, Vec3::new(-0.49, -0.15, -0.49) * s, Vec3::new(0.49, 0.20, 0.49) * s, loam_mid);
-    push_box(out, xf, Vec3::new(-0.26, -0.28, 0.47) * s, Vec3::new(-0.08, -0.14, 0.51) * s, pebble);
-    push_box(out, xf, Vec3::new(0.47, -0.34, -0.16) * s, Vec3::new(0.51, -0.20, 0.04) * s, pebble);
-
-    // Full 1.0m turf crown with crisp organic fringe drips
-    push_shaded_box(out, xf, Vec3::new(-0.50, 0.19, -0.50) * s, Vec3::new(0.50, 0.50, 0.50) * s, turf_main);
-    push_box(out, xf, Vec3::new(-0.38, 0.49, -0.36) * s, Vec3::new(0.36, 0.525, 0.38) * s, turf_hi);
-    push_box(out, xf, Vec3::new(-0.42, 0.06, 0.48) * s, Vec3::new(-0.16, 0.21, 0.515) * s, turf_edge);
-    push_box(out, xf, Vec3::new(0.08, 0.10, 0.48) * s, Vec3::new(0.34, 0.21, 0.515) * s, turf_edge);
-    push_box(out, xf, Vec3::new(0.48, 0.07, -0.34) * s, Vec3::new(0.515, 0.21, -0.04) * s, turf_edge);
-    push_box(out, xf, Vec3::new(-0.515, 0.09, 0.04) * s, Vec3::new(-0.48, 0.21, 0.32) * s, turf_edge);
-}
-
-fn build_3d_dirt_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let deep = [0.098, 0.054, 0.028, 0.0];
-    let mid = [0.148, 0.082, 0.042, 0.0];
-    let light = [0.195, 0.115, 0.060, 0.0];
-    let pebble = [0.21, 0.20, 0.19, 0.0];
-
-    push_shaded_box(out, xf, Vec3::splat(-0.47 * s), Vec3::splat(0.47 * s), deep);
-    push_shaded_box(out, xf, Vec3::new(-0.50, -0.49, -0.50) * s, Vec3::new(0.50, -0.06, 0.50) * s, mid);
-    push_shaded_box(out, xf, Vec3::new(-0.50, 0.02, -0.50) * s, Vec3::new(0.50, 0.49, 0.50) * s, mid);
-    push_box(out, xf, Vec3::new(-0.40, 0.47, -0.40) * s, Vec3::new(0.40, 0.515, 0.40) * s, light);
-    push_box(out, xf, Vec3::new(-0.30, -0.24, 0.48) * s, Vec3::new(-0.10, -0.08, 0.52) * s, pebble);
-    push_box(out, xf, Vec3::new(0.10, 0.12, 0.48) * s, Vec3::new(0.30, 0.28, 0.52) * s, light);
-}
-
-fn build_3d_forest_path_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let soil = [0.135, 0.075, 0.038, 0.0];
-    let path_top = [0.220, 0.138, 0.062, 0.0];
-    let leaf_gold = [0.460, 0.255, 0.055, 0.0];
-    let leaf_russet = [0.340, 0.125, 0.042, 0.0];
-    let stone = [0.215, 0.210, 0.195, 0.0];
-
-    push_shaded_box(out, xf, Vec3::new(-0.49, -0.50, -0.49) * s, Vec3::new(0.49, 0.26, 0.49) * s, soil);
-    push_shaded_box(out, xf, Vec3::new(-0.50, 0.25, -0.50) * s, Vec3::new(0.50, 0.49, 0.50) * s, path_top);
-    push_box(out, xf, Vec3::new(-0.34, 0.48, -0.30) * s, Vec3::new(-0.04, 0.52, 0.06) * s, stone);
-    push_box(out, xf, Vec3::new(0.08, 0.48, 0.04) * s, Vec3::new(0.36, 0.52, 0.34) * s, stone);
-    push_box(out, xf, Vec3::new(-0.26, 0.49, 0.16) * s, Vec3::new(-0.04, 0.525, 0.36) * s, leaf_gold);
-    push_box(out, xf, Vec3::new(0.08, 0.49, -0.34) * s, Vec3::new(0.32, 0.525, -0.10) * s, leaf_russet);
-}
-
-fn build_3d_stone_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32, mossy: bool) {
-    let mortar = [0.065, 0.072, 0.082, 0.0];
-    let stone_a = [0.195, 0.208, 0.226, 0.0];
-    let stone_b = [0.158, 0.172, 0.190, 0.0];
-    let stone_c = [0.222, 0.232, 0.246, 0.0];
-    let moss_main = [0.075, 0.225, 0.068, 0.0];
-    let moss_hi = [0.115, 0.295, 0.085, 0.0];
-
-    push_box(out, xf, Vec3::splat(-0.46 * s), Vec3::splat(0.46 * s), mortar);
-    // Staggered dressed ashlar courses spanning full 1.0m cube
-    push_shaded_box(out, xf, Vec3::new(-0.50, -0.50, -0.50) * s, Vec3::new(0.06, -0.03, 0.50) * s, stone_b);
-    push_shaded_box(out, xf, Vec3::new(0.11, -0.50, -0.50) * s, Vec3::new(0.50, -0.03, 0.50) * s, stone_a);
-    push_shaded_box(out, xf, Vec3::new(-0.50, 0.03, -0.50) * s, Vec3::new(-0.10, 0.49, 0.50) * s, stone_c);
-    push_shaded_box(out, xf, Vec3::new(-0.04, 0.03, -0.50) * s, Vec3::new(0.50, 0.49, 0.50) * s, stone_a);
-    push_shaded_box(out, xf, Vec3::new(-0.44, 0.47, -0.44) * s, Vec3::new(0.44, 0.515, 0.44) * s, stone_c);
-
-    if mossy {
-        push_box(out, xf, Vec3::new(-0.515, 0.28, 0.06) * s, Vec3::new(0.14, 0.52, 0.515) * s, moss_main);
-        push_box(out, xf, Vec3::new(-0.44, 0.50, 0.14) * s, Vec3::new(0.06, 0.54, 0.44) * s, moss_hi);
-        push_box(out, xf, Vec3::new(0.14, 0.34, -0.515) * s, Vec3::new(0.515, 0.515, -0.08) * s, moss_main);
-        push_box(out, xf, Vec3::new(0.04, -0.08, 0.47) * s, Vec3::new(0.32, 0.10, 0.515) * s, moss_main);
-    }
-}
-
-fn build_3d_oak_log_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let bark_dark = [0.082, 0.048, 0.026, 0.0];
-    let bark_mid = [0.135, 0.082, 0.044, 0.0];
-    let sapwood = [0.385, 0.258, 0.128, 0.0];
-    let heartwood = [0.275, 0.168, 0.078, 0.0];
-    let pith = [0.180, 0.102, 0.046, 0.0];
-
-    push_shaded_box(out, xf, Vec3::new(-0.46, -0.50, -0.46) * s, Vec3::new(0.46, 0.50, 0.46) * s, bark_dark);
-    for &off in &[-0.34f32, -0.06f32, 0.22f32] {
-        push_box(out, xf, Vec3::new(off, -0.49, 0.45) * s, Vec3::new(off + 0.17, 0.49, 0.51) * s, bark_mid);
-        push_box(out, xf, Vec3::new(off, -0.49, -0.51) * s, Vec3::new(off + 0.17, 0.49, -0.45) * s, bark_mid);
-        push_box(out, xf, Vec3::new(0.45, -0.49, off) * s, Vec3::new(0.51, 0.49, off + 0.17) * s, bark_mid);
-        push_box(out, xf, Vec3::new(-0.51, -0.49, off) * s, Vec3::new(-0.45, 0.49, off + 0.17) * s, bark_mid);
-    }
-    push_box(out, xf, Vec3::new(-0.40, 0.49, -0.40) * s, Vec3::new(0.40, 0.515, 0.40) * s, sapwood);
-    push_box(out, xf, Vec3::new(-0.26, 0.505, -0.26) * s, Vec3::new(0.26, 0.525, 0.26) * s, heartwood);
-    push_box(out, xf, Vec3::new(-0.11, 0.515, -0.11) * s, Vec3::new(0.11, 0.535, 0.11) * s, pith);
-}
-
-fn build_3d_planks_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32, base: [f32; 4]) {
-    let seam = scale_rgb(base, 0.42);
-    let board_a = scale_rgb(base, 1.06);
-    let board_b = scale_rgb(base, 0.88);
-    let nail = [0.06, 0.065, 0.072, 0.0];
-
-    push_box(out, xf, Vec3::splat(-0.47 * s), Vec3::splat(0.47 * s), seam);
-    for (i, &(y0, y1)) in [(-0.50f32, -0.20f32), (-0.15, 0.15), (0.20, 0.50)].iter().enumerate() {
-        let col = if i % 2 == 0 { board_a } else { board_b };
-        push_shaded_box(out, xf, Vec3::new(-0.50, y0, -0.50) * s, Vec3::new(0.50, y1, 0.50) * s, col);
-    }
-    push_box(out, xf, Vec3::new(-0.36, 0.30, 0.49) * s, Vec3::new(-0.28, 0.38, 0.52) * s, nail);
-    push_box(out, xf, Vec3::new(0.28, -0.38, 0.49) * s, Vec3::new(0.36, -0.30, 0.52) * s, nail);
-}
-
-fn build_3d_leaves_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32, base: [f32; 4]) {
-    let core = scale_rgb(base, 0.58);
-    let mid = scale_rgb(base, 0.96);
-    let hi = scale_rgb(base, 1.28);
-
-    push_shaded_box(out, xf, Vec3::splat(-0.42 * s), Vec3::splat(0.42 * s), core);
-    let clusters: [(Vec3, Vec3, bool); 6] = [
-        (Vec3::new(-0.50, -0.20, -0.32), Vec3::new(0.14, 0.36, 0.50), false),
-        (Vec3::new(-0.10, -0.46, -0.50), Vec3::new(0.50, 0.24, 0.28), false),
-        (Vec3::new(-0.42, 0.14, -0.46), Vec3::new(0.46, 0.50, 0.34), true),
-        (Vec3::new(-0.22, 0.30, -0.20), Vec3::new(0.32, 0.54, 0.40), true),
-        (Vec3::new(-0.52, -0.40, -0.15), Vec3::new(-0.08, 0.14, 0.46), false),
-        (Vec3::new(0.10, -0.12, 0.06), Vec3::new(0.52, 0.46, 0.50), true),
+    let corner_ao = [0.92f32, 0.92, 1.05, 1.05, 0.92, 0.92, 1.05, 1.05];
+    let faces: [([usize; 6], SkinRegion, f32); 6] = [
+        ([0, 3, 2, 0, 2, 1], uvs.back, 0.94),
+        ([4, 5, 6, 4, 6, 7], uvs.front, 1.00),
+        ([0, 1, 5, 0, 5, 4], uvs.bottom, 0.88),
+        ([3, 7, 6, 3, 6, 2], uvs.top, 1.06),
+        ([0, 4, 7, 0, 7, 3], uvs.right, 0.94),
+        ([1, 2, 6, 1, 6, 5], uvs.left, 0.98),
     ];
-    for (mn, mx, bright) in clusters {
-        push_shaded_box(out, xf, mn * s, mx * s, if bright { hi } else { mid });
+
+    for (face_i, (indices, region, shade)) in faces.into_iter().enumerate() {
+        let [u0, v0, u1, v1] = region.uv_rect();
+        let q_uv: [[f32; 2]; 4] = match face_i {
+            0 => [[u1, v1], [u1, v0], [u0, v0], [u0, v1]],
+            1 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            2 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            3 => [[u0, v0], [u0, v1], [u1, v1], [u1, v0]],
+            4 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            _ => [[u1, v1], [u1, v0], [u0, v0], [u0, v1]],
+        };
+        let tri_uvs = [q_uv[0], q_uv[1], q_uv[2], q_uv[0], q_uv[2], q_uv[3]];
+        let e1 = corners_v[indices[1]] - corners_v[indices[0]];
+        let e2 = corners_v[indices[2]] - corners_v[indices[0]];
+        let world_n = e1.cross(e2).normalize_or_zero().to_array();
+        for (slot, ci) in indices.into_iter().enumerate() {
+            let f = shade * corner_ao[ci];
+            out.push(AvatarVertex {
+                pos: corners_v[ci].to_array(),
+                normal: world_n,
+                uv: tri_uvs[slot],
+                color: [tint[0] * f, tint[1] * f, tint[2] * f, tint[3]],
+                tex_layer: TEX_LAYER_SKIN,
+            });
+        }
     }
 }
 
-fn build_3d_water_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    // 1:1 water block height (0.86m matching `mesher.rs` recessed pond surface!)
-    let deep_teal = [0.018, 0.135, 0.210, 0.04];
-    let mid_aqua = [0.038, 0.265, 0.365, 0.08];
-    let crest_cyan = [0.110, 0.480, 0.560, 0.16];
-    let foam_glint = [0.520, 0.820, 0.900, 0.26];
+fn push_voxel_textured_box(
+    out: &mut Vec<AvatarVertex>,
+    xf: Mat4,
+    min: Vec3,
+    max: Vec3,
+    face_tiles: [u8; 6], // [-Z, +Z, -Y, +Y, -X, +X]
+    top_bot_uv: [f32; 4],
+    side_uv: [f32; 4],
+) {
+    let corners = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+    ]
+    .map(|p| xf.transform_point3(p).to_array());
 
-    push_shaded_box(out, xf, Vec3::new(-0.48, -0.50, -0.48) * s, Vec3::new(0.48, 0.04, 0.48) * s, deep_teal);
-    push_shaded_box(out, xf, Vec3::new(-0.50, 0.02, -0.50) * s, Vec3::new(0.50, 0.30, 0.50) * s, mid_aqua);
-    push_box(out, xf, Vec3::new(-0.49, 0.29, -0.46) * s, Vec3::new(-0.06, 0.37, 0.36) * s, crest_cyan);
-    push_box(out, xf, Vec3::new(0.04, 0.29, -0.24) * s, Vec3::new(0.49, 0.39, 0.48) * s, crest_cyan);
-    push_box(out, xf, Vec3::new(-0.36, 0.36, -0.20) * s, Vec3::new(-0.12, 0.42, 0.18) * s, foam_glint);
-    push_box(out, xf, Vec3::new(0.16, 0.38, 0.04) * s, Vec3::new(0.40, 0.43, 0.34) * s, foam_glint);
-}
-
-// =========================================================================
-// 1:1 Real-World-Proportioned Botanical Flora & Branch Cluster
-// =========================================================================
-
-fn build_3d_sapling_branch(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32, leaf_tint: [f32; 4]) {
-    let bark = [0.125, 0.070, 0.036, 0.0];
-    let bark_hi = [0.165, 0.098, 0.052, 0.0];
-    let leaf_emerald = if leaf_tint[1] > 0.05 { leaf_tint } else { [0.065, 0.245, 0.075, 0.0] };
-    let leaf_lime = scale_rgb(leaf_emerald, 1.32);
-    let leaf_gold = [0.460, 0.275, 0.045, 0.0];
-
-    // Exact 1:1 sub-voxel branch proportions (0.25m trunk + 0.25m leaf clusters inside 1m cell!)
-    push_shaded_box(out, xf, Vec3::new(-0.12, -0.50, -0.12) * s, Vec3::new(0.12, 0.24, 0.12) * s, bark);
-    let twig_l = xf * Mat4::from_translation(Vec3::new(-0.08, 0.02, 0.0) * s) * Mat4::from_rotation_z(0.55);
-    push_box(out, twig_l, Vec3::new(-0.07, 0.0, -0.07) * s, Vec3::new(0.07, 0.38, 0.07) * s, bark);
-    let twig_r = xf * Mat4::from_translation(Vec3::new(0.08, 0.08, 0.05) * s) * Mat4::from_rotation_z(-0.48) * Mat4::from_rotation_x(0.24);
-    push_box(out, twig_r, Vec3::new(-0.065, 0.0, -0.065) * s, Vec3::new(0.065, 0.36, 0.065) * s, bark_hi);
-
-    push_shaded_box(out, xf, Vec3::new(-0.46, 0.16, -0.34) * s, Vec3::new(0.16, 0.50, 0.34) * s, leaf_emerald);
-    push_shaded_box(out, xf, Vec3::new(-0.10, 0.24, -0.40) * s, Vec3::new(0.48, 0.54, 0.38) * s, leaf_lime);
-    push_shaded_box(out, xf, Vec3::new(-0.26, 0.44, -0.24) * s, Vec3::new(0.28, 0.66, 0.26) * s, leaf_lime);
-    push_box(out, xf, Vec3::new(0.18, 0.34, 0.14) * s, Vec3::new(0.50, 0.56, 0.44) * s, leaf_gold);
-}
-
-fn build_3d_mushroom(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let stem = [0.64, 0.56, 0.44, 0.0];
-    let gills = [0.46, 0.36, 0.28, 0.0];
-    let cap_red = [0.58, 0.048, 0.035, 0.0];
-    let cap_hi = [0.72, 0.075, 0.048, 0.0];
-    let spot = [0.88, 0.84, 0.74, 0.0];
-
-    // Real woodland mushroom pair scale (~0.52m tall matching ground flora prop)
-    push_shaded_box(out, xf, Vec3::new(-0.10, -0.50, -0.10) * s, Vec3::new(0.10, -0.08, 0.10) * s, stem);
-    push_box(out, xf, Vec3::new(-0.24, -0.10, -0.24) * s, Vec3::new(0.24, -0.03, 0.24) * s, gills);
-    push_shaded_box(out, xf, Vec3::new(-0.30, -0.04, -0.30) * s, Vec3::new(0.30, 0.12, 0.30) * s, cap_red);
-    push_shaded_box(out, xf, Vec3::new(-0.22, 0.11, -0.22) * s, Vec3::new(0.22, 0.22, 0.22) * s, cap_hi);
-    push_box(out, xf, Vec3::new(-0.20, 0.08, 0.18) * s, Vec3::new(-0.08, 0.16, 0.28) * s, spot);
-    push_box(out, xf, Vec3::new(0.10, 0.06, 0.18) * s, Vec3::new(0.22, 0.14, 0.28) * s, spot);
-    push_box(out, xf, Vec3::new(-0.06, 0.21, -0.06) * s, Vec3::new(0.06, 0.26, 0.06) * s, spot);
-}
-
-fn build_3d_bluebell(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let stem = [0.048, 0.210, 0.062, 0.0];
-    let leaf = [0.068, 0.265, 0.074, 0.0];
-    let bell_deep = [0.085, 0.165, 0.640, 0.0];
-    let bell_hi = [0.185, 0.305, 0.860, 0.04];
-
-    push_box(out, xf, Vec3::new(-0.045, -0.50, -0.045) * s, Vec3::new(0.045, 0.04, 0.045) * s, stem);
-    let upper = xf * Mat4::from_translation(Vec3::new(0.0, 0.02, 0.0) * s) * Mat4::from_rotation_z(-0.26);
-    push_box(out, upper, Vec3::new(-0.04, 0.0, -0.04) * s, Vec3::new(0.04, 0.34, 0.04) * s, stem);
-
-    for &(ang_y, ang_z) in &[(0.3f32, 0.50f32), (2.4, 0.54), (-1.5, 0.46)] {
-        let lf = xf * Mat4::from_translation(Vec3::new(0.0, -0.44, 0.0) * s) * Mat4::from_rotation_y(ang_y) * Mat4::from_rotation_z(ang_z);
-        push_box(out, lf, Vec3::new(-0.06, 0.0, -0.025) * s, Vec3::new(0.06, 0.34, 0.025) * s, leaf);
-    }
-    for &(pos, tilt) in &[
-        (Vec3::new(0.08, 0.30, 0.06), -0.75f32),
-        (Vec3::new(0.16, 0.16, -0.07), -0.95f32),
-        (Vec3::new(-0.04, 0.12, 0.10), 0.70f32),
-    ] {
-        let bf = xf * Mat4::from_translation(pos * s) * Mat4::from_rotation_z(tilt);
-        push_shaded_box(out, bf, Vec3::new(-0.09, -0.10, -0.09) * s, Vec3::new(0.09, 0.06, 0.09) * s, bell_deep);
-        push_box(out, bf, Vec3::new(-0.115, -0.16, -0.115) * s, Vec3::new(0.115, -0.08, 0.115) * s, bell_hi);
-    }
-}
-
-fn build_3d_fern(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let rhizome = [0.11, 0.065, 0.035, 0.0];
-    let frond_dark = [0.038, 0.185, 0.055, 0.0];
-    let frond_mid = [0.064, 0.265, 0.075, 0.0];
-    let frond_tip = [0.110, 0.340, 0.088, 0.0];
-
-    push_box(out, xf, Vec3::new(-0.12, -0.50, -0.12) * s, Vec3::new(0.12, -0.36, 0.12) * s, rhizome);
-    for i in 0..5 {
-        let yaw = i as f32 * (std::f32::consts::TAU / 5.0) + 0.2;
-        let tilt = if i % 2 == 0 { 0.54 } else { 0.74 };
-        let base_f = xf * Mat4::from_translation(Vec3::new(0.0, -0.40, 0.0) * s) * Mat4::from_rotation_y(yaw) * Mat4::from_rotation_z(tilt);
-        push_box(out, base_f, Vec3::new(-0.04, 0.0, -0.11) * s, Vec3::new(0.04, 0.26, 0.11) * s, frond_dark);
-        let mid_f = base_f * Mat4::from_translation(Vec3::new(0.0, 0.24, 0.0) * s) * Mat4::from_rotation_z(0.26);
-        push_box(out, mid_f, Vec3::new(-0.035, 0.0, -0.14) * s, Vec3::new(0.035, 0.28, 0.14) * s, frond_mid);
-        let tip_f = mid_f * Mat4::from_translation(Vec3::new(0.0, 0.26, 0.0) * s) * Mat4::from_rotation_z(0.28);
-        push_box(out, tip_f, Vec3::new(-0.025, 0.0, -0.08) * s, Vec3::new(0.025, 0.20, 0.08) * s, frond_tip);
-    }
-}
-
-fn build_3d_grass_tuft(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32) {
-    let soil = [0.125, 0.070, 0.036, 0.0];
-    let blade_a = [0.068, 0.240, 0.056, 0.0];
-    let blade_b = [0.115, 0.320, 0.074, 0.0];
-    let blade_c = [0.165, 0.365, 0.082, 0.0];
-
-    push_box(out, xf, Vec3::new(-0.20, -0.50, -0.20) * s, Vec3::new(0.20, -0.38, 0.20) * s, soil);
-    let blades: [(Vec3, f32, f32, f32, [f32; 4]); 7] = [
-        (Vec3::new(-0.14, -0.40, -0.08), 0.25, 0.30, 0.64, blade_a),
-        (Vec3::new(0.12, -0.40, -0.10), -0.32, 0.22, 0.68, blade_b),
-        (Vec3::new(0.0, -0.40, 0.11), 0.14, -0.28, 0.74, blade_c),
-        (Vec3::new(-0.08, -0.40, 0.14), 0.42, -0.18, 0.56, blade_b),
-        (Vec3::new(0.15, -0.40, 0.08), -0.40, -0.22, 0.60, blade_a),
-        (Vec3::new(-0.02, -0.40, -0.15), -0.10, 0.36, 0.66, blade_c),
-        (Vec3::new(0.02, -0.40, 0.0), 0.05, 0.06, 0.78, blade_b),
+    let faces: [([usize; 6], Vec3, f32); 6] = [
+        ([0, 3, 2, 0, 2, 1], Vec3::NEG_Z, 0.94),
+        ([4, 5, 6, 4, 6, 7], Vec3::Z, 0.98),
+        ([0, 1, 5, 0, 5, 4], Vec3::NEG_Y, 0.86),
+        ([3, 7, 6, 3, 6, 2], Vec3::Y, 1.02),
+        ([0, 4, 7, 0, 7, 3], Vec3::NEG_X, 0.93),
+        ([1, 2, 6, 1, 6, 5], Vec3::X, 0.96),
     ];
-    for (pos, rz, rx, h, col) in blades {
-        let bf = xf * Mat4::from_translation(pos * s) * Mat4::from_rotation_z(rz) * Mat4::from_rotation_x(rx);
-        push_box(out, bf, Vec3::new(-0.04, 0.0, -0.03) * s, Vec3::new(0.04, h, 0.03) * s, col);
+
+    for (face_i, (indices, local_n, shade)) in faces.into_iter().enumerate() {
+        let [u0, v0, u1, v1] = if face_i == 2 || face_i == 3 {
+            top_bot_uv
+        } else {
+            side_uv
+        };
+        let q_uv: [[f32; 2]; 4] = match face_i {
+            0 => [[u1, v1], [u1, v0], [u0, v0], [u0, v1]],
+            1 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            2 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            3 => [[u0, v0], [u0, v1], [u1, v1], [u1, v0]],
+            4 => [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+            _ => [[u1, v1], [u1, v0], [u0, v0], [u0, v1]],
+        };
+        let tri_uvs = [q_uv[0], q_uv[1], q_uv[2], q_uv[0], q_uv[2], q_uv[3]];
+        let world_n = xf.transform_vector3(local_n).normalize_or_zero().to_array();
+        let tile = face_tiles[face_i] as f32;
+        let col = [shade, shade, shade, 0.0];
+        for (slot, ci) in indices.into_iter().enumerate() {
+            out.push(AvatarVertex {
+                pos: corners[ci],
+                normal: world_n,
+                uv: tri_uvs[slot],
+                color: col,
+                tex_layer: tile,
+            });
+        }
     }
 }
 
-fn build_3d_beveled_block(out: &mut Vec<AvatarVertex>, xf: Mat4, s: f32, col: [f32; 4]) {
-    let dark = scale_rgb(col, 0.72);
-    let hi = scale_rgb(col, 1.14);
-    push_shaded_box(out, xf, Vec3::splat(-0.46 * s), Vec3::splat(0.46 * s), dark);
-    push_shaded_box(out, xf, Vec3::new(-0.50, -0.42, -0.42) * s, Vec3::new(0.50, 0.42, 0.42) * s, col);
-    push_shaded_box(out, xf, Vec3::new(-0.42, -0.50, -0.42) * s, Vec3::new(0.42, 0.50, 0.42) * s, hi);
-    push_shaded_box(out, xf, Vec3::new(-0.42, -0.42, -0.50) * s, Vec3::new(0.42, 0.42, 0.50) * s, col);
-}
-
-fn push_shaded_box(
+fn push_solid_box(
     out: &mut Vec<AvatarVertex>,
     xf: Mat4,
     min: Vec3,
@@ -809,62 +2509,24 @@ fn push_shaded_box(
     .map(|p| xf.transform_point3(p).to_array());
 
     let faces: [([usize; 6], Vec3, f32); 6] = [
-        ([0, 3, 2, 0, 2, 1], Vec3::NEG_Z, 0.90),
-        ([4, 5, 6, 4, 6, 7], Vec3::Z, 0.96),
-        ([0, 1, 5, 0, 5, 4], Vec3::NEG_Y, 0.74),
-        ([3, 7, 6, 3, 6, 2], Vec3::Y, 1.12),
-        ([0, 4, 7, 0, 7, 3], Vec3::NEG_X, 0.86),
-        ([1, 2, 6, 1, 6, 5], Vec3::X, 1.00),
+        ([0, 3, 2, 0, 2, 1], Vec3::NEG_Z, 0.92),
+        ([4, 5, 6, 4, 6, 7], Vec3::Z, 0.98),
+        ([0, 1, 5, 0, 5, 4], Vec3::NEG_Y, 0.80),
+        ([3, 7, 6, 3, 6, 2], Vec3::Y, 1.06),
+        ([0, 4, 7, 0, 7, 3], Vec3::NEG_X, 0.90),
+        ([1, 2, 6, 1, 6, 5], Vec3::X, 0.96),
     ];
 
     for (indices, local_n, shade) in faces {
         let world_n = xf.transform_vector3(local_n).normalize_or_zero().to_array();
-        let fc = scale_rgb(color, shade);
-        for i in indices {
+        let fc = [color[0] * shade, color[1] * shade, color[2] * shade, color[3]];
+        for ci in indices {
             out.push(AvatarVertex {
-                pos: corners[i],
+                pos: corners[ci],
                 normal: world_n,
+                uv: [0.5, 0.5],
                 color: fc,
-            });
-        }
-    }
-}
-
-fn push_box(
-    out: &mut Vec<AvatarVertex>,
-    xf: Mat4,
-    min: Vec3,
-    max: Vec3,
-    color: [f32; 4],
-) {
-    let corners = [
-        Vec3::new(min.x, min.y, min.z),
-        Vec3::new(max.x, min.y, min.z),
-        Vec3::new(max.x, max.y, min.z),
-        Vec3::new(min.x, max.y, min.z),
-        Vec3::new(min.x, min.y, max.z),
-        Vec3::new(max.x, min.y, max.z),
-        Vec3::new(max.x, max.y, max.z),
-        Vec3::new(min.x, max.y, max.z),
-    ]
-    .map(|p| xf.transform_point3(p).to_array());
-
-    let faces: [([usize; 6], Vec3); 6] = [
-        ([0, 3, 2, 0, 2, 1], Vec3::NEG_Z),
-        ([4, 5, 6, 4, 6, 7], Vec3::Z),
-        ([0, 1, 5, 0, 5, 4], Vec3::NEG_Y),
-        ([3, 7, 6, 3, 6, 2], Vec3::Y),
-        ([0, 4, 7, 0, 7, 3], Vec3::NEG_X),
-        ([1, 2, 6, 1, 6, 5], Vec3::X),
-    ];
-
-    for (indices, local_n) in faces {
-        let world_n = xf.transform_vector3(local_n).normalize_or_zero().to_array();
-        for i in indices {
-            out.push(AvatarVertex {
-                pos: corners[i],
-                normal: world_n,
-                color,
+                tex_layer: TEX_LAYER_SOLID,
             });
         }
     }
@@ -884,9 +2546,299 @@ fn wrap_angle(mut a: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devand_core::config::{ScarfColor, SkinPreset};
+
+    fn assert_valid_avatar_mesh(verts: &[AvatarVertex], label: &str) {
+        assert!(!verts.is_empty(), "{label}: mesh must not be empty");
+        assert_eq!(verts.len() % 3, 0, "{label}: vertex count must be multiple of 3");
+        assert!(
+            verts.len() <= 6000,
+            "{label}: vertex count {} exceeded ~6,000 target headroom (buffer max = {AVATAR_MAX_VERTICES})",
+            verts.len()
+        );
+        for (idx, v) in verts.iter().enumerate() {
+            assert!(v.pos.iter().all(|c| c.is_finite()), "{label}: non-finite pos at {idx}");
+            assert!(v.normal.iter().all(|c| c.is_finite()), "{label}: non-finite normal at {idx}");
+            assert!(v.uv.iter().all(|c| c.is_finite()), "{label}: non-finite uv at {idx}");
+            assert!(v.color.iter().all(|c| c.is_finite()), "{label}: non-finite color at {idx}");
+            assert!(v.tex_layer.is_finite(), "{label}: non-finite tex_layer at {idx}");
+            let n_len = Vec3::from_array(v.normal).length();
+            assert!((n_len - 1.0).abs() < 0.02, "{label}: unnormalized normal (len={n_len}) at {idx}");
+        }
+    }
 
     #[test]
-    fn held_items_build_detailed_multi_part_3d_meshes() {
+    fn avatar_vertex_layout_is_exact_52_byte_shared_contract() {
+        assert_eq!(std::mem::size_of::<AvatarVertex>(), 52);
+        assert_eq!(std::mem::offset_of!(AvatarVertex, pos), 0);
+        assert_eq!(std::mem::offset_of!(AvatarVertex, normal), 12);
+        assert_eq!(std::mem::offset_of!(AvatarVertex, uv), 24);
+        assert_eq!(std::mem::offset_of!(AvatarVertex, color), 32);
+        assert_eq!(std::mem::offset_of!(AvatarVertex, tex_layer), 48);
+    }
+
+    #[test]
+    fn skinned_explorer_supports_all_animations_presets_hairstyles_and_options() {
+        let base = AvatarRenderState {
+            feet_pos: Vec3::new(12.0, 16.0, -4.0),
+            body_yaw: 0.45,
+            head_yaw: 0.72,
+            head_pitch: -0.18,
+            held_block: BlockId::LANTERN_POST,
+            ..Default::default()
+        };
+
+        // Verify all 8 presets & all 7 hairstyles produce valid skinned meshes
+        for &preset in SkinPreset::SELECTABLE {
+            let mut skin = PlayerSkinConfig::default();
+            skin.apply_preset(preset);
+            let verts = build_animated_avatar(&AvatarRenderState {
+                skin,
+                elapsed_secs: 1.5,
+                ..base.clone()
+            });
+            assert_valid_avatar_mesh(&verts, preset.label());
+            assert!(
+                verts.iter().any(|v| (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01),
+                "Preset {:?} must emit skinned vertices (tex_layer == -1.0)",
+                preset
+            );
+            assert!(
+                verts.iter().any(|v| v.tex_layer >= -0.5),
+                "Held LANTERN_POST must emit real 32x32 PBR textured vertices (tex_layer >= 0)"
+            );
+        }
+
+        for &style in HairStyle::ALL {
+            let mut skin = PlayerSkinConfig::default();
+            skin.hair_style = style;
+            let verts = build_animated_avatar(&AvatarRenderState {
+                skin,
+                held_block: BlockId::AIR,
+                elapsed_secs: 1.5,
+                ..base.clone()
+            });
+            assert_valid_avatar_mesh(&verts, style.label());
+            assert!(
+                verts.iter().all(|v| v.color[3] <= 0.0),
+                "Bare explorer ({:?}) must contain ZERO emissive vertices for cave compliance",
+                style
+            );
+        }
+
+        // Verify scarf, backpack, glasses, and slim_arms toggles work cleanly!
+        // Use `body_yaw = FRAC_PI_2` so local +X (left/right shoulders) maps straight to world +X!
+        let aligned_yaw = std::f32::consts::FRAC_PI_2;
+        let full = build_animated_avatar(&AvatarRenderState {
+            body_yaw: aligned_yaw,
+            head_yaw: aligned_yaw,
+            held_block: BlockId::AIR,
+            ..Default::default()
+        });
+        let no_scarf = build_animated_avatar(&AvatarRenderState {
+            body_yaw: aligned_yaw,
+            head_yaw: aligned_yaw,
+            held_block: BlockId::AIR,
+            skin: PlayerSkinConfig {
+                show_scarf: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(no_scarf.len() < full.len(), "show_scarf=false must hide scarf geometry");
+
+        let minimal = build_animated_avatar(&AvatarRenderState {
+            body_yaw: aligned_yaw,
+            head_yaw: aligned_yaw,
+            held_block: BlockId::AIR,
+            skin: PlayerSkinConfig {
+                hair_style: HairStyle::None,
+                show_scarf: false,
+                scarf_color: ScarfColor::None,
+                show_backpack: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(minimal.len() < no_scarf.len());
+
+        let with_glasses = build_animated_avatar(&AvatarRenderState {
+            body_yaw: aligned_yaw,
+            head_yaw: aligned_yaw,
+            held_block: BlockId::AIR,
+            skin: PlayerSkinConfig {
+                show_glasses: true,
+                slim_arms: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_valid_avatar_mesh(&with_glasses, "glasses_and_slim_arms");
+        assert!(with_glasses.len() > full.len(), "3D glasses should emit rim/bridge geometry");
+
+        // Verify slim_arms noticeably narrows arm x-extent relative to standard arms
+        let std_max_x = full.iter().map(|v| v.pos[0].abs()).fold(0.0f32, f32::max);
+        let slim_max_x = with_glasses.iter().map(|v| v.pos[0].abs()).fold(0.0f32, f32::max);
+        assert!(
+            slim_max_x < std_max_x - 0.02,
+            "slim_arms should visibly slim outer arm silhouette (std={std_max_x:.4}, slim={slim_max_x:.4})"
+        );
+
+        // Verify blinking swaps head front UV onto `HEAD_BLINK_FACE` (x=0..8, y=0..8 -> u < 0.13, v < 0.13)
+        let open_v = build_animated_avatar(&AvatarRenderState {
+            elapsed_secs: 1.5,
+            ..Default::default()
+        });
+        let blink_v = build_animated_avatar(&AvatarRenderState {
+            elapsed_secs: 3.85 + 0.065,
+            ..Default::default()
+        });
+        let has_blink_uv = |vs: &[AvatarVertex]| {
+            vs.iter().any(|v| {
+                (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01 && v.uv[0] < 0.125 && v.uv[1] < 0.125
+            })
+        };
+        assert!(!has_blink_uv(&open_v), "Open-eye frame should not sample HEAD_BLINK_FACE");
+        assert!(has_blink_uv(&blink_v), "Blink peak frame must sample HEAD_BLINK_FACE");
+
+        // Verify 3D anatomical toggles: ears (omitted on Hooded), eyebrows (omitted on None/Visor),
+        // and front bronze belt buckle (omitted on MinimalSolid)!
+        let hooded = build_animated_avatar(&AvatarRenderState {
+            body_yaw: aligned_yaw,
+            head_yaw: aligned_yaw,
+            held_block: BlockId::AIR,
+            skin: PlayerSkinConfig {
+                hair_style: HairStyle::Hooded,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_valid_avatar_mesh(&hooded, "hooded_no_ears");
+
+        let visor = build_animated_avatar(&AvatarRenderState {
+            body_yaw: aligned_yaw,
+            head_yaw: aligned_yaw,
+            held_block: BlockId::AIR,
+            skin: PlayerSkinConfig {
+                eye_style: EyeStyle::Visor,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(visor.len() < full.len(), "EyeStyle::Visor must omit 3D eyebrows");
+
+        let minimal_outfit = build_animated_avatar(&AvatarRenderState {
+            body_yaw: aligned_yaw,
+            head_yaw: aligned_yaw,
+            held_block: BlockId::AIR,
+            skin: PlayerSkinConfig {
+                outfit_style: OutfitStyle::MinimalSolid,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(
+            minimal_outfit.len() < full.len(),
+            "OutfitStyle::MinimalSolid must omit 3D bronze belt buckle"
+        );
+
+        // Verify frontal bangs on Windswept/ShortCrop/Spiky stay flush against the forehead (no visor horns!)
+        for &style in &[HairStyle::Windswept, HairStyle::ShortCrop, HairStyle::Spiky] {
+            let v = build_animated_avatar(&AvatarRenderState {
+                body_yaw: aligned_yaw,
+                head_yaw: aligned_yaw,
+                held_block: BlockId::AIR,
+                skin: PlayerSkinConfig {
+                    hair_style: style,
+                    show_glasses: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let head_max_z = v
+                .iter()
+                .filter(|vx| vx.pos[1] > 1.48)
+                .map(|vx| vx.pos[2])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                head_max_z <= 0.258,
+                "{style:?} forehead bangs must lie flush against the brow without protruding horns (max_z={head_max_z:.4})"
+            );
+        }
+
+        // Verify ground contact for BOTH feet in contrapposto idle, sneak, and landing squash!
+        for (label, st) in [
+            ("idle_contrapposto_ground", AvatarRenderState { body_yaw: aligned_yaw, head_yaw: aligned_yaw, elapsed_secs: 1.0, ..Default::default() }),
+            ("sneak_ground", AvatarRenderState { body_yaw: aligned_yaw, head_yaw: aligned_yaw, sneaking: true, elapsed_secs: 1.0, ..Default::default() }),
+            ("squash_ground", AvatarRenderState { body_yaw: aligned_yaw, head_yaw: aligned_yaw, landing_squash: 1.0, elapsed_secs: 1.0, ..Default::default() }),
+        ] {
+            let v = build_animated_avatar(&st);
+            assert_valid_avatar_mesh(&v, label);
+            let min_y_left = v.iter().filter(|vx| vx.pos[0] > 0.0).map(|vx| vx.pos[1]).fold(f32::INFINITY, f32::min);
+            let min_y_right = v.iter().filter(|vx| vx.pos[0] < 0.0).map(|vx| vx.pos[1]).fold(f32::INFINITY, f32::min);
+            assert!(
+                min_y_left >= -0.020 && min_y_left <= 0.020 && min_y_right >= -0.020 && min_y_right <= 0.020,
+                "{label}: BOTH boot soles must rest cleanly on y=0 (left={min_y_left:.4}, right={min_y_right:.4})"
+            );
+        }
+
+        // Verify swim & sprint-fly states produce valid finite animated geometry
+        let swim_a = build_animated_avatar(&AvatarRenderState {
+            in_water: true,
+            swim_phase: 0.0,
+            gait_blend: 1.0,
+            ..Default::default()
+        });
+        let swim_b = build_animated_avatar(&AvatarRenderState {
+            in_water: true,
+            swim_phase: 1.6,
+            gait_blend: 1.0,
+            ..Default::default()
+        });
+        assert_valid_avatar_mesh(&swim_a, "swim_a");
+        assert_valid_avatar_mesh(&swim_b, "swim_b");
+        let fly = build_animated_avatar(&AvatarRenderState {
+            flying: true,
+            sprinting: true,
+            gait_blend: 1.0,
+            held_block: BlockId::AMBER_LANTERN,
+            ..Default::default()
+        });
+        assert_valid_avatar_mesh(&fly, "fly_sprint");
+    }
+
+    #[test]
+    fn first_person_empty_hand_blocks_lantern_composites_and_flora_all_use_real_textures() {
+        // 1. Empty hand renders sculpted 5-finger skinned hand + bronze wrist rivets (zero PBR block layers!)
+        let empty_hand = build_first_person_held_item(&FirstPersonItemState {
+            eye_pos: Vec3::new(0.0, 18.0, 0.0),
+            forward: Vec3::NEG_Z,
+            held_block: BlockId::AIR,
+            ..Default::default()
+        });
+        assert_valid_avatar_mesh(&empty_hand, "fp_empty_5finger_hand");
+        assert!(empty_hand.iter().all(|v| v.tex_layer < -0.5), "Empty hand must not emit block tiles");
+        assert!(
+            empty_hand.iter().any(|v| (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01 && v.color[3].abs() < 0.001),
+            "5-finger hand skin/palm/fingers must use natural TINT_MATTE (alpha == 0.0)"
+        );
+        assert!(
+            empty_hand.iter().any(|v| (v.tex_layer - TEX_LAYER_SOLID).abs() < 0.01),
+            "Wrist bracer must include 3D bronze rivet accents"
+        );
+        // Verify majority of skinned vertices (sleeve + cuff + palm + 5 digits) use TINT_MATTE, only bracer uses TINT_LEATHER!
+        let skin_matte_n = empty_hand
+            .iter()
+            .filter(|v| (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01 && v.color[3].abs() < 0.001)
+            .count();
+        let skin_leather_n = empty_hand
+            .iter()
+            .filter(|v| (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01 && v.color[3] < -0.05)
+            .count();
+        assert_eq!(skin_leather_n, 36, "Only the short wrist bracer box (36 verts) should use TINT_LEATHER");
+        assert!(skin_matte_n >= 600, "Sculpted 5-finger hand must emit >=600 matte skinned verts (got {skin_matte_n})");
+
+        // 2. Every inventory item emits BOTH real 32x32 PBR textured vertices AND skinned hand vertices!
         let test_blocks = [
             BlockId::GRASS,
             BlockId::DIRT,
@@ -912,31 +2864,37 @@ mod tests {
                 eye_pos: Vec3::new(0.0, 18.0, 0.0),
                 forward: Vec3::NEG_Z,
                 held_block: b,
-                gait_phase: 0.0,
-                gait_blend: 0.0,
-                swing_progress: 0.0,
-                elapsed_secs: 0.0,
+                ..Default::default()
             });
-            assert!(
-                verts.len() >= 144,
-                "Held item {:?} has only {} verts — expected multi-part 3D model!",
-                b,
-                verts.len()
-            );
             assert_eq!(verts.len() % 3, 0);
-            if b == BlockId::AMBER_LANTERN || b == BlockId::LANTERN_POST {
-                assert!(
-                    verts.iter().any(|v| v.color[3] > 0.5),
-                    "Held emissive item {:?} must contain HDR emissive crystal vertices",
-                    b
-                );
+            assert!(
+                verts.iter().any(|v| v.tex_layer >= -0.5),
+                "Held {:?} must emit real 32x32 PBR textured geometry (tex_layer >= 0)",
+                b
+            );
+            assert!(
+                verts.iter().any(|v| (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01),
+                "Held {:?} must include the ergonomic skinned adventurer hand",
+                b
+            );
+            if b == BlockId::GRASS {
+                // Verify Grass uses GRASS_TOP (0), GRASS_SIDE (1), and DIRT (2)!
+                assert!(verts.iter().any(|v| (v.tex_layer - tiles::GRASS_TOP as f32).abs() < 0.01));
+                assert!(verts.iter().any(|v| (v.tex_layer - tiles::GRASS_SIDE as f32).abs() < 0.01));
+                assert!(verts.iter().any(|v| (v.tex_layer - tiles::DIRT as f32).abs() < 0.01));
+            }
+            if b == BlockId::AMBER_LANTERN {
+                assert!(verts.iter().any(|v| (v.tex_layer - tiles::AMBER_LANTERN as f32).abs() < 0.01));
             }
         }
     }
 
     #[test]
-    fn camera_locked_held_model_stays_strictly_bounded_at_extreme_pitch_and_high_speed() {
+    fn camera_locked_ergonomic_hand_and_blocks_stay_bounded_and_visible_at_extreme_pitch() {
         let eye = Vec3::new(120.0, 210.0, -85.0);
+        let tan_half_y = (39.0f32).to_radians().tan();
+        let tan_half_x = tan_half_y * (16.0 / 9.0);
+
         for &pitch_deg in &[-89.0f32, -45.0, 0.0, 45.0, 89.0] {
             let pitch = pitch_deg.to_radians();
             let yaw = 0.75f32;
@@ -948,48 +2906,198 @@ mod tests {
             .normalize();
             let view = Mat4::look_at_rh(eye, eye + fwd, Vec3::Y);
 
-            // Simulate extreme sprint-flight gait_blend = 5.0 & rapid click overflow swing = 2.5
-            let verts = build_first_person_held_item_locked(
-                &FirstPersonItemState {
-                    eye_pos: Vec3::ZERO, // deliberately stale eye_pos; locked helper must anchor to cam_eye!
-                    forward: fwd,
-                    held_block: BlockId::AMBER_LANTERN,
-                    gait_phase: 17.3,
-                    gait_blend: 5.0,
-                    swing_progress: 0.5,
-                    elapsed_secs: 42.0,
-                },
-                eye,
-                view,
-            );
-            assert!(!verts.is_empty());
+            for &block in &[
+                BlockId::AIR,
+                BlockId::GRASS,
+                BlockId::STONE_SLAB,
+                BlockId::CARVED_PILLAR,
+                BlockId::AMBER_LANTERN,
+                BlockId::FERN,
+            ] {
+                let verts = build_first_person_held_item_locked(
+                    &FirstPersonItemState {
+                        eye_pos: Vec3::ZERO, // deliberately stale; must lock to `cam_eye`!
+                        forward: fwd,
+                        held_block: block,
+                        gait_phase: 17.3,
+                        gait_blend: 5.0,
+                        swing_progress: 0.0,
+                        elapsed_secs: 42.0,
+                        equip_dip: 0.0,
+                        skin: PlayerSkinConfig::default(),
+                    },
+                    eye,
+                    view,
+                );
+                assert!(!verts.is_empty());
 
-            // Verify EVERY vertex stays strictly inside the lower-right foreground cone in view space!
-            let mut min_view_z = f32::INFINITY;
-            let mut max_view_z = f32::NEG_INFINITY;
-            for v in &verts {
-                let p_view = view.transform_point3(Vec3::from_array(v.pos));
-                assert!(p_view.is_finite(), "Non-finite vertex at pitch {pitch_deg}°");
-                // In RH view space, forward is -Z; held model must stay strictly ahead of near plane!
+                let mut visible_hand_verts = 0usize;
+                for v in &verts {
+                    let pv = view.transform_point3(Vec3::from_array(v.pos));
+                    assert!(pv.is_finite(), "Non-finite FP vertex ({block:?}) at {pitch_deg}°");
+                    assert!(
+                        pv.z < -0.22 && pv.z > -1.35,
+                        "FP vertex drifted in depth (z={}) for {block:?} at {pitch_deg}°",
+                        pv.z
+                    );
+                    assert!(
+                        pv.x > -0.05 && pv.x < 0.92,
+                        "FP vertex drifted horizontally (x={}) for {block:?} at {pitch_deg}°",
+                        pv.x
+                    );
+                    assert!(
+                        pv.y < 0.25 && pv.y > -0.92,
+                        "FP vertex drifted vertically (y={}) for {block:?} at {pitch_deg}°",
+                        pv.y
+                    );
+                    if (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01 {
+                        let d = -pv.z;
+                        let ndc_x = pv.x / (d * tan_half_x);
+                        let ndc_y = pv.y / (d * tan_half_y);
+                        if ndc_x >= 0.12 && ndc_x <= 0.99 && ndc_y >= -0.99 && ndc_y <= 0.10 {
+                            visible_hand_verts += 1;
+                        }
+                    }
+                }
                 assert!(
-                    p_view.z < -0.25 && p_view.z > -1.35,
-                    "Held vertex drifted in depth (z={}) at pitch {pitch_deg}°",
-                    p_view.z
+                    visible_hand_verts >= 100,
+                    "Skinned ergonomic hand must be clearly visible inside 78° FOV for {block:?} at {pitch_deg}° (got {visible_hand_verts} verts)"
                 );
-                assert!(
-                    p_view.x > 0.0 && p_view.x < 0.85,
-                    "Held vertex drifted horizontally (x={}) at pitch {pitch_deg}°",
-                    p_view.x
-                );
-                assert!(
-                    p_view.y < 0.15 && p_view.y > -0.85,
-                    "Held vertex drifted vertically (y={}) at pitch {pitch_deg}°",
-                    p_view.y
-                );
-                min_view_z = min_view_z.min(p_view.z);
-                max_view_z = max_view_z.max(p_view.z);
             }
-            assert!(max_view_z - min_view_z > 0.25, "Expected full-scale 1:1 3D depth span");
         }
+
+        // 1. Verify ZERO penetration of ALL 5 digits + palm + bracer into cubes, slabs & composites!
+        let view0 = Mat4::look_at_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let item_pos0 = Vec3::NEG_Z * 0.68 + Vec3::X * 0.29 + Vec3::Y * -0.18;
+        let basis0 = Mat4::from_translation(item_pos0);
+        let item_xf0 = basis0
+            * Mat4::from_rotation_y(-0.58)
+            * Mat4::from_rotation_x(0.22)
+            * Mat4::from_rotation_z(-0.06);
+        let inv_item = item_xf0.inverse();
+        let half_b = 0.255 * 0.5; // 0.1275m
+        for &slim in &[false, true] {
+            for &block in &[
+                BlockId::GRASS,
+                BlockId::STONE_SLAB,
+                BlockId::CARVED_PILLAR,
+                BlockId::MOSSY_PLINTH,
+            ] {
+                let mut skin = PlayerSkinConfig::default();
+                skin.slim_arms = slim;
+                let verts = build_first_person_held_item_locked(
+                    &FirstPersonItemState {
+                        held_block: block,
+                        skin,
+                        ..Default::default()
+                    },
+                    Vec3::ZERO,
+                    view0,
+                );
+                assert_valid_avatar_mesh(&verts, "fp_cradle_block");
+                let mut min_surface_dist = f32::INFINITY;
+                for v in verts.iter().filter(|v| v.tex_layer < -0.5) {
+                    let p = inv_item.transform_point3(Vec3::from_array(v.pos));
+                    let inside_cube = p.x.abs() < (half_b - 0.001)
+                        && p.y.abs() < (half_b - 0.001)
+                        && p.z.abs() < (half_b - 0.001);
+                    assert!(
+                        !inside_cube,
+                        "5-finger hand vertex (slim={slim}) penetrated held {block:?} interior at item-local {p:?} (half_b={half_b:.4})"
+                    );
+                    if block == BlockId::STONE_SLAB {
+                        let over_slab_top = p.x.abs() < (half_b + 0.002)
+                            && p.z.abs() < (half_b + 0.002)
+                            && p.y > -0.008;
+                        assert!(
+                            !over_slab_top,
+                            "5-finger hand vertex (slim={slim}) poked above Stone Slab top face (y<=0) at item-local {p:?}"
+                        );
+                    }
+                    let q = p.abs() - Vec3::splat(half_b);
+                    let dist = q.max(Vec3::ZERO).length();
+                    min_surface_dist = min_surface_dist.min(dist);
+                }
+                assert!(
+                    min_surface_dist < 0.020,
+                    "Cradled hand (slim={slim}, {block:?}) drifted too far from block exterior (min_dist={min_surface_dist:.4}m)"
+                );
+            }
+        }
+
+        // 2. Verify AMBER_LANTERN warm glass stays 100% unobstructed by the upper-right forearm!
+        let lantern_verts = build_first_person_held_item_locked(
+            &FirstPersonItemState {
+                held_block: BlockId::AMBER_LANTERN,
+                ..Default::default()
+            },
+            Vec3::ZERO,
+            view0,
+        );
+        assert_valid_avatar_mesh(&lantern_verts, "fp_amber_lantern");
+        let glass_top_y = lantern_verts
+            .iter()
+            .filter(|v| (v.tex_layer - tiles::AMBER_LANTERN as f32).abs() < 0.01)
+            .map(|v| v.pos[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let glass_front_z = lantern_verts
+            .iter()
+            .filter(|v| (v.tex_layer - tiles::AMBER_LANTERN as f32).abs() < 0.01)
+            .map(|v| v.pos[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let glass_min_x = lantern_verts
+            .iter()
+            .filter(|v| (v.tex_layer - tiles::AMBER_LANTERN as f32).abs() < 0.01)
+            .map(|v| v.pos[0])
+            .fold(f32::INFINITY, f32::min);
+        let glass_max_x = lantern_verts
+            .iter()
+            .filter(|v| (v.tex_layer - tiles::AMBER_LANTERN as f32).abs() < 0.01)
+            .map(|v| v.pos[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        for v in lantern_verts.iter().filter(|v| (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01) {
+            let blocks_glass = v.pos[1] < glass_top_y - 0.015
+                && v.pos[0] > glass_min_x
+                && v.pos[0] < glass_max_x
+                && v.pos[2] > glass_front_z - 0.04;
+            assert!(
+                !blocks_glass,
+                "Lantern forearm/hand occluded warm amber lantern glass at {:?} (glass top_y={glass_top_y:.3}, front_z={glass_front_z:.3})",
+                v.pos
+            );
+        }
+
+        // 3. Verify PinchStem flora lower stem passes cleanly between index & thumb (ZERO floating gap!)
+        let fern_verts = build_first_person_held_item_locked(
+            &FirstPersonItemState {
+                held_block: BlockId::FERN,
+                ..Default::default()
+            },
+            Vec3::ZERO,
+            view0,
+        );
+        assert_valid_avatar_mesh(&fern_verts, "fp_pinch_fern");
+        let hand_pos0 = Vec3::NEG_Z * 0.62 + Vec3::X * 0.31 + Vec3::Y * -0.24;
+        let arm_xf0 = Mat4::from_translation(hand_pos0)
+            * Mat4::from_rotation_y(0.48)
+            * Mat4::from_rotation_x(0.28)
+            * Mat4::from_rotation_z(1.26);
+        let (idx_tip, th_tip) = fp_pinch_fingertips(arm_xf0, false);
+        let pinch_gap = idx_tip.distance(th_tip);
+        let pinch_pt = (idx_tip + th_tip) * 0.5;
+        let min_flora_to_pinch = fern_verts
+            .iter()
+            .filter(|v| v.tex_layer >= -0.5)
+            .map(|v| Vec3::from_array(v.pos).distance(pinch_pt))
+            .fold(f32::INFINITY, f32::min);
+        let min_hand_to_pinch = fern_verts
+            .iter()
+            .filter(|v| (v.tex_layer - TEX_LAYER_SKIN).abs() < 0.01)
+            .map(|v| Vec3::from_array(v.pos).distance(pinch_pt))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            pinch_gap < 0.030 && min_hand_to_pinch < 0.020 && min_flora_to_pinch < 0.19,
+            "Pinched flora stem must sit tightly between index & thumb tips (pinch_gap={pinch_gap:.4}, hand_dist={min_hand_to_pinch:.4}, flora_dist={min_flora_to_pinch:.4})"
+        );
     }
 }

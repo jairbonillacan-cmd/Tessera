@@ -35,6 +35,39 @@ impl ItemCategory {
     }
 }
 
+/// Physical material class driving mining hardness feel, surface friction, chip restitution,
+/// audio timbre, and F3 diagnostic labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MaterialClass {
+    Air,
+    Turf,
+    Soil,
+    Wood,
+    Stone,
+    Masonry,
+    Foliage,
+    Flora,
+    Lantern,
+    Fluid,
+}
+
+impl MaterialClass {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Air => "Air",
+            Self::Turf => "Turf",
+            Self::Soil => "Soil",
+            Self::Wood => "Timber",
+            Self::Stone => "Stone",
+            Self::Masonry => "Masonry",
+            Self::Foliage => "Foliage",
+            Self::Flora => "Flora",
+            Self::Lantern => "Lantern",
+            Self::Fluid => "Fluid",
+        }
+    }
+}
+
 /// Compact block identifier. Scales cleanly to 65,535 block types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct BlockId(pub u16);
@@ -137,6 +170,63 @@ impl BlockId {
         self.def().category
     }
 
+    #[inline]
+    pub fn material(self) -> MaterialClass {
+        self.def().material
+    }
+
+    #[inline]
+    pub fn hardness_secs(self) -> f32 {
+        self.def().hardness_secs
+    }
+
+    #[inline]
+    pub fn density(self) -> f32 {
+        self.def().density
+    }
+
+    #[inline]
+    pub fn friction(self) -> f32 {
+        self.def().friction
+    }
+
+    #[inline]
+    pub fn restitution(self) -> f32 {
+        self.def().restitution
+    }
+
+    #[inline]
+    pub fn shatter_res(self) -> u8 {
+        self.def().shatter_res
+    }
+
+    #[inline]
+    pub fn breakable(self) -> bool {
+        self.def().breakable
+    }
+
+    #[inline]
+    pub fn replaceable(self) -> bool {
+        self.def().replaceable
+    }
+
+    /// Appends exact world-space solid collision AABBs `(min, max)` for this block at `block_pos`.
+    /// Non-solid blocks emit nothing; sculpted `subvoxel` blocks emit their exact `SubVoxelGrid`
+    /// 0.25m boxes; standard solid cubes emit `(block_pos, block_pos + Vec3::ONE)`.
+    pub fn collect_world_colliders(self, block_pos: IVec3, out: &mut Vec<(Vec3, Vec3)>) {
+        if !self.is_solid() {
+            return;
+        }
+        if self.is_subvoxel() {
+            if let Some(grid) = SubVoxelGrid::for_block(self, block_pos) {
+                grid.world_aabbs(block_pos, out);
+            }
+            return;
+        }
+        let min = block_pos.as_vec3();
+        out.push((min, min + Vec3::ONE));
+    }
+
     pub fn from_key(key: &str) -> Option<Self> {
         BLOCK_DEFS.iter().find(|d| d.key == key).map(|d| d.id)
     }
@@ -183,6 +273,14 @@ pub struct BlockDef {
     pub key: &'static str,
     pub display_name: &'static str,
     pub category: ItemCategory,
+    pub material: MaterialClass,
+    pub hardness_secs: f32,
+    pub density: f32,
+    pub friction: f32,
+    pub restitution: f32,
+    pub shatter_res: u8,
+    pub breakable: bool,
+    pub replaceable: bool,
     pub solid: bool,
     pub opaque: bool,
     pub subvoxel: bool,
@@ -202,6 +300,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "air",
         display_name: "Air",
         category: ItemCategory::Terrain,
+        material: MaterialClass::Air,
+        hardness_secs: 0.0,
+        density: 0.0,
+        friction: 0.0,
+        restitution: 0.0,
+        shatter_res: 0,
+        breakable: false,
+        replaceable: true,
         solid: false,
         opaque: false,
         subvoxel: false,
@@ -219,6 +325,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "grass",
         display_name: "Woodland Grass",
         category: ItemCategory::Terrain,
+        material: MaterialClass::Turf,
+        hardness_secs: 0.40,
+        density: 1.38,
+        friction: 0.90,
+        restitution: 0.20,
+        shatter_res: 4,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: true,
         subvoxel: false,
@@ -236,6 +350,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "dirt",
         display_name: "Forest Loam",
         category: ItemCategory::Terrain,
+        material: MaterialClass::Soil,
+        hardness_secs: 0.34,
+        density: 1.32,
+        friction: 0.92,
+        restitution: 0.18,
+        shatter_res: 4,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: true,
         subvoxel: false,
@@ -253,6 +375,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "stone",
         display_name: "Carved Stone",
         category: ItemCategory::Building,
+        material: MaterialClass::Stone,
+        hardness_secs: 1.12,
+        density: 2.60,
+        friction: 0.78,
+        restitution: 0.44,
+        shatter_res: 4,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: true,
         subvoxel: false,
@@ -270,6 +400,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "wood",
         display_name: "Timber Log",
         category: ItemCategory::Building,
+        material: MaterialClass::Wood,
+        hardness_secs: 0.65,
+        density: 0.72,
+        friction: 0.83,
+        restitution: 0.30,
+        shatter_res: 4,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: true,
         subvoxel: false,
@@ -287,6 +425,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "amber_lantern",
         display_name: "Amber Lantern",
         category: ItemCategory::Lighting,
+        material: MaterialClass::Lantern,
+        hardness_secs: 0.50,
+        density: 1.55,
+        friction: 0.80,
+        restitution: 0.36,
+        shatter_res: 4,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: true,
         subvoxel: false,
@@ -304,6 +450,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "branch_cluster",
         display_name: "Timber Branch",
         category: ItemCategory::Nature,
+        material: MaterialClass::Foliage,
+        hardness_secs: 0.24,
+        density: 0.34,
+        friction: 0.85,
+        restitution: 0.15,
+        shatter_res: 3,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: true,
@@ -321,6 +475,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "water",
         display_name: "Clear Water",
         category: ItemCategory::Terrain,
+        material: MaterialClass::Fluid,
+        hardness_secs: 0.0,
+        density: 1.00,
+        friction: 0.15,
+        restitution: 0.05,
+        shatter_res: 0,
+        breakable: false,
+        replaceable: true,
         solid: false,
         opaque: false,
         subvoxel: false,
@@ -338,6 +500,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "forest_path",
         display_name: "Leaf-Litter Path",
         category: ItemCategory::Terrain,
+        material: MaterialClass::Turf,
+        hardness_secs: 0.46,
+        density: 1.46,
+        friction: 0.88,
+        restitution: 0.22,
+        shatter_res: 4,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: true,
         subvoxel: false,
@@ -355,6 +525,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "mossy_stone",
         display_name: "Mossy Ruin Stone",
         category: ItemCategory::Building,
+        material: MaterialClass::Masonry,
+        hardness_secs: 0.95,
+        density: 2.42,
+        friction: 0.86,
+        restitution: 0.36,
+        shatter_res: 4,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: true,
         subvoxel: false,
@@ -372,6 +550,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "grass_tuft",
         display_name: "Grass Tuft",
         category: ItemCategory::Nature,
+        material: MaterialClass::Flora,
+        hardness_secs: 0.06,
+        density: 0.14,
+        friction: 0.86,
+        restitution: 0.10,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: false,
         opaque: false,
         subvoxel: false,
@@ -389,6 +575,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "fern",
         display_name: "Woodland Fern",
         category: ItemCategory::Nature,
+        material: MaterialClass::Flora,
+        hardness_secs: 0.12,
+        density: 0.18,
+        friction: 0.86,
+        restitution: 0.12,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: false,
         opaque: false,
         subvoxel: false,
@@ -406,6 +600,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "bluebell",
         display_name: "Cobalt Bluebell",
         category: ItemCategory::Nature,
+        material: MaterialClass::Flora,
+        hardness_secs: 0.08,
+        density: 0.16,
+        friction: 0.86,
+        restitution: 0.10,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: false,
         opaque: false,
         subvoxel: false,
@@ -423,6 +625,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "mushroom",
         display_name: "Red Mushroom",
         category: ItemCategory::Nature,
+        material: MaterialClass::Flora,
+        hardness_secs: 0.10,
+        density: 0.22,
+        friction: 0.86,
+        restitution: 0.14,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: false,
         opaque: false,
         subvoxel: false,
@@ -441,6 +651,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "micro_stone",
         display_name: "Micro Carved Stone",
         category: ItemCategory::MicroVoxels,
+        material: MaterialClass::Stone,
+        hardness_secs: 0.24,
+        density: 2.55,
+        friction: 0.78,
+        restitution: 0.42,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: false,
@@ -458,6 +676,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "micro_oak",
         display_name: "Micro Oak Timber",
         category: ItemCategory::MicroVoxels,
+        material: MaterialClass::Wood,
+        hardness_secs: 0.18,
+        density: 0.72,
+        friction: 0.83,
+        restitution: 0.28,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: false,
@@ -475,6 +701,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "micro_brick",
         display_name: "Micro Ashlar Brick",
         category: ItemCategory::MicroVoxels,
+        material: MaterialClass::Masonry,
+        hardness_secs: 0.26,
+        density: 2.40,
+        friction: 0.82,
+        restitution: 0.38,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: false,
@@ -492,6 +726,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "micro_amber",
         display_name: "Micro Amber Crystal",
         category: ItemCategory::MicroVoxels,
+        material: MaterialClass::Lantern,
+        hardness_secs: 0.16,
+        density: 1.50,
+        friction: 0.80,
+        restitution: 0.34,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: false,
@@ -509,6 +751,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "micro_moss",
         display_name: "Micro Woodland Moss",
         category: ItemCategory::MicroVoxels,
+        material: MaterialClass::Turf,
+        hardness_secs: 0.20,
+        density: 1.28,
+        friction: 0.90,
+        restitution: 0.18,
+        shatter_res: 2,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: false,
@@ -527,6 +777,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "carved_pillar",
         display_name: "Carved Stone Pillar",
         category: ItemCategory::Building,
+        material: MaterialClass::Masonry,
+        hardness_secs: 1.24,
+        density: 2.62,
+        friction: 0.78,
+        restitution: 0.44,
+        shatter_res: 3,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: true,
@@ -544,6 +802,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "lantern_post",
         display_name: "Stone Lantern Post",
         category: ItemCategory::Lighting,
+        material: MaterialClass::Masonry,
+        hardness_secs: 1.30,
+        density: 2.50,
+        friction: 0.80,
+        restitution: 0.40,
+        shatter_res: 3,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: true,
@@ -561,6 +827,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "timber_beam",
         display_name: "Timber Crossbeam",
         category: ItemCategory::Building,
+        material: MaterialClass::Wood,
+        hardness_secs: 0.75,
+        density: 0.78,
+        friction: 0.83,
+        restitution: 0.32,
+        shatter_res: 3,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: true,
@@ -578,6 +852,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "stone_slab",
         display_name: "Carved Stone Slab",
         category: ItemCategory::Building,
+        material: MaterialClass::Masonry,
+        hardness_secs: 0.85,
+        density: 2.38,
+        friction: 0.79,
+        restitution: 0.42,
+        shatter_res: 3,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: true,
@@ -595,6 +877,14 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         key: "mossy_plinth",
         display_name: "Mossy Ruin Plinth",
         category: ItemCategory::Building,
+        material: MaterialClass::Masonry,
+        hardness_secs: 1.02,
+        density: 2.45,
+        friction: 0.85,
+        restitution: 0.38,
+        shatter_res: 3,
+        breakable: true,
+        replaceable: false,
         solid: true,
         opaque: false,
         subvoxel: true,
@@ -1011,6 +1301,144 @@ mod tests {
             assert!(flora.is_flora());
             assert_eq!(flora.category(), ItemCategory::Nature);
             assert!(ALL_INVENTORY_ITEMS.contains(&flora));
+        }
+    }
+
+    #[test]
+    fn block_defs_expose_consistent_material_hardness_and_physics_properties() {
+        assert_eq!(MaterialClass::Air.label(), "Air");
+        assert_eq!(MaterialClass::Turf.label(), "Turf");
+        assert_eq!(MaterialClass::Soil.label(), "Soil");
+        assert_eq!(MaterialClass::Wood.label(), "Timber");
+        assert_eq!(MaterialClass::Stone.label(), "Stone");
+        assert_eq!(MaterialClass::Masonry.label(), "Masonry");
+        assert_eq!(MaterialClass::Foliage.label(), "Foliage");
+        assert_eq!(MaterialClass::Flora.label(), "Flora");
+        assert_eq!(MaterialClass::Lantern.label(), "Lantern");
+        assert_eq!(MaterialClass::Fluid.label(), "Fluid");
+
+        for (idx, def) in BLOCK_DEFS.iter().enumerate() {
+            assert_eq!(def.id.0 as usize, idx, "BLOCK_DEFS index mismatch at {idx}");
+            let id = def.id;
+            assert_eq!(id.material(), def.material);
+            assert_eq!(id.hardness_secs(), def.hardness_secs);
+            assert_eq!(id.density(), def.density);
+            assert_eq!(id.friction(), def.friction);
+            assert_eq!(id.restitution(), def.restitution);
+            assert_eq!(id.shatter_res(), def.shatter_res);
+            assert_eq!(id.breakable(), def.breakable);
+            assert_eq!(id.replaceable(), def.replaceable);
+            assert!(def.density >= 0.0);
+            assert!((0.0..=1.0).contains(&def.friction));
+            assert!((0.0..=1.0).contains(&def.restitution));
+
+            if def.breakable {
+                assert!(
+                    def.hardness_secs > 0.0 && def.shatter_res >= 2,
+                    "Breakable block {:?} must have positive hardness & shatter_res >= 2",
+                    id
+                );
+                assert!(!def.replaceable);
+            } else {
+                assert_eq!(def.hardness_secs, 0.0);
+                assert_eq!(def.shatter_res, 0);
+                assert!(def.replaceable);
+            }
+        }
+
+        // Verify strict hardness progression from fragile flora up to heavy carved masonry
+        let ordered = [
+            BlockId::GRASS_TUFT,
+            BlockId::BLUEBELL,
+            BlockId::MUSHROOM,
+            BlockId::FERN,
+            BlockId::BRANCH_CLUSTER,
+            BlockId::DIRT,
+            BlockId::GRASS,
+            BlockId::FOREST_PATH,
+            BlockId::AMBER_LANTERN,
+            BlockId::WOOD,
+            BlockId::TIMBER_BEAM,
+            BlockId::STONE_SLAB,
+            BlockId::MOSSY_STONE,
+            BlockId::MOSSY_PLINTH,
+            BlockId::STONE,
+            BlockId::CARVED_PILLAR,
+            BlockId::LANTERN_POST,
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                pair[0].hardness_secs() < pair[1].hardness_secs(),
+                "Expected {:?} ({:.2}s) < {:?} ({:.2}s)",
+                pair[0],
+                pair[0].hardness_secs(),
+                pair[1],
+                pair[1].hardness_secs()
+            );
+        }
+
+        assert!(BlockId::AIR.replaceable() && !BlockId::AIR.breakable());
+        assert!(BlockId::WATER.replaceable() && !BlockId::WATER.breakable());
+        assert_eq!(BlockId::CARVED_PILLAR.material(), MaterialClass::Masonry);
+        assert_eq!(BlockId::WOOD.material().label(), "Timber");
+    }
+
+    #[test]
+    fn collect_world_colliders_respects_non_solid_full_cube_and_subvoxel_shapes() {
+        let origin = IVec3::new(10, 16, -4);
+        let mut out = Vec::new();
+
+        // Non-solid blocks emit zero colliders
+        for non_solid in [
+            BlockId::AIR,
+            BlockId::WATER,
+            BlockId::GRASS_TUFT,
+            BlockId::FERN,
+            BlockId::BLUEBELL,
+            BlockId::MUSHROOM,
+        ] {
+            out.clear();
+            non_solid.collect_world_colliders(origin, &mut out);
+            assert!(
+                out.is_empty(),
+                "Non-solid {:?} must emit 0 world colliders",
+                non_solid
+            );
+        }
+
+        // Standard solid cube emits exact [origin, origin + 1]
+        out.clear();
+        BlockId::STONE.collect_world_colliders(origin, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], (origin.as_vec3(), origin.as_vec3() + Vec3::ONE));
+
+        // Half-height carved stone slab emits 32 0.25m boxes strictly within y <= origin.y + 0.50
+        out.clear();
+        BlockId::STONE_SLAB.collect_world_colliders(origin, &mut out);
+        assert_eq!(out.len(), 32);
+        for &(bmin, bmax) in &out {
+            assert!(bmin.y >= origin.y as f32 - 1e-5);
+            assert!(
+                bmax.y <= origin.y as f32 + 0.50 + 1e-5,
+                "STONE_SLAB collider exceeded 0.50m height: {bmax:?}"
+            );
+        }
+
+        // Other sculpted composites emit non-empty sub-voxel collider sets matching SubVoxelGrid
+        for comp in [
+            BlockId::CARVED_PILLAR,
+            BlockId::LANTERN_POST,
+            BlockId::TIMBER_BEAM,
+            BlockId::MOSSY_PLINTH,
+            BlockId::BRANCH_CLUSTER,
+        ] {
+            out.clear();
+            comp.collect_world_colliders(origin, &mut out);
+            let mut expected = Vec::new();
+            SubVoxelGrid::for_block(comp, origin)
+                .unwrap()
+                .world_aabbs(origin, &mut expected);
+            assert_eq!(out, expected, "Mismatch for subvoxel block {:?}", comp);
         }
     }
 }

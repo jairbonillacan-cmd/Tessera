@@ -6,7 +6,7 @@ use crate::material::SoundMaterial;
 use std::f32::consts::{PI, TAU};
 
 /// Number of organically distinct pre-synthesized variations per sound event.
-pub const VARIANTS_PER_SOUND: usize = 3;
+pub const VARIANTS_PER_SOUND: usize = 4;
 
 /// Every sound event synthesized and cached by [`SoundBank`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,7 +144,8 @@ impl SoundBank {
             let v0 = synthesize_clip(id, sr, base_seed ^ 0x1357_9BDF);
             let v1 = synthesize_clip(id, sr, base_seed ^ 0x2468_ACE1);
             let v2 = synthesize_clip(id, sr, base_seed ^ 0x369C_F258);
-            clips.push([v0, v1, v2]);
+            let v3 = synthesize_clip(id, sr, base_seed ^ 0x48AD_15B7);
+            clips.push([v0, v1, v2, v3]);
         }
         Self {
             sample_rate: sr,
@@ -402,8 +403,19 @@ fn synthesize_clip(id: SoundId, sample_rate: u32, seed: u64) -> SoundClip {
     }
     apply_warm_lowpass(&mut buf, sr, warm_lpf_hz);
     dc_block(&mut buf, sr);
-    let fin = ((0.0012 * sr) as usize).max(6);
-    let fout = ((0.010 * sr) as usize).max(28);
+
+    // Tailored silky boundary envelopes: extra-smooth onset/release on footsteps, water wade,
+    // and swim strokes so continuous traversal stays calm and non-fatiguing over long sessions.
+    let (fin_sec, fout_sec) = match id {
+        SoundId::SwimStroke => (0.016, 0.038),
+        SoundId::Footstep(SoundMaterial::Water) => (0.008, 0.026),
+        SoundId::Footstep(_) => (0.004, 0.018),
+        SoundId::WaterSplash => (0.006, 0.032),
+        SoundId::InventoryOpen | SoundId::InventoryClose => (0.008, 0.022),
+        _ => (0.0012, 0.010),
+    };
+    let fin = ((fin_sec * sr) as usize).max(6);
+    let fout = ((fout_sec * sr) as usize).max(28);
     fade_edges(&mut buf, fin, fout);
     normalize_peak(&mut buf, peak_target);
 
@@ -912,72 +924,180 @@ fn synth_footstep(
     rng: &mut Rng,
 ) -> (Vec<f32>, f32, f32, f32) {
     let sr = sample_rate as f32;
+    let p_var = rng.range(0.94, 1.07);
     match mat {
         SoundMaterial::Grass => {
-            let mut buf = new_buf(sample_rate, 0.105);
-            add_body_thump(&mut buf, sr, 0.0, 0.055, 96.0, 46.0, 48.0, 0.60);
-            add_noise_texture(
-                &mut buf, sr, 0.004, 0.080, FilterKind::BandPass, 1_550.0, 0.95, 0.010, 30.0, 0.50,
+            let mut buf = new_buf(sample_rate, 0.115);
+            add_body_thump(&mut buf, sr, 0.0, 0.060, 94.0 * p_var, 44.0, 44.0, 0.56);
+            add_swept_noise(
+                &mut buf,
+                sr,
+                0.003,
+                0.092,
+                1_250.0 * p_var,
+                1_950.0 * p_var,
+                0.90,
+                0.48,
                 rng,
             );
-            (buf, 0.46, 0.05, 3_200.0)
+            (buf, 0.44, 0.05, 3_000.0)
         }
         SoundMaterial::Dirt => {
-            let mut buf = new_buf(sample_rate, 0.105);
-            add_body_thump(&mut buf, sr, 0.0, 0.058, 94.0, 44.0, 46.0, 0.66);
+            let mut buf = new_buf(sample_rate, 0.115);
+            add_body_thump(&mut buf, sr, 0.0, 0.062, 92.0 * p_var, 42.0, 42.0, 0.62);
             add_noise_texture(
-                &mut buf, sr, 0.002, 0.072, FilterKind::BandPass, 640.0, 0.95, 0.006, 34.0, 0.56,
+                &mut buf,
+                sr,
+                0.003,
+                0.078,
+                FilterKind::BandPass,
+                620.0 * p_var,
+                0.95,
+                0.009,
+                32.0,
+                0.52,
                 rng,
             );
-            add_granular_scatter(&mut buf, sr, 4, 0.008, 0.068, 420.0, 1_350.0, 1.5, 0.016, 0.30, rng);
-            (buf, 0.48, 0.05, 2_900.0)
+            add_granular_scatter(
+                &mut buf,
+                sr,
+                4,
+                0.010,
+                0.074,
+                400.0 * p_var,
+                1_300.0 * p_var,
+                1.45,
+                0.018,
+                0.28,
+                rng,
+            );
+            (buf, 0.46, 0.05, 2_800.0)
         }
         SoundMaterial::Stone => {
             // Subtle muted boot tap on quarry stone (zero metallic ping)
-            let mut buf = new_buf(sample_rate, 0.085);
-            add_body_thump(&mut buf, sr, 0.0, 0.042, 138.0, 64.0, 64.0, 0.66);
+            let mut buf = new_buf(sample_rate, 0.092);
+            add_body_thump(&mut buf, sr, 0.0, 0.046, 134.0 * p_var, 62.0, 60.0, 0.64);
             add_noise_texture(
-                &mut buf, sr, 0.0, 0.032, FilterKind::BandPass, 1_380.0, 1.0, 0.001, 78.0, 0.56,
+                &mut buf,
+                sr,
+                0.001,
+                0.038,
+                FilterKind::BandPass,
+                1_320.0 * p_var,
+                0.95,
+                0.003,
+                72.0,
+                0.52,
                 rng,
             );
-            (buf, 0.48, 0.08, 3_100.0)
+            (buf, 0.46, 0.08, 3_000.0)
         }
         SoundMaterial::Wood => {
             // Warm, short, muted hollow plank step
-            let mut buf = new_buf(sample_rate, 0.095);
-            let f1 = rng.range(158.0, 184.0);
-            add_damped_cavity(&mut buf, sr, 0.0, 0.065, f1, 58.0, 0.68, 0.0);
-            add_damped_cavity(&mut buf, sr, 0.0, 0.045, f1 * 2.15, 84.0, 0.24, 0.4);
+            let mut buf = new_buf(sample_rate, 0.102);
+            let f1 = rng.range(156.0, 186.0);
+            add_damped_cavity(&mut buf, sr, 0.0, 0.068, f1, 56.0, 0.66, 0.0);
+            add_damped_cavity(&mut buf, sr, 0.0, 0.048, f1 * 2.12, 82.0, 0.22, 0.4);
             add_noise_texture(
-                &mut buf, sr, 0.002, 0.038, FilterKind::BandPass, 960.0, 1.1, 0.003, 66.0, 0.36,
+                &mut buf,
+                sr,
+                0.003,
+                0.042,
+                FilterKind::BandPass,
+                920.0 * p_var,
+                1.05,
+                0.005,
+                62.0,
+                0.34,
                 rng,
             );
-            (buf, 0.48, 0.08, 2_800.0)
+            (buf, 0.46, 0.08, 2_750.0)
         }
         SoundMaterial::Foliage => {
             // Soft leafy woodland brush
-            let mut buf = new_buf(sample_rate, 0.115);
-            add_swept_noise(&mut buf, sr, 0.0, 0.095, 1_600.0, 2_600.0, 0.95, 0.58, rng);
-            add_granular_scatter(&mut buf, sr, 4, 0.008, 0.075, 1_600.0, 3_600.0, 1.4, 0.020, 0.28, rng);
-            (buf, 0.42, 0.05, 4_000.0)
+            let mut buf = new_buf(sample_rate, 0.125);
+            add_swept_noise(
+                &mut buf,
+                sr,
+                0.0,
+                0.105,
+                1_500.0 * p_var,
+                2_450.0 * p_var,
+                0.92,
+                0.56,
+                rng,
+            );
+            add_granular_scatter(
+                &mut buf,
+                sr,
+                4,
+                0.010,
+                0.082,
+                1_550.0,
+                3_400.0,
+                1.35,
+                0.022,
+                0.26,
+                rng,
+            );
+            (buf, 0.40, 0.05, 3_800.0)
         }
         SoundMaterial::CrystalAmber => {
             // Soft muted boot tap on iron/thick glass (zero bell!)
-            let mut buf = new_buf(sample_rate, 0.090);
-            add_body_thump(&mut buf, sr, 0.0, 0.044, 146.0, 70.0, 62.0, 0.62);
-            add_damped_cavity(&mut buf, sr, 0.0, 0.048, rng.range(410.0, 460.0), 82.0, 0.22, 0.0);
+            let mut buf = new_buf(sample_rate, 0.096);
+            add_body_thump(&mut buf, sr, 0.0, 0.048, 142.0 * p_var, 68.0, 58.0, 0.60);
+            add_damped_cavity(
+                &mut buf,
+                sr,
+                0.0,
+                0.052,
+                rng.range(405.0, 460.0),
+                80.0,
+                0.20,
+                0.0,
+            );
             add_noise_texture(
-                &mut buf, sr, 0.0, 0.028, FilterKind::BandPass, 1_150.0, 1.05, 0.001, 86.0, 0.46,
+                &mut buf,
+                sr,
+                0.001,
+                0.032,
+                FilterKind::BandPass,
+                1_120.0 * p_var,
+                1.0,
+                0.003,
+                80.0,
+                0.44,
                 rng,
             );
-            (buf, 0.46, 0.07, 2_800.0)
+            (buf, 0.44, 0.07, 2_750.0)
         }
         SoundMaterial::Water => {
-            // Soft shallow wade swish
-            let mut buf = new_buf(sample_rate, 0.145);
-            add_swept_noise(&mut buf, sr, 0.0, 0.125, 580.0, 1_380.0, 0.9, 0.66, rng);
-            add_soft_gurgle(&mut buf, sr, 0.016, 0.040, 270.0, 510.0, 0.22);
-            (buf, 0.52, 0.08, 3_200.0)
+            // Silky shallow wade swish with smooth liquid bloom
+            let mut buf = new_buf(sample_rate, 0.165);
+            add_swept_noise(
+                &mut buf,
+                sr,
+                0.0,
+                0.145,
+                520.0 * p_var,
+                1_320.0 * p_var,
+                0.85,
+                0.62,
+                rng,
+            );
+            add_swept_noise(
+                &mut buf,
+                sr,
+                0.018,
+                0.120,
+                1_150.0 * p_var,
+                640.0 * p_var,
+                0.95,
+                0.34,
+                rng,
+            );
+            add_soft_gurgle(&mut buf, sr, 0.020, 0.046, 250.0 * p_var, 470.0 * p_var, 0.18);
+            (buf, 0.50, 0.08, 3_000.0)
         }
     }
 }
@@ -1030,16 +1150,17 @@ fn synth_water_splash(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f
 
 fn synth_swim_stroke(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f32) {
     let sr = sample_rate as f32;
-    let mut buf = new_buf(sample_rate, 0.29);
-    // Smooth warm hydrodynamic water pull
-    add_swept_noise(&mut buf, sr, 0.0, 0.27, 240.0, 680.0, 1.05, 0.82, rng);
-    add_swept_noise(&mut buf, sr, 0.03, 0.22, 680.0, 310.0, 1.0, 0.48, rng);
+    let p_var = rng.range(0.93, 1.07);
+    let mut buf = new_buf(sample_rate, 0.32);
+    // Smooth warm hydrodynamic water pull with silky swell and glide tail
+    add_swept_noise(&mut buf, sr, 0.0, 0.29, 220.0 * p_var, 640.0 * p_var, 0.95, 0.78, rng);
+    add_swept_noise(&mut buf, sr, 0.04, 0.24, 620.0 * p_var, 280.0 * p_var, 0.95, 0.46, rng);
     for i in 0..2 {
-        let start = 0.06 + i as f32 * 0.075 + rng.range(0.0, 0.02);
-        let f0 = rng.range(210.0, 320.0);
-        add_soft_gurgle(&mut buf, sr, start, 0.045, f0, f0 * 1.55, 0.14);
+        let start = 0.065 + i as f32 * 0.082 + rng.range(0.0, 0.02);
+        let f0 = rng.range(200.0, 310.0);
+        add_soft_gurgle(&mut buf, sr, start, 0.050, f0, f0 * 1.50, 0.12);
     }
-    (buf, 0.62, 0.08, 2_800.0)
+    (buf, 0.58, 0.08, 2_600.0)
 }
 
 fn synth_ui_click(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f32) {

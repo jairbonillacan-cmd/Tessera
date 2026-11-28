@@ -1,10 +1,16 @@
+mod block_icons;
+#[allow(dead_code)]
 mod brand;
 mod chat;
 mod intro;
 mod inventory;
 mod keybind;
+mod skin_studio;
 mod ui;
+#[allow(dead_code)]
+mod ui_theme;
 
+use block_icons::BlockIconCache;
 use brand::{load_tessera_window_icon, BrandTextures};
 use chat::{execute_chat_line, ChatState};
 use devand_audio::{AudioEngine, SoundMaterial};
@@ -12,7 +18,9 @@ use devand_core::config::{FpsLimit, GameSettings};
 use devand_core::launch::LaunchOptions;
 use devand_core::paths::AppPaths;
 use devand_core::time::{FixedTimestep, FrameMetrics};
-use devand_core::world_meta::{create_world, ensure_default_world, list_worlds};
+use devand_core::world_meta::{
+    create_world_with_mode, ensure_default_world, list_worlds, GameMode,
+};
 use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME, SIM_TICK_HZ, STUDIO_NAME};
 use devand_physics::{controller::CameraMatrices, CameraMode, MoveInput};
 use devand_render::{AvatarRenderState, FirstPersonItemState, RenderSceneInput, TesseraRenderer};
@@ -21,15 +29,14 @@ use glam::{Mat4, Vec3};
 use inventory::{InventoryState, HOTBAR_SIZE};
 use keybind::{keycode_to_str, pretty_key_name, ControlAction};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use skin_studio::{SkinStudioState, SkinStudioTab, TurntableCameraMode, TurntableHeldPreview};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tessera_sim::{SimSoundEvent, TesseraSim};
+use tessera_sim::{SimSoundEvent, TesseraSim, FLAT_SURFACE_Y};
 use tracing::{error, info};
-use ui::{
-    configure_devand_egui_style, draw_client_ui, ClientUiState, MenuSubPanel, ScreenState, UiAction,
-};
+use ui::{draw_client_ui, ClientUiState, MenuSubPanel, ScreenState, SettingsTab, UiAction};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -38,7 +45,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 const RMB_PLACE_REPEAT_SECS: f32 = 0.18;
-const LMB_BREAK_REPEAT_SECS: f32 = 0.24;
+const LMB_MINE_SWING_SECS: f32 = 0.22;
 const TRACKPAD_SCROLL_STEP_PX: f32 = 24.0;
 
 /// Accumulates smooth continuous pixel-scroll deltas (macOS trackpad / Magic Mouse)
@@ -62,6 +69,54 @@ fn consume_pixel_scroll(accum: &mut f32, delta_px: f32) -> i32 {
         steps -= 1;
     }
     steps
+}
+
+/// Builds a flattering showcase camera for the Live 3D Turntable Skin Studio across
+/// `FullBody` (`48°` FOV, `2.85 m`), `HeadCloseUp` (`35°` tight portrait FOV, `1.22 m`),
+/// and `BackView` (`48°` FOV, `2.85 m`), framing the Explorer cleanly in the RIGHT ~60%
+/// of the viewport beside the left-docked studio sidebar (`NDC x ≈ +0.31`).
+/// Returns `(CameraMatrices, base_facing_yaw)` where `base_facing_yaw` faces the Explorer toward `eye`.
+fn build_skin_turntable_camera(
+    feet_pos: Vec3,
+    look_dir_xz: Vec3,
+    aspect: f32,
+    mode: TurntableCameraMode,
+) -> (CameraMatrices, f32) {
+    let mut fwd_xz = Vec3::new(look_dir_xz.x, 0.0, look_dir_xz.z);
+    if fwd_xz.length_squared() < 1e-6 {
+        fwd_xz = Vec3::NEG_Z;
+    } else {
+        fwd_xz = fwd_xz.normalize();
+    }
+    let right = fwd_xz.cross(Vec3::Y).normalize();
+    let (fov_deg, dist, target_y, eye_lift, min_shift, max_shift) = match mode {
+        TurntableCameraMode::HeadCloseUp => (35.0_f32, 1.22_f32, 1.48_f32, 0.04_f32, 0.18_f32, 0.44_f32),
+        TurntableCameraMode::FullBody | TurntableCameraMode::BackView => {
+            (48.0_f32, 2.85_f32, 0.94_f32, 0.22_f32, 0.46_f32, 0.84_f32)
+        }
+    };
+    let fov_y = fov_deg.to_radians();
+    let half_h = dist * (fov_y * 0.5).tan();
+    let half_w = half_h * aspect.max(0.5);
+    let right_shift = (0.31 * half_w).clamp(min_shift, max_shift);
+    let char_focus = feet_pos + Vec3::Y * target_y;
+    let target = char_focus - right * right_shift;
+    let eye = target - fwd_xz * dist + Vec3::Y * eye_lift;
+    let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+    let mut proj = Mat4::perspective_rh(fov_y, aspect.max(0.5), 0.1, 1200.0);
+    proj.y_axis.y *= -1.0;
+    let to_cam = eye - feet_pos;
+    let base_facing_yaw = to_cam.z.atan2(to_cam.x);
+    (
+        CameraMatrices {
+            eye,
+            forward: (target - eye).normalize(),
+            view,
+            proj,
+            view_proj: proj * view,
+        },
+        base_facing_yaw,
+    )
 }
 
 fn main() -> anyhow::Result<()> {
@@ -162,10 +217,96 @@ fn main() -> anyhow::Result<()> {
     if let Some(slot) = launch.hold_slot_override {
         sim.selected_slot = slot.min(HOTBAR_SIZE - 1);
     }
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_game_mode: Option<GameMode> = cli_args
+        .iter()
+        .position(|a| a == "--game-mode")
+        .and_then(|pos| cli_args.get(pos + 1))
+        .and_then(|val| match val.to_ascii_lowercase().as_str() {
+            "story" | "survival" => Some(GameMode::Story),
+            "freeplay" | "creative" => Some(GameMode::Freeplay),
+            _ => None,
+        });
+    let cli_fly = cli_args.iter().any(|a| a == "--fly");
+    let cli_trigger_break = cli_args.iter().any(|a| a == "--trigger-break");
+    let cli_mining_preview: Option<f32> = cli_args
+        .iter()
+        .position(|a| a == "--mining-preview")
+        .and_then(|pos| cli_args.get(pos + 1))
+        .and_then(|val| val.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 0.99));
+
+    if let Some(mode) = cli_game_mode {
+        sim.set_game_mode(mode);
+    } else if cli_trigger_break {
+        sim.set_game_mode(GameMode::Freeplay);
+    }
+
+    if cli_fly && sim.game_mode().is_freeplay() {
+        let mut p = sim.player_mut();
+        p.flying = true;
+        if launch.spawn_override.is_none() {
+            p.pos = Vec3::new(1.5, 26.0, 12.5);
+            p.prev_pos = p.pos;
+            p.vel = Vec3::ZERO;
+            p.yaw = (-96.0_f32).to_radians();
+            p.pitch = (-14.0_f32).to_radians();
+            p.body_yaw = p.yaw;
+            p.prev_body_yaw = p.yaw;
+        }
+    }
+
     // Pre-stream immediate chunks around any overridden spawn location
     sim.stream_chunks_around_player(96);
 
-    let ui_state = ClientUiState::new(launch.skip_intro, launch.skip_menu, settings.show_debug_hud);
+    let open_skin_menu = cli_args.iter().any(|a| a == "--open-skin-menu");
+    let open_skin_painter = cli_args.iter().any(|a| a == "--open-skin-painter");
+    let open_skin_library = cli_args.iter().any(|a| a == "--open-skin-library");
+    let open_settings = cli_args.iter().any(|a| a == "--open-settings");
+    let open_inventory = cli_args.iter().any(|a| a == "--open-inventory");
+    let open_pause = cli_args.iter().any(|a| a == "--open-pause");
+    let any_direct_screen = open_skin_menu
+        || open_skin_painter
+        || open_skin_library
+        || open_settings
+        || open_inventory
+        || open_pause;
+
+    let mut ui_state = ClientUiState::new(
+        launch.skip_intro || any_direct_screen,
+        launch.skip_menu && !(open_skin_menu || open_skin_painter || open_skin_library || open_settings),
+        settings.show_debug_hud,
+    );
+    if cli_args.iter().any(|a| a == "--hide-hud") {
+        ui_state.hide_hud = true;
+    }
+
+    let mut skin_studio = SkinStudioState::new(&settings.player_skin);
+    if open_skin_painter {
+        ui_state.screen = ScreenState::MainMenu;
+        ui_state.sub_panel = MenuSubPanel::SkinStudio;
+        skin_studio.apply_demo_paint_mark();
+    } else if open_skin_library {
+        ui_state.screen = ScreenState::MainMenu;
+        ui_state.sub_panel = MenuSubPanel::SkinStudio;
+        skin_studio.active_tab = SkinStudioTab::Library;
+    } else if open_skin_menu {
+        ui_state.screen = ScreenState::MainMenu;
+        ui_state.sub_panel = MenuSubPanel::SkinStudio;
+        skin_studio.active_tab = SkinStudioTab::Builder;
+        skin_studio.camera_mode = TurntableCameraMode::FullBody;
+    } else if open_settings {
+        ui_state.screen = ScreenState::MainMenu;
+        ui_state.sub_panel = MenuSubPanel::Settings;
+        ui_state.settings_tab = SettingsTab::Graphics;
+    } else if open_pause {
+        ui_state.screen = ScreenState::Paused;
+        ui_state.sub_panel = MenuSubPanel::Home;
+    } else if open_inventory {
+        ui_state.screen = ScreenState::Playing;
+        ui_state.sub_panel = MenuSubPanel::Home;
+    }
 
     let audio = if is_auto_capture {
         AudioEngine::new_headless(48_000)
@@ -181,6 +322,26 @@ fn main() -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
 
+    let mut inventory = InventoryState::default();
+    inventory.is_story_mode = sim.game_mode().is_story();
+    inventory.survival_counts = sim.all_survival_counts();
+    ui_state.new_world_game_mode = sim.game_mode();
+    if let Some(pos) = cli_args.iter().position(|a| a == "--hold-block") {
+        if let Some(key) = cli_args.get(pos + 1) {
+            if key.eq_ignore_ascii_case("air") || key.eq_ignore_ascii_case("empty") {
+                inventory.assign_slot(sim.selected_slot, BlockId::AIR);
+            } else if let Some(blk) = BlockId::from_key(key) {
+                inventory.assign_slot(sim.selected_slot, blk);
+            }
+        }
+    }
+    if open_inventory {
+        inventory.open();
+    }
+
+    let egui_ctx = egui::Context::default();
+    ui_theme::install_tessera_theme(&egui_ctx);
+
     let mut app = TesseraApp {
         paths,
         settings,
@@ -188,11 +349,13 @@ fn main() -> anyhow::Result<()> {
         audio,
         ui_state,
         chat: ChatState::default(),
-        inventory: InventoryState::default(),
+        inventory,
+        skin_studio,
+        block_icons: BlockIconCache::new(),
         brand: BrandTextures::default(),
         window: None,
         renderer: None,
-        egui_ctx: egui::Context::default(),
+        egui_ctx,
         egui_winit: None,
         timestep: FixedTimestep::new(SIM_TICK_HZ),
         metrics: FrameMetrics::default(),
@@ -200,9 +363,12 @@ fn main() -> anyhow::Result<()> {
         last_frame: Instant::now(),
         world_elapsed: 0.0,
         paused_alpha: 0.0,
+        equip_dip: 0.0,
         keys_down: HashSet::new(),
         mouse_delta: (0.0, 0.0),
         scroll_pixel_accum: 0.0,
+        turntable_dragging: false,
+        last_cursor_x: None,
         rmb_held: false,
         rmb_repeat_timer: 0.0,
         lmb_held: false,
@@ -212,6 +378,10 @@ fn main() -> anyhow::Result<()> {
         cursor_locked: false,
         pending_screenshot: None,
         auto_capture_path: launch.capture_path.map(PathBuf::from),
+        trigger_break_pending: cli_trigger_break,
+        trigger_break_active: false,
+        mining_preview: cli_mining_preview,
+        mining_preview_swung: false,
         rendered_frames: 0,
         day_cycle_angle: 0.45,
     };
@@ -228,6 +398,8 @@ struct TesseraApp {
     ui_state: ClientUiState,
     chat: ChatState,
     inventory: InventoryState,
+    skin_studio: SkinStudioState,
+    block_icons: BlockIconCache,
     brand: BrandTextures,
     window: Option<Arc<Window>>,
     renderer: Option<TesseraRenderer>,
@@ -241,10 +413,15 @@ struct TesseraApp {
     world_elapsed: f32,
     /// Snapshotted fixed-timestep interpolation alpha frozen on entering `ScreenState::Paused`.
     paused_alpha: f32,
+    /// Brief first-person dip-and-raise transition triggered on hotbar slot switch (`1.0 -> 0.0`).
+    equip_dip: f32,
     keys_down: HashSet<KeyCode>,
     mouse_delta: (f32, f32),
     /// Smooth pixel-scroll accumulator for macOS trackpads / Magic Mouse (`24 logical px` per hotbar slot).
     scroll_pixel_accum: f32,
+    /// Active left-drag state inside the open right-side Live 3D Skin Turntable viewport.
+    turntable_dragging: bool,
+    last_cursor_x: Option<f32>,
     rmb_held: bool,
     rmb_repeat_timer: f32,
     lmb_held: bool,
@@ -254,6 +431,10 @@ struct TesseraApp {
     cursor_locked: bool,
     pending_screenshot: Option<PathBuf>,
     auto_capture_path: Option<PathBuf>,
+    trigger_break_pending: bool,
+    trigger_break_active: bool,
+    mining_preview: Option<f32>,
+    mining_preview_swung: bool,
     rendered_frames: u32,
     day_cycle_angle: f32,
 }
@@ -299,7 +480,7 @@ impl TesseraApp {
 
     #[inline]
     fn selected_block(&self) -> BlockId {
-        self.inventory.selected_block(self.sim.selected_slot)
+        self.inventory.effective_held_block(self.sim.selected_slot)
     }
 
     fn sync_audio_volumes(&self) {
@@ -319,6 +500,39 @@ impl TesseraApp {
                 self.settings.cloud_quality.as_tier_u32(),
                 self.settings.bloom_enabled,
             );
+        }
+    }
+
+    fn sync_player_skin(&mut self) {
+        if let Some(r) = &mut self.renderer {
+            r.update_player_skin(&self.settings.player_skin);
+        }
+    }
+
+    fn apply_game_mode(&mut self, mode: GameMode, notify: bool) {
+        self.sim.set_game_mode(mode);
+        self.inventory.is_story_mode = mode.is_story();
+        self.inventory.survival_counts = self.sim.all_survival_counts();
+        self.settings.preferred_game_mode = mode;
+        self.ui_state.new_world_game_mode = mode;
+        if self.auto_capture_path.is_none() {
+            let _ = self.settings.save(&self.paths.settings_file);
+            let _ = self.sim.save_world();
+        }
+        if notify {
+            self.ui_state.notify(if mode.is_story() {
+                "Story Mode"
+            } else {
+                "Freeplay Mode"
+            });
+        }
+    }
+
+    fn sync_inventory_survival(&mut self) {
+        self.inventory.is_story_mode = self.sim.game_mode().is_story();
+        self.inventory.survival_counts = self.sim.all_survival_counts();
+        for &block in inventory::inventory_catalog() {
+            self.inventory.set_count(block, self.sim.block_count(block));
         }
     }
 
@@ -376,7 +590,16 @@ impl TesseraApp {
         let chips = self.sim.drain_break_chips();
         if let Some(renderer) = &mut self.renderer {
             for chip in chips {
-                renderer.spawn_break_chips_textured(chip.pos, chip.tile_idx, chip.sky_light);
+                renderer.spawn_block_shatter_ex(
+                    chip.pos,
+                    chip.block,
+                    chip.block_origin,
+                    chip.face_tiles,
+                    chip.sky_light,
+                    chip.is_micro,
+                    chip.floor_y,
+                    chip.restitution,
+                );
             }
         }
     }
@@ -387,6 +610,7 @@ impl TesseraApp {
         self.lmb_held = false;
         self.lmb_repeat_timer = 0.0;
         self.scroll_pixel_accum = 0.0;
+        self.sim.cancel_mining();
     }
 
     fn enter_pause(&mut self) {
@@ -460,7 +684,9 @@ impl TesseraApp {
     }
 
     fn request_fly_toggle(&mut self) {
-        self.fly_toggle_just_pressed = true;
+        if self.sim.game_mode().is_freeplay() {
+            self.fly_toggle_just_pressed = true;
+        }
     }
 
     fn finish_intro(&mut self) {
@@ -486,8 +712,10 @@ impl TesseraApp {
                     self.ui_state.screen = ScreenState::Playing;
                     self.ui_state.sub_panel = MenuSubPanel::Home;
                     self.ui_state.listening_rebind = None;
+                    self.ui_state.bump_hotbar_label();
                     self.chat.close();
                     self.inventory.close();
+                    self.sync_inventory_survival();
                     self.keys_down.clear();
                     self.mouse_delta = (0.0, 0.0);
                     self.clear_mouse_buttons();
@@ -501,7 +729,12 @@ impl TesseraApp {
                 }
                 UiAction::Resume => {
                     self.audio.play_ui_click();
+                    self.ui_state.bump_hotbar_label();
                     self.resume_from_pause();
+                }
+                UiAction::SetGameMode(mode) => {
+                    self.audio.play_ui_click();
+                    self.apply_game_mode(mode, false);
                 }
                 UiAction::SaveWorld => {
                     self.audio.play_ui_click();
@@ -518,13 +751,13 @@ impl TesseraApp {
                         r.clear_chunks();
                     }
                     self.sim.reset_current_world();
+                    self.sync_inventory_survival();
                     let _ = self.sim.drain_sound_events();
                     let _ = self.sim.drain_break_chips();
                     self.timestep.reset();
                     self.paused_alpha = 0.0;
                     self.mouse_delta = (0.0, 0.0);
-                    self.ui_state
-                        .notify("Woodland flat world reset to fresh playground");
+                    self.ui_state.notify("World reset");
                 }
                 UiAction::SwitchWorld(meta) => {
                     self.audio.play_ui_click();
@@ -532,33 +765,43 @@ impl TesseraApp {
                         r.clear_chunks();
                     }
                     self.settings.last_world_id = Some(meta.id.clone());
+                    self.settings.preferred_game_mode = meta.game_mode;
                     let _ = self.settings.save(&self.paths.settings_file);
                     self.sim.switch_world(meta);
+                    self.sync_inventory_survival();
+                    self.ui_state.new_world_game_mode = self.sim.game_mode();
                     let _ = self.sim.drain_sound_events();
                     let _ = self.sim.drain_break_chips();
                     self.timestep.reset();
                     self.paused_alpha = 0.0;
                     self.mouse_delta = (0.0, 0.0);
                     self.ui_state
-                        .notify(format!("Loaded world: {}", self.sim.world_meta.name));
+                        .notify(format!("Loaded {}", self.sim.world_meta.name));
                 }
-                UiAction::CreateWorld { name, seed } => {
+                UiAction::CreateWorld {
+                    name,
+                    seed,
+                    game_mode,
+                } => {
                     self.audio.play_ui_click();
-                    match create_world(&self.paths.worlds_dir, &name, seed) {
+                    match create_world_with_mode(&self.paths.worlds_dir, &name, seed, game_mode) {
                         Ok(meta) => {
                             if let Some(r) = &mut self.renderer {
                                 r.clear_chunks();
                             }
                             self.settings.last_world_id = Some(meta.id.clone());
+                            self.settings.preferred_game_mode = game_mode;
                             let _ = self.settings.save(&self.paths.settings_file);
                             self.sim.switch_world(meta);
+                            self.sync_inventory_survival();
+                            self.ui_state.new_world_game_mode = self.sim.game_mode();
                             let _ = self.sim.drain_sound_events();
                             let _ = self.sim.drain_break_chips();
                             self.timestep.reset();
                             self.paused_alpha = 0.0;
                             self.mouse_delta = (0.0, 0.0);
                             self.ui_state
-                                .notify(format!("Created world: {}", self.sim.world_meta.name));
+                                .notify(format!("Created {}", self.sim.world_meta.name));
                         }
                         Err(e) => self.ui_state.notify(format!("Create failed: {e}")),
                     }
@@ -587,6 +830,17 @@ impl TesseraApp {
                     self.sync_renderer_quality();
                     let _ = self.settings.save(&self.paths.settings_file);
                 }
+                UiAction::SkinLiveRgbaChanged => {
+                    if let Some(r) = &mut self.renderer {
+                        r.update_player_skin_rgba(64, 64, &self.skin_studio.canvas_rgba);
+                    }
+                }
+                UiAction::SkinConfigChanged => {
+                    if !self.skin_studio.has_custom_paint {
+                        self.sync_player_skin();
+                    }
+                    let _ = self.settings.save(&self.paths.settings_file);
+                }
                 UiAction::ChatSubmitted(line) => {
                     let changed = execute_chat_line(
                         &line,
@@ -595,6 +849,14 @@ impl TesseraApp {
                         &mut self.settings,
                         self.world_elapsed,
                     );
+                    if let Some(is_freeplay) = self.chat.pending_gamemode_freeplay.take() {
+                        let mode = if is_freeplay {
+                            GameMode::Freeplay
+                        } else {
+                            GameMode::Story
+                        };
+                        self.apply_game_mode(mode, true);
+                    }
                     if changed {
                         self.sync_audio_volumes();
                         self.sim.set_render_distance(self.settings.render_distance);
@@ -617,6 +879,8 @@ impl TesseraApp {
                 UiAction::SelectHotbarSlot(slot) => {
                     let clamped = slot.min(HOTBAR_SIZE - 1);
                     self.sim.selected_slot = clamped;
+                    self.equip_dip = 1.0;
+                    self.ui_state.bump_hotbar_label();
                     self.audio.play_hotbar_tick();
                 }
                 UiAction::UiClick => {
@@ -652,7 +916,13 @@ impl TesseraApp {
         // and `timestep.advance(...)` when `ScreenState::Playing`! When `Paused`, everything in
         // the 3D world freezes 100% motionless with zero mid-air interpolation tremor.
         let alpha = if is_playing {
-            self.world_elapsed += clamped_dt;
+            let world_dt = if self.trigger_break_active {
+                clamped_dt.max(0.040)
+            } else {
+                clamped_dt
+            };
+            self.world_elapsed += world_dt;
+            self.equip_dip = (self.equip_dip - clamped_dt * 6.5).max(0.0);
             self.chat.tick(clamped_dt);
 
             if self.settings.day_cycle_enabled && self.auto_capture_path.is_none() {
@@ -701,6 +971,9 @@ impl TesseraApp {
             let jump_edge = &mut self.jump_just_pressed;
             let fly_edge = &mut self.fly_toggle_just_pressed;
             let sim_alpha = self.timestep.advance(frame_dt, |dt| {
+                let is_freeplay = sim.game_mode().is_freeplay();
+                let player_pos = sim.player().pos;
+                let water_current = sim.voxel_world.sample_water_current(player_pos);
                 let move_input = if allow_input {
                     let mi = MoveInput {
                         forward: forward_axis,
@@ -712,12 +985,20 @@ impl TesseraApp {
                         fly_up: jump_held,
                         fly_down: sneak,
                         toggle_fly: *fly_edge,
+                        allow_fly: is_freeplay,
+                        double_tap_fly: is_freeplay,
+                        water_current,
                     };
                     *jump_edge = false;
                     *fly_edge = false;
                     mi
                 } else {
-                    MoveInput::default()
+                    MoveInput {
+                        allow_fly: is_freeplay,
+                        double_tap_fly: false,
+                        water_current,
+                        ..Default::default()
+                    }
                 };
                 sim.tick(move_input, dt, true);
             });
@@ -731,23 +1012,36 @@ impl TesseraApp {
             }
             self.metrics.sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;
 
-            // Smooth hold-Right-Click auto-place (~0.18 s) and hold-Left-Click repeat break (~0.24 s)
+            // CLI showcase trigger: force instant shatter 5 frames before auto-capture (frame 19)
+            if self.trigger_break_pending && self.rendered_frames == 19 {
+                self.trigger_break_pending = false;
+                self.trigger_break_active = true;
+                if self.sim.break_aimed_block() {
+                    self.sim.player_mut().trigger_arm_swing();
+                }
+            }
+
+            // Smooth hold-Right-Click auto-place (~0.18 s) and Left-Click mining / breaking
             if allow_input && self.cursor_locked {
                 if self.rmb_held {
                     self.rmb_repeat_timer -= clamped_dt;
                     if self.rmb_repeat_timer <= 0.0 {
                         self.rmb_repeat_timer = RMB_PLACE_REPEAT_SECS;
                         let block = self.selected_block();
-                        if self.sim.place_block_at_aim(block) {
+                        if !block.is_air() && self.sim.place_block_at_aim(block) {
+                            self.sync_inventory_survival();
                             self.sim.player_mut().trigger_arm_swing();
                         }
                     }
                 }
                 if self.lmb_held {
-                    self.lmb_repeat_timer -= clamped_dt;
-                    if self.lmb_repeat_timer <= 0.0 {
-                        self.lmb_repeat_timer = LMB_BREAK_REPEAT_SECS;
-                        if self.sim.break_aimed_block() {
+                    if self.sim.step_mining(clamped_dt) {
+                        self.sim.player_mut().trigger_arm_swing();
+                        self.lmb_repeat_timer = LMB_MINE_SWING_SECS;
+                    } else if self.sim.mining_progress() > 0.01 {
+                        self.lmb_repeat_timer -= clamped_dt;
+                        if self.lmb_repeat_timer <= 0.0 {
+                            self.lmb_repeat_timer = LMB_MINE_SWING_SECS;
                             self.sim.player_mut().trigger_arm_swing();
                         }
                     }
@@ -756,6 +1050,17 @@ impl TesseraApp {
                 self.clear_mouse_buttons();
             }
 
+            // CLI deterministic mining-progress preview (applied after clear_mouse_buttons so auto-capture preserves the ring!)
+            if let Some(preview) = self.mining_preview {
+                self.sim.set_mining_progress_preview(preview);
+                let swing_frame = if self.auto_capture_path.is_some() { 21 } else { 1 };
+                if !self.mining_preview_swung && self.rendered_frames >= swing_frame {
+                    self.mining_preview_swung = true;
+                    self.sim.player_mut().trigger_arm_swing();
+                }
+            }
+
+            self.sync_inventory_survival();
             self.dispatch_sim_events();
             sim_alpha
         } else {
@@ -831,6 +1136,8 @@ impl TesseraApp {
                 &mut self.ui_state,
                 &mut self.chat,
                 &mut self.inventory,
+                &mut self.skin_studio,
+                &mut self.block_icons,
                 &self.brand,
                 &mut self.settings,
                 &self.sim,
@@ -862,6 +1169,16 @@ impl TesseraApp {
 
         // Menu/Intro scenic showcase orbits gently on `real_elapsed`;
         // Playing AND Paused strictly use `self.world_elapsed` (100% frozen while Paused!).
+        let skin_turntable_open = self.ui_state.is_skin_studio_open();
+        if skin_turntable_open {
+            if self.skin_studio.auto_spin && !self.turntable_dragging {
+                self.skin_studio.turntable_yaw = (self.skin_studio.turntable_yaw
+                    + clamped_dt * 0.55)
+                    .rem_euclid(std::f32::consts::TAU);
+            }
+        } else {
+            self.turntable_dragging = false;
+        }
         let render_elapsed = if matches!(
             self.ui_state.screen,
             ScreenState::MainMenu | ScreenState::DevandIntro
@@ -877,13 +1194,65 @@ impl TesseraApp {
             let mut extra_lights: Vec<EmitterLight> = Vec::with_capacity(2);
 
             let (camera, shadow_focus, wireframe_selection, avatar, fp_held_item) =
-                if matches!(
+                if skin_turntable_open {
+                    // Main-Menu-only Live 3D Turntable Showcase on the sunlit south clearing trail,
+                    // with the Mossy Archway Pavilion & birch grove framing the backdrop.
+                    let feet_pos = Vec3::new(-0.35, FLAT_SURFACE_Y as f32, 8.2);
+                    let look_dir_xz = Vec3::new(-0.18, 0.0, -0.984);
+                    let (cam, base_facing_yaw) = build_skin_turntable_camera(
+                        feet_pos,
+                        look_dir_xz,
+                        aspect,
+                        self.skin_studio.camera_mode,
+                    );
+                    let yaw = base_facing_yaw + self.skin_studio.turntable_yaw;
+                    let preview_held = match self.skin_studio.held_preview {
+                        TurntableHeldPreview::None => BlockId::AIR,
+                        TurntableHeldPreview::Lantern => BlockId::AMBER_LANTERN,
+                        TurntableHeldPreview::Grass => BlockId::GRASS,
+                    };
+                    if preview_held == BlockId::AMBER_LANTERN {
+                        extra_lights.push(EmitterLight {
+                            world_pos: feet_pos + Vec3::new(0.28, 1.02, 0.32),
+                            color: Vec3::new(1.0, 0.58, 0.20),
+                            radius: 10.5,
+                        });
+                    }
+                    let avatar = Some(AvatarRenderState {
+                        feet_pos,
+                        body_yaw: yaw,
+                        head_yaw: yaw,
+                        head_pitch: 0.0,
+                        gait_phase: 0.0,
+                        gait_blend: 0.0,
+                        air_blend: 0.0,
+                        vel_y: 0.0,
+                        sneaking: false,
+                        sprinting: false,
+                        flying: false,
+                        in_water: false,
+                        swim_phase: 0.0,
+                        landing_squash: 0.0,
+                        swing_progress: 0.0,
+                        elapsed_secs: real_elapsed,
+                        held_block: preview_held,
+                        skin: self.settings.player_skin.clone(),
+                    });
+                    (cam, feet_pos, None, avatar, None)
+                } else if matches!(
                     self.ui_state.screen,
                     ScreenState::MainMenu | ScreenState::DevandIntro
                 ) {
-                    let angle = render_elapsed * 0.11;
-                    let target = Vec3::new(0.0, 18.8, -2.5);
-                    let eye = target + Vec3::new(angle.cos() * 23.0, 7.6, angle.sin() * 23.0);
+                    // Tree-free, wall-free panoramic sway in the open south clearing (>5.2 m clear of
+                    // every tree & structure for all t), framing the pavilion, composite showcase,
+                    // crystal pond, and birch grove cleanly beside the 500 px left sidebar.
+                    let sway = (render_elapsed * 0.14).sin();
+                    let target = Vec3::new(-1.5, 18.0, 2.0);
+                    let eye = Vec3::new(
+                        2.2 + sway * 2.2,
+                        22.8 + (render_elapsed * 0.18).cos() * 0.5,
+                        14.2 - sway.abs() * 0.6,
+                    );
                     let view = Mat4::look_at_rh(eye, target, Vec3::Y);
                     let mut proj = Mat4::perspective_rh(60.0f32.to_radians(), aspect, 0.1, 1200.0);
                     proj.y_axis.y *= -1.0;
@@ -931,6 +1300,10 @@ impl TesseraApp {
                     }
 
                     let (avatar, fp_item) = if player.camera_mode != CameraMode::FirstPerson {
+                        let swim_phase = player.prev_swim_phase
+                            + (player.swim_phase - player.prev_swim_phase) * alpha;
+                        let landing_squash = player.prev_landing_squash
+                            + (player.landing_squash - player.prev_landing_squash) * alpha;
                         (
                             Some(AvatarRenderState {
                                 feet_pos: interp_pos,
@@ -944,12 +1317,18 @@ impl TesseraApp {
                                 sneaking: player.sneaking,
                                 sprinting: player.sprinting,
                                 flying: player.flying,
+                                in_water: player.in_water,
+                                swim_phase,
+                                landing_squash,
                                 swing_progress: player.swing_progress,
                                 elapsed_secs: render_elapsed,
                                 held_block,
+                                skin: self.settings.player_skin.clone(),
                             }),
                             None,
                         )
+                    } else if self.ui_state.hide_hud {
+                        (None, None)
                     } else {
                         (
                             None,
@@ -960,13 +1339,16 @@ impl TesseraApp {
                                 gait_phase: player.gait_phase,
                                 gait_blend: player.gait_blend,
                                 swing_progress: player.swing_progress,
+                                equip_dip: self.equip_dip,
                                 elapsed_secs: render_elapsed,
+                                skin: self.settings.player_skin.clone(),
                             }),
                         )
                     };
 
                     let sel = if self.ui_state.screen == ScreenState::Playing
                         && !self.inventory.open
+                        && !self.ui_state.hide_hud
                     {
                         self.sim
                             .aimed_hit
@@ -991,6 +1373,8 @@ impl TesseraApp {
                 ScreenState::MainMenu | ScreenState::DevandIntro
             ) {
                 1.0
+            } else if skin_turntable_open {
+                self.sim.player_sky_light().max(0.75)
             } else {
                 self.sim.player_sky_light()
             };
@@ -1007,6 +1391,15 @@ impl TesseraApp {
                 .update_listener(camera.eye, camera.forward, listener_right);
             self.audio
                 .set_underwater(camera_underwater && self.ui_state.screen == ScreenState::Playing);
+            let (env_sky, env_alt) = if matches!(
+                self.ui_state.screen,
+                ScreenState::MainMenu | ScreenState::DevandIntro
+            ) {
+                (1.0, 22.0)
+            } else {
+                (player_sky_light, camera.eye.y)
+            };
+            self.audio.set_environment(env_sky, env_alt);
 
             let scene_input = RenderSceneInput {
                 camera,
@@ -1112,8 +1505,13 @@ impl ApplicationHandler for TesseraApp {
             self.settings.cloud_quality.as_tier_u32(),
             self.settings.bloom_enabled,
         );
+        if self.skin_studio.has_custom_paint {
+            renderer.update_player_skin_rgba(64, 64, &self.skin_studio.canvas_rgba);
+        } else {
+            renderer.update_player_skin(&self.settings.player_skin);
+        }
 
-        configure_devand_egui_style(&self.egui_ctx);
+        ui_theme::install_tessera_theme(&self.egui_ctx);
         let egui_winit = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -1128,7 +1526,10 @@ impl ApplicationHandler for TesseraApp {
         self.egui_winit = Some(egui_winit);
         self.last_frame = Instant::now();
 
-        if self.ui_state.screen == ScreenState::Playing && self.auto_capture_path.is_none() {
+        if self.ui_state.screen == ScreenState::Playing
+            && !self.inventory.open
+            && self.auto_capture_path.is_none()
+        {
             self.set_cursor_locked(true);
         }
     }
@@ -1171,6 +1572,7 @@ impl ApplicationHandler for TesseraApp {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.turntable_dragging = false;
                 self.clear_mouse_buttons();
                 if self.ui_state.screen == ScreenState::Playing {
                     self.enter_pause();
@@ -1178,6 +1580,23 @@ impl ApplicationHandler for TesseraApp {
                     self.keys_down.clear();
                     self.mouse_delta = (0.0, 0.0);
                 }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let x = position.x as f32;
+                if self.turntable_dragging && self.ui_state.is_skin_studio_open() {
+                    if let Some(prev_x) = self.last_cursor_x {
+                        let scale = self
+                            .window
+                            .as_ref()
+                            .map(|w| w.scale_factor().max(1.0) as f32)
+                            .unwrap_or(1.0);
+                        let dx = (x - prev_x) / scale;
+                        self.skin_studio.turntable_yaw = (self.skin_studio.turntable_yaw
+                            + dx * 0.012)
+                            .rem_euclid(std::f32::consts::TAU);
+                    }
+                }
+                self.last_cursor_x = Some(x);
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 let PhysicalKey::Code(code) = key_ev.physical_key else {
@@ -1244,10 +1663,13 @@ impl ApplicationHandler for TesseraApp {
                                 } else {
                                     self.resume_from_pause();
                                 }
-                            } else if code == KeyCode::F2 {
-                                self.queue_screenshot();
-                            } else if self.matches_action(ControlAction::ToggleFullscreen, code) {
-                                self.toggle_fullscreen();
+                            } else if !self.egui_ctx.wants_keyboard_input() {
+                                if code == KeyCode::F2 {
+                                    self.queue_screenshot();
+                                } else if self.matches_action(ControlAction::ToggleFullscreen, code)
+                                {
+                                    self.toggle_fullscreen();
+                                }
                             }
                         }
                         return;
@@ -1321,6 +1743,11 @@ impl ApplicationHandler for TesseraApp {
                             self.ui_state.hide_hud = !self.ui_state.hide_hud;
                         } else if self.matches_action(ControlAction::CycleCamera, code)
                             || code == KeyCode::F5
+                            || (code == KeyCode::KeyV
+                                && !self.is_key_bound_to_other_action(
+                                    KeyCode::KeyV,
+                                    ControlAction::CycleCamera,
+                                ))
                         {
                             let mode = self.sim.cycle_camera();
                             self.ui_state.notify(format!("Camera: {}", mode.label()));
@@ -1350,6 +1777,8 @@ impl ApplicationHandler for TesseraApp {
                             if let Some(slot) = new_slot {
                                 if self.sim.selected_slot != slot {
                                     self.sim.selected_slot = slot;
+                                    self.equip_dip = 1.0;
+                                    self.ui_state.bump_hotbar_label();
                                     self.audio.play_hotbar_tick();
                                 }
                             }
@@ -1369,6 +1798,8 @@ impl ApplicationHandler for TesseraApp {
                         MouseButton::Left => {
                             self.lmb_held = false;
                             self.lmb_repeat_timer = 0.0;
+                            self.sim.cancel_mining();
+                            self.turntable_dragging = false;
                         }
                         _ => {}
                     }
@@ -1378,6 +1809,15 @@ impl ApplicationHandler for TesseraApp {
                     && state == ElementState::Pressed
                 {
                     self.finish_intro();
+                    return;
+                }
+                if self.ui_state.is_skin_studio_open()
+                    && !consumed_by_ui
+                    && state == ElementState::Pressed
+                    && button == MouseButton::Left
+                {
+                    self.turntable_dragging = true;
+                    self.skin_studio.auto_spin = false;
                     return;
                 }
                 if self.ui_state.screen == ScreenState::Playing
@@ -1393,9 +1833,10 @@ impl ApplicationHandler for TesseraApp {
                     match button {
                         MouseButton::Left => {
                             self.lmb_held = true;
-                            self.lmb_repeat_timer = LMB_BREAK_REPEAT_SECS;
+                            self.lmb_repeat_timer = LMB_MINE_SWING_SECS;
                             self.sim.player_mut().trigger_arm_swing();
-                            if self.sim.break_aimed_block() {
+                            if self.sim.step_mining(0.016) {
+                                self.sync_inventory_survival();
                                 self.dispatch_sim_events();
                             }
                         }
@@ -1403,9 +1844,12 @@ impl ApplicationHandler for TesseraApp {
                             self.rmb_held = true;
                             self.rmb_repeat_timer = RMB_PLACE_REPEAT_SECS;
                             let block = self.selected_block();
-                            self.sim.player_mut().trigger_arm_swing();
-                            if self.sim.place_block_at_aim(block) {
-                                self.dispatch_sim_events();
+                            if !block.is_air() {
+                                self.sim.player_mut().trigger_arm_swing();
+                                if self.sim.place_block_at_aim(block) {
+                                    self.sync_inventory_survival();
+                                    self.dispatch_sim_events();
+                                }
                             }
                         }
                         _ => {}
@@ -1442,6 +1886,8 @@ impl ApplicationHandler for TesseraApp {
                     let count = HOTBAR_SIZE as i32;
                     self.sim.selected_slot =
                         (self.sim.selected_slot as i32 - steps).rem_euclid(count) as usize;
+                    self.equip_dip = 1.0;
+                    self.ui_state.bump_hotbar_label();
                     self.audio.play_hotbar_tick();
                 }
             }
@@ -1557,6 +2003,61 @@ mod tests {
             assert_eq!(
                 cam.view_proj.to_cols_array(),
                 first_cam.view_proj.to_cols_array()
+            );
+        }
+    }
+
+    #[test]
+    fn skin_turntable_camera_frames_explorer_cleanly_in_right_showcase_pane() {
+        let feet = Vec3::new(-0.35, FLAT_SURFACE_Y as f32, 8.2);
+        let (cam, base_yaw) = build_skin_turntable_camera(
+            feet,
+            Vec3::new(-0.18, 0.0, -0.984),
+            16.0 / 9.0,
+            TurntableCameraMode::FullBody,
+        );
+        // Facing vector `(cos(base_yaw), 0, sin(base_yaw))` must point directly toward camera eye!
+        let facing = Vec3::new(base_yaw.cos(), 0.0, base_yaw.sin());
+        let to_eye_xz = Vec3::new(cam.eye.x - feet.x, 0.0, cam.eye.z - feet.z).normalize();
+        assert!(
+            facing.dot(to_eye_xz) > 0.999,
+            "Explorer should face straight toward turntable camera"
+        );
+        // Boots, torso, and crown must all sit cleanly in the unobstructed right showcase pane.
+        for (label, y_off) in [("boots", 0.0), ("chest", 0.94), ("crown", 1.82)] {
+            let p = feet + Vec3::Y * y_off;
+            let clip = cam.view_proj * p.extend(1.0);
+            assert!(clip.w > 0.0, "{label} must be in front of camera");
+            let ndc = clip.truncate() / clip.w;
+            assert!(
+                ndc.x > 0.18 && ndc.x < 0.54,
+                "{label} expected in right showcase pane (0.18..0.54), got ndc.x={:.3}",
+                ndc.x
+            );
+            assert!(
+                ndc.y > -0.90 && ndc.y < 0.90,
+                "{label} expected cleanly inside vertical frame, got ndc.y={:.3}",
+                ndc.y
+            );
+        }
+
+        // HeadCloseUp mode must frame the Explorer's face & crown tightly in the right pane!
+        let (head_cam, _) = build_skin_turntable_camera(
+            feet,
+            Vec3::new(-0.18, 0.0, -0.984),
+            16.0 / 9.0,
+            TurntableCameraMode::HeadCloseUp,
+        );
+        for (label, y_off) in [("chin", 1.28), ("eyes", 1.50), ("crown", 1.78)] {
+            let p = feet + Vec3::Y * y_off;
+            let clip = head_cam.view_proj * p.extend(1.0);
+            assert!(clip.w > 0.0);
+            let ndc = clip.truncate() / clip.w;
+            assert!(
+                ndc.x > 0.18 && ndc.x < 0.54 && ndc.y > -0.90 && ndc.y < 0.90,
+                "HeadCloseUp {label} out of showcase pane: ndc=({:.3}, {:.3})",
+                ndc.x,
+                ndc.y
             );
         }
     }

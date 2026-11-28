@@ -8,8 +8,8 @@ pub mod synth;
 
 pub use material::SoundMaterial;
 pub use mixer::{
-    AudioMixer, ListenerState, MAX_AUDIBLE_DISTANCE, MAX_VOICES, OPEN_CUTOFF_HZ,
-    UNDERWATER_CUTOFF_HZ,
+    AudioMixer, ListenerState, DEFAULT_ALTITUDE, DEFAULT_SKY_LIGHT, HIGH_ALTITUDE_START_M,
+    MAX_AUDIBLE_DISTANCE, MAX_VOICES, OPEN_CUTOFF_HZ, UNDERWATER_CUTOFF_HZ,
 };
 pub use synth::{SoundBank, SoundClip, SoundId, VARIANTS_PER_SOUND};
 
@@ -86,6 +86,8 @@ struct SharedState {
     muted: AtomicBool,
     master_vol_bits: AtomicU32,
     sfx_vol_bits: AtomicU32,
+    env_sky_light_bits: AtomicU32,
+    env_altitude_bits: AtomicU32,
     listener_pos: [AtomicU32; 3],
     listener_fwd: [AtomicU32; 3],
     listener_right: [AtomicU32; 3],
@@ -101,6 +103,8 @@ impl SharedState {
             muted: AtomicBool::new(false),
             master_vol_bits: AtomicU32::new(0.80_f32.to_bits()),
             sfx_vol_bits: AtomicU32::new(0.85_f32.to_bits()),
+            env_sky_light_bits: AtomicU32::new(DEFAULT_SKY_LIGHT.to_bits()),
+            env_altitude_bits: AtomicU32::new(DEFAULT_ALTITUDE.to_bits()),
             listener_pos: [
                 AtomicU32::new(0.0_f32.to_bits()),
                 AtomicU32::new(0.0_f32.to_bits()),
@@ -131,6 +135,10 @@ impl SharedState {
     fn sync_into_mixer(&self, mixer: &mut AudioMixer, last_listener_seq: &mut u64) {
         mixer.set_paused(self.paused.load(Ordering::Relaxed));
         mixer.set_underwater(self.underwater.load(Ordering::Relaxed));
+        mixer.set_environment(
+            f32::from_bits(self.env_sky_light_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.env_altitude_bits.load(Ordering::Relaxed)),
+        );
         mixer.set_volumes(
             f32::from_bits(self.master_vol_bits.load(Ordering::Relaxed)),
             f32::from_bits(self.sfx_vol_bits.load(Ordering::Relaxed)),
@@ -366,6 +374,34 @@ impl AudioEngine {
     #[inline]
     pub fn is_underwater(&self) -> bool {
         self.shared.underwater.load(Ordering::Relaxed)
+    }
+
+    /// Updates living procedural environment ambience (`sky_light` in `0.0..=1.0`,
+    /// `altitude` in meters; defaults `1.0`, `16.0`).
+    ///
+    /// - Outdoors (`sky_light > 0.3`, low altitude): gentle warm woodland leaf breeze
+    /// - High altitude (`altitude > 85 m`): airy cloud-layer wind rush swelling with height
+    /// - Deep underground cave (`sky_light < 0.1`): fades breeze down to hushed stillness
+    /// - Underwater / paused: smoothly crossfaded or silenced cleanly with zero clicks
+    pub fn set_environment(&self, sky_light: f32, altitude: f32) {
+        if sky_light.is_finite() {
+            self.shared
+                .env_sky_light_bits
+                .store(sky_light.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+        if altitude.is_finite() {
+            self.shared
+                .env_altitude_bits
+                .store(altitude.clamp(-1024.0, 4096.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn environment(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.shared.env_sky_light_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.shared.env_altitude_bits.load(Ordering::Relaxed)),
+        )
     }
 
     /// Updates master gain, SFX gain, and mute state smoothly with zero zipper clicks.
@@ -1067,8 +1103,145 @@ mod tests {
     fn default_os_audio_engine_initializes_gracefully_without_panic() {
         let engine = AudioEngine::new();
         assert!(engine.sample_rate() >= 8_000);
+        assert_eq!(engine.environment(), (DEFAULT_SKY_LIGHT, DEFAULT_ALTITUDE));
+        engine.set_environment(0.0, -287.0);
+        assert_eq!(engine.environment(), (0.0, -287.0));
+        engine.set_environment(1.0, 180.0);
+        assert_eq!(engine.environment(), (1.0, 180.0));
         engine.set_volumes(0.0, 0.0, true);
         engine.set_paused(true);
         engine.set_underwater(false);
+    }
+
+    #[test]
+    fn living_environment_ambience_adapts_smoothly_and_silences_on_pause() {
+        let sr = 48_000_u32;
+        let mut mixer = AudioMixer::new(sr);
+        mixer.set_volumes(1.0, 1.0, false);
+
+        let measure_rms_and_smoothness = |m: &mut AudioMixer, settle_frames: usize, measure_frames: usize| -> (f32, f32, f32) {
+            let mut settle = vec![0.0_f32; settle_frames * 2];
+            m.render_interleaved_stereo(&mut settle);
+            assert!(settle.iter().all(|s| s.is_finite()));
+
+            let mut max_step = 0.0_f32;
+            for i in 2..settle.len() {
+                let d = (settle[i] - settle[i - 2]).abs();
+                if d > max_step {
+                    max_step = d;
+                }
+            }
+
+            let mut buf = vec![0.0_f32; measure_frames * 2];
+            m.render_interleaved_stereo(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite()));
+            let peak = buf.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+            assert!(peak <= 1.0);
+            let rms = (buf.iter().map(|&s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
+            (rms, peak, max_step)
+        };
+
+        // 1) Outdoors woodland (sky_light = 1.0, altitude = 16 m): calm gentle leaf breeze
+        mixer.set_environment(1.0, 16.0);
+        let (woodland_rms, woodland_peak, woodland_step) =
+            measure_rms_and_smoothness(&mut mixer, 8_192, 16_384);
+        assert!(
+            woodland_rms > 0.002 && woodland_rms < 0.04,
+            "Woodland breeze should be subtle & calming, rms={:.5}",
+            woodland_rms
+        );
+        assert!(woodland_peak < 0.12 && woodland_step < 0.05);
+
+        // 2) Deep underground cave (sky_light = 0.0, altitude = -287 m): fades to hushed stillness
+        mixer.set_environment(0.0, -287.0);
+        let (cave_rms, cave_peak, cave_step) =
+            measure_rms_and_smoothness(&mut mixer, 48_000, 16_384);
+        assert!(
+            cave_rms < woodland_rms * 0.35,
+            "Deep cave should hush outdoor breeze (woodland_rms={:.5}, cave_rms={:.5})",
+            woodland_rms,
+            cave_rms
+        );
+        assert!(cave_peak < 0.02 && cave_step < 0.05);
+
+        // 3) High altitude soaring (sky_light = 1.0, altitude = 210 m): airy wind rush swells smoothly
+        mixer.set_environment(1.0, 210.0);
+        let (high_rms, high_peak, high_step) =
+            measure_rms_and_smoothness(&mut mixer, 48_000, 16_384);
+        assert!(
+            high_rms > woodland_rms * 2.2,
+            "High altitude (>85m) should swell above ground breeze (woodland={:.5}, high={:.5})",
+            woodland_rms,
+            high_rms
+        );
+        assert!(high_peak <= 0.45 && high_step < 0.06);
+
+        // 4) Underwater crossfade while at high altitude still produces warm muffled hydro-ambience
+        mixer.set_underwater(true);
+        let (uw_rms, uw_peak, uw_step) = measure_rms_and_smoothness(&mut mixer, 24_000, 8_192);
+        assert!(uw_rms > 0.003 && uw_peak < 0.30 && uw_step < 0.06);
+        mixer.set_underwater(false);
+
+        // 5) True pause silences ALL ambience (even high-altitude wind!) to exact 0.0
+        mixer.set_paused(true);
+        let mut ramp = vec![0.0_f32; 256 * 2];
+        mixer.render_interleaved_stereo(&mut ramp);
+        let mut paused_buf = vec![0.0_f32; 4096 * 2];
+        mixer.render_interleaved_stereo(&mut paused_buf);
+        assert_eq!(
+            paused_buf.iter().fold(0.0_f32, |a, &s| a.max(s.abs())),
+            0.0,
+            "Paused mixer must silence all environment ambience completely"
+        );
+    }
+
+    #[test]
+    fn foley_has_four_distinct_variants_and_subtle_footstep_stereo_cadence() {
+        assert_eq!(VARIANTS_PER_SOUND, 4);
+        let bank = SoundBank::synthesize(48_000);
+        for id in [
+            SoundId::Footstep(SoundMaterial::Grass),
+            SoundId::Footstep(SoundMaterial::Water),
+            SoundId::SwimStroke,
+        ] {
+            let v0 = bank.get(id, 0);
+            let v3 = bank.get(id, 3);
+            let diff: f32 = v0
+                .samples
+                .iter()
+                .zip(v3.samples.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum();
+            assert!(diff > 1.0, "Variants 0 and 3 of {:?} must be organically distinct", id);
+        }
+
+        // Two consecutive footsteps at listener origin should alternate subtle stereo micro-pan
+        let mut mixer = AudioMixer::new(48_000);
+        mixer.set_volumes(1.0, 1.0, false);
+        mixer.set_environment(0.0, -100.0); // hush outdoor breeze so step balance is crystal clear
+        let mut settle = vec![0.0_f32; 48_000 * 2];
+        mixer.render_interleaved_stereo(&mut settle);
+
+        let measure_step_bias = |m: &mut AudioMixer| -> f32 {
+            m.trigger_at(SoundId::Footstep(SoundMaterial::Wood), Vec3::ZERO, 0.8, 0.0);
+            let mut buf = vec![0.0_f32; 4096 * 2];
+            m.render_interleaved_stereo(&mut buf);
+            let el: f32 = buf.iter().step_by(2).map(|&s| s * s).sum();
+            let er: f32 = buf.iter().skip(1).step_by(2).map(|&s| s * s).sum();
+            (er - el) / (er + el).max(1e-9)
+        };
+
+        let bias_1 = measure_step_bias(&mut mixer);
+        let bias_2 = measure_step_bias(&mut mixer);
+        assert!(
+            bias_1 * bias_2 < 0.0,
+            "Consecutive footsteps should alternate subtle L/R stereo micro-cadence (b1={:.4}, b2={:.4})",
+            bias_1,
+            bias_2
+        );
+        assert!(
+            bias_1.abs() < 0.30 && bias_2.abs() < 0.30,
+            "Footstep stereo micro-pan should stay subtle & natural"
+        );
     }
 }

@@ -1,11 +1,163 @@
 # Changelog — Tessera
 
 Historial oficial de cambios de **Tessera** y **Devand Engine** (`devand.net`).  
-Para explorar esta bitácora de forma visual con filtros por categoría y búsqueda en vivo, abre [`docs/changelog.html`](docs/changelog.html) en tu navegador o accede desde la pestaña **Changelog** del Tessera Launcher.
+Consulta las notas desde **Novedades** en Tessera Launcher o abre el [historial web](docs/changelog.html) para filtrar por categoría.
 
 ---
 
-## [v0.4.1-alpha] — 2026-11-28 *(En integración actual · macOS Apple Silicon M1 & CI)*
+## [v0.9.2-alpha] — 2026-11-28 *(En integración actual · Propiedades y Dureza de Bloques por Datos, Micro-Fragmentos 4×4×4, Colisiones Estrictas y Agua Legible)*
+
+> **Enfoque de la versión:** Propiedades físicas y dureza por datos en los 26 bloques (`MaterialClass` / `BlockDef`), micro-fragmentos `4×4×4` de `5.0–7.8 cm` (y fragmentación por celda real en compuestos), colisiones estrictas anti-solapamiento con bloqueo de *uncrouch* bajo losas, agua claramente visible en ángulos picados (`alpha 0.48..=0.92`) y `ADR-0010`.
+
+### Propiedades y Dureza de Bloques por Datos
+- **Catálogo físico unificado (`devand_voxel::block::MaterialClass` y `BlockDef`)**: añadidos en los 26 bloques de `BLOCK_DEFS` los campos `material` (`Air`, `Turf`, `Soil`, `Wood`, `Stone`, `Masonry`, `Foliage`, `Flora`, `Lantern`, `Fluid`), `hardness_secs`, `density`, `friction`, `restitution`, `shatter_res`, `breakable` y `replaceable`.
+- **Tiempos de ruptura diferenciados y feedback visual (`ui.rs`)**: dureza real en `Story` (`1.0×`, desde flora `0.06 s–0.12 s` y tierra `0.34 s` hasta piedra `1.12 s`, pilar `1.24 s` y poste de linterna `1.30 s`) y ritmo ágil en `Freeplay` (`0.32×`), con anillo minimalista de progreso en retícula para ambos modos y lectura `[Material · Xs]` en el panel `F3`.
+
+### Micro-Fragmentos `4×4×4` & Descomposición de Compuestos
+- **Grilla `4×4×4 = 64` micro-vóxeles y buffer ampliado (`devand_render::chips::BreakChipSystem`)**: `MAX_ACTIVE_CHIPS` ampliado de `512` a `1536`; los bloques `1 m` se fragmentan en 64 micro-vóxeles de `5.0–7.8 cm` (`half_size = 0.025..0.039 m`, `uv_span = 0.25`) con textura exacta por cara y sub-tile `32×32`.
+- **Fragmentación real por celda en `SubVoxelGrid` y física por material**: los bloques esculpidos se descomponen desde sus celdas ocupadas respetando material y emisión por celda (p. ej. `LANTERN_POST` lanza fragmentos de piedra, madera y ámbar brillante), con rebote según `restitution` de cada material y gravedad aligerada (`0.72×`) en follaje.
+
+### Colisiones Estrictas & Anti-Solapamiento
+- **Bloqueo anti-solapamiento en compuestos y micro-vóxeles (`devand_physics`, `tessera_sim`)**: corregido el bug que permitía colocar compuestos esculpidos (`CARVED_PILLAR`, `LANTERN_POST`, `STONE_SLAB`, `TIMBER_BEAM`, `MOSSY_PLINTH`, `BRANCH_CLUSTER`) y micro-vóxeles sobre el cuerpo del jugador mediante `BlockId::collect_world_colliders` + `PlayerController::can_place_colliders` con margen de piel de `2 mm` (`would_aabbs_overlap_entity`).
+- **Reglas de reemplazo, *uncrouch* y fricción por material**: protección contra sobrescritura de bloques no reemplazables (permitiendo reemplazar `WATER`), chequeo contra troncos de árboles, bloqueo de levantarse (`uncrouch`) bajo losas de `1.50 m`, `resolve_penetration` y fricción superficial según el material pisado.
+
+### Visibilidad del Agua & `ADR-0010`
+- **Agua legible desde ángulos picados (`devand_voxel::mesher`, `shaders/water.slang`)**: emisión de caras laterales e inferiores de agua adyacente a aire/sub-vóxeles (`y_top = 0.86` o `1.0`), desplazamiento Gerstner acotado a caras superiores, doble contraste normal capilar + atlas `WATER`, pigmentos turquesa-cerúleo (`shallowBedDay`/`deepColDay`), Fresnel `0.11 + 0.89*(1-ndotv)^3.8` y rango `alpha` `0.48..=0.92` preservando claridad subacuática.
+- **Nuevo `ADR-0010`**: añadido `docs/adr/0010-propiedades-dureza-de-bloques-micro-fragmentos-colisiones-y-agua.md` (enlazado en `docs/adr/README.md`).
+
+---
+
+## [v0.9.1-alpha] — 2026-11-28 *(Integrada · Rediseño Anatómico de Personaje 3D, Mano de 5 Dedos en 1ª Persona y Sombreado Limpio de Viewmodel)*
+
+> **Enfoque de la versión:** Rediseño anatómico integral del personaje en 3ª persona y la mano en 1ª persona (5 dedos articulados, rostro `8×8` limpio sin ruido de ajedrez, postura *contrapposto*, faldón/orejas/cejas/gafas 3D), eliminación al 100 % de bandas dentadas de sombra en el viewmodel, soporte de mano vacía real en `Story`/`Freeplay` y `ADR-0009`.
+
+### Mano Anatómica de 5 Dedos en 1ª Persona & Sombreado de Viewmodel
+- **Mano esculpida de 5 dedos y 4 agarres limpios (`avatar.rs`)**: brazalete corto de cuero 3D con remache de bronce, palma cálida en `GLOVE_PALM` con `TINT_MATTE`, **4 dedos individuales de 2 falanges** y pulgar oponible, con 4 agarres calibrados sin penetración en bloques/compuestos, sin oclusión del cristal del Farol Ámbar y sin flotación en flora botánica.
+- **Cero bandas de sombra en viewmodel (`renderer.rs`, `shaders/avatar.slang`)**: incorporado *push constant* `ChunkPush` (`isFirstPerson`) con `fp_viewport.max_depth = 0.02`, muestreo suave de `geomShadow` en la posición del jugador, difusión *half-Lambert* suave y relleno sutil desde cámara para leer cada falange y oreja 3D manteniendo cuevas cerradas en negro absoluto.
+- **Mano vacía real en `Story` y `Freeplay` (`inventory.rs`, `main.rs`)**: `InventoryState::effective_held_block` muestra la mano desnuda cuando el slot está vacío o agotado en `Story`, clic derecho en ranuras de la hotbar dentro del Inventario las vacía (`BlockId::AIR`), y soporte CLI `--hold-block air|empty`.
+
+### Rediseño de Skin `64×64` & Personaje 3D en 3ª Persona
+- **Rostro `8×8` limpio, manos cálidas y adiós al dithering de ajedrez (`skin.rs`)**: eliminados la mancha marrón bajo los ojos, los píxeles de gafas sobre `HEAD_FRONT` y el ruido `% 2`/`% 3` en pelo, bufanda y mochila; manos descubiertas en tono piel cálido con brazalete corto de cuero e iris visible en `EyeStyle::Determined`.
+- **Postura *contrapposto* y volúmenes 3D (`avatar.rs`, `skin_studio.rs`)**: postura relajada en reposo con suelas exactas en `y = 0.0`, faldón/cinturón 3D en cadera con hebilla de bronce cerrando el hueco torso-piernas, vueltas 3D de bota, orejas y cejas 3D, gafas 3D delgadas (`0.011 m`), `HairStyle::Spiky` en 7 mechones biselados en capas y vista inicial 3/4 (`turntable_yaw = 0.24`) en el Skin Studio.
+- **Nuevo `ADR-0009`**: añadido `docs/adr/0009-rediseno-anatomico-personaje-y-mano-primera-persona.md` (enlazado en `docs/adr/README.md`).
+
+---
+
+## [v0.9.0-alpha] — 2026-11-28 *(Integrada · GUI Minimalista, Modos Historia y Freeplay, Fragmentación en Sub-Vóxeles Texturizados, Agua Celular, Árboles Botánicos y Optimización del Motor)*
+
+> **Enfoque de la versión:** Interfaz minimalista en obsidiana ahumada con Skin Studio exclusivo del Menú Principal, modos de juego `Story` (supervivencia) y `Freeplay` (creativo con doble `Space`), destrucción en `3×3×3` sub-vóxeles texturizados con rebote, agua celular con olas Gerstner, árboles botánicos rediseñados, nubes de 5 niveles, optimizaciones profundas CPU/GPU y `ADR-0008`.
+
+### GUI Minimalista & Skin Studio Exclusivo del Menú Principal
+- **Limpieza radical anti-slop (`ui_theme.rs`, `inventory.rs`, `chat.rs`, `skin_studio.rs`, `ui.rs`)**: paneles en obsidiana ahumada redondeados a `6 px`, divisores sutiles de `1 px` sin adornos geométricos sobrantes, Menú Principal despejado con selector `Story | Freeplay` (sin subtítulos ni logos redundantes), Inventario compacto de 9 columnas solo con iconos 3D reales alineado 1:1 con la barra rápida, y HUD sin marcas de agua fijas con desvanecimiento automático de la etiqueta del ítem.
+- **Skin Studio centralizado**: eliminado del **Tessera Launcher** y del **Menú de Pausa**, manteniéndolo exclusivamente en el **Menú Principal** (`ClientUiState::is_skin_studio_open()`).
+
+### Modos `Story` (Supervivencia) vs `Freeplay` (Creativo) & Doble Espacio
+- **Soporte completo de `GameMode::Story | Freeplay` (`devand_core`, `tessera_sim`, `controller.rs`)**: persistido en `WorldMeta` y `GameSettings` con comando `/gamemode`.
+- **Freeplay (Creativo)**: vuelo activado/desactivado con doble pulsación de `Space` (`0.32 s`), aterrizaje suave automático al tocar suelo, rotura instantánea y colocación infinita.
+- **Story (Supervivencia)**: vuelo bloqueado, minado progresivo por dureza (`0.06 s–0.80 s`) con arco indicador en mira, inventario finito con stacks acumulables al picar, daño por caída (`> 12 m/s`), oxígeno bajo el agua (`12 s`) con ahogamiento y reaparición.
+
+### Fragmentación `3×3×3`, Agua Celular & Árboles Botánicos
+- **Destrucción en `3×3×3` sub-vóxeles texturizados (`chips.rs`, `sim.rs`, `renderer.rs`)**: cada bloque roto se fragmenta en hasta 27 mini-vóxeles que heredan las 6 caras reales del atlas PBR (`face_tiles: [u8; 6]`), caen con gravedad `-18.5 m/s²` y rebotan físicamente (`0.36` de restitución) sobre `floor_y`.
+- **Agua celular, corrientes y olas Gerstner (`world.rs`, `water.slang`, `voxel.slang`, `pixel_terrain.rs`)**: `VoxelWorld::step_water_flow` (caída vertical + expansión horizontal acotada `<= 3` bloques) y `sample_water_current` empujando suavemente al nadador; olas Gerstner de 4 armónicos, reflejos modulados por mapa de sombras y copas de árboles, cáusticas submarinas de doble capa y macro-variación natural en terreno.
+- **Árboles botánicos rediseñados (`flora.rs`)**: copas horizontales (`ry = 0.54 * rx`), troncos en S con contrafuertes, abedules gemelos, coníferas con huecos de luz naturales y arces dorados en lugar de palos muertos.
+
+### Cielo/Nubes de 5 Niveles, Rendimiento & `ADR-0008`
+- **Nubes volumétricas de 5 niveles y cielo enriquecido (`clouds.rs`, `clouds.slang`, `sky.slang`)**: generación *domain-warped 3-octave billow FBM* en 5 alturas con oclusión de grietas y dispersión Henyey-Greenstein doble, junto a un gradiente Rayleigh/Mie más rico.
+- **Optimización CPU + GPU (`renderer.rs`, `mesher.rs`)**: regiones espaciales `32×32 m` (`PropRegionMesh`) con frustum culling en sombras y render principal, ordenamiento *front-to-back* para Early-Z en chunks opacos, caché *thread-local* `MesherScratch` y eliminación de `vkDeviceWaitIdle` al pintar skins.
+- **Nuevo `ADR-0008`**: añadido `docs/adr/0008-minimalismo-ui-modos-historia-freeplay-agua-y-rendimiento.md` (enlazado en `docs/adr/README.md`).
+
+---
+
+## [v0.8.0-alpha] — 2026-11-28 *(Integrada · GUI Artesanal Tessera v2, Iconos Voxel 3D Isométricos & Skin Studio Píxel a Píxel 64×64 — 104/104 tests · RX 9060 XT)*
+
+> **Enfoque de la versión:** Rediseño integral de la interfaz en juego con tipografía IBM Plex embebida, widgets artesanales biselados e iconos voxel 3D isométricos reales, junto con un Skin Studio de libertad total (RGB/HSV/Hex, pintor píxel a píxel `64×64` en vivo sobre vista 3D giratoria y biblioteca `.png` compartida con el Launcher) y `ADR-0007`.
+
+### GUI Artesanal Tessera v2 & Iconos Voxel 3D Isométricos
+- **Tipografía oficial embebida y tema artesanal (`ui_theme.rs`)**: integradas `IBMPlexSans-Regular`, `IBMPlexSans-SemiBold` e `IBMPlexMono-Regular` vía `include_bytes!` (eliminando la fuente default de `egui`), paneles de basalto biselados a 45° (`chamfered_poly`), velos atmosféricos en gradiente (`paint_horizontal_scrim`), divisores de incisión escalonada y controles pintados a medida (`cta_button`, `nav_item`, `toggle_switch`, `slider_row`, `pill_tab`, `preset_card`).
+- **Iconos 3D isométricos reales (`block_icons.rs`)**: rasterizador CPU `64×64` alimentado directamente desde el atlas PBR `32×32` (`build_pbr_texture_suite`), generando proyección isométrica 2:1 de 3 caras para bloques sólidos, sub-vóxeles `4×4×4` reales para compuestos esculpidos (`CARVED_PILLAR`, `LANTERN_POST`, `STONE_SLAB`, `TIMBER_BEAM`, `MOSSY_PLINTH`) y sprites botánicos con sombra suave para Hotbar e Inventario.
+- **Menú Principal, Chat, Inventario y Ajustes renovados (`ui.rs`, `inventory.rs`, `chat.rs`)**: Menú Principal cinematográfico sin botones grises pesados, Chat flotante con auto-desvanecimiento (cero recuadro gris permanente), Inventario artesanal con pestañas de categoría e inspector 3D, y Ajustes organizados por pestañas.
+
+### Skin Studio de Libertad Total & Pintor Píxel a Píxel `64×64`
+- **Diseñador Libre RGB (`config.rs`, `skin.rs`, `avatar.rs`)**: 8 canales RGB arbitrarios (`skin`, `hair`, `eye`, `shirt`, `trim`, `pants`, `boots`, `scarf`) con selector HSV 2D + Hex `#RRGGBB`, 8 plantillas, 7 peinados 3D (añadiendo `Spiky` y `None`), 6 estilos de vestimenta (`OutfitStyle`), 4 estilos de ojos (`EyeStyle`), lentes 3D (`show_glasses`), bufanda, mochila, brazos delgados (`slim_arms`) y botón `Randomize`.
+- **Pintor Píxel a Píxel `64×64` en Vivo (`skin_studio.rs`, `renderer.rs`)**: lienzo interactivo con zoom por zona (`Head`, `Torso`, `Arms`, `Legs`, `Full 64×64`) y guías UV exactas, lápiz `1–3 px` con interpolación Bresenham, bote de relleno acotado a la cara UV, cuentagotas, sombreado/iluminado, borrador, simetría `Mirror X`, Undo/Redo de 64 pasos y subida directa a GPU sin E/S en disco (`TesseraRenderer::update_player_skin_rgba`) para ver cada trazo en vivo sobre la vista **3D giratoria** (`Full Body` / `Head Zoom` / `Back View`).
+- **Biblioteca de Skins `.png` compartida (`config/skins/`)**: guardar, cargar, editar, duplicar, borrar e importar skins estándar `64×64` o `64×32`, compartida 1:1 entre el cliente y el **Tessera Launcher**.
+
+### Documentación Arquitectónica (`ADR-0007`)
+- **Nuevo `ADR-0007`**: añadido `docs/adr/0007-gui-editorial-y-estudio-de-skins-pixel-a-pixel.md` (enlazado en `docs/adr/README.md`) detallando IBM Plex + widgets custom sobre `egui`, el rasterizador CPU de iconos isométricos `64×64` y el desacoplamiento GPU/disco del pintor `64×64`.
+
+---
+
+## [v0.7.0-alpha] — 2026-11-28 *(Integrada · Skins 64×64, Objetos PBR 32×32 en Mano, Luz Diurna 3.5:1 & Pixel Art Luminoso — 89/89 tests · RX 9060 XT)*
+
+> **Enfoque de la versión:** Sistema completo de personalización de skin `64×64` (en Launcher y con vista 3D giratoria en juego), mano ergonómica en primera persona sosteniendo bloques/compuestos/linternas/flora PBR `32×32` reales, iluminación diurna `3.5:1` luminosa con SSS en follaje, pixel art sereno con normales suaves y `ADR-0006`.
+
+### Pixel Art `32×32` Luminoso y Sereno
+- **Terreno y agua luminosos (`pixel_terrain.rs`)**: césped aterciopelado bañado por el sol (`GRASS_TOP`/`GRASS_SIDE`), tierra boscosa cálida (`DIRT`), camino ocre-arena sereno (`FOREST_PATH`) y agua aguamarina clara (`WATER`).
+- **Mampostería caliza, roble miel y linterna refinada (`pixel_masonry.rs`)**: piedra caliza clara y musgosa (`STONE`/`MOSSY_STONE`) con mortero suave gris medio de `1 px` (cero zanjas negras), corteza y anillos cálidos de roble miel (`WOOD_SIDE`/`WOOD_TOP`) y `AMBER_LANTERN` en hierro forjado y vidrio crema-dorado.
+- **Copas aireadas y normales suaves (`pixel_flora.rs`, `atlas.rs`)**: follaje luminoso (`avg_luma >= 105`) en esmeralda, abedul dorado de otoño, lima primaveral y pino alpino, corteza marfil de abedul, sprites botánicos nítidos y relieve normal Sobel suavizado (`0.35..0.90`) eliminando bordes duros.
+
+### Iluminación Diurna `3.5:1` & SSS en Follaje
+- **Equilibrio natural sol/cielo (`shaders/{common,voxel,water,sky,clouds,post,avatar}.slang`)**: relación `3.5:1` entre sol cálido neutro (`0.91`) y ambiente hemisférico azul cielo luminoso `(0.34, 0.50, 0.72)` más rebote cálido de tierra `(0.24, 0.21, 0.16)`, con *wrap diffuse* y translucidez a contraluz (SSS) en follaje.
+- **Cielo nórdico, nubes nieve y AgX limpio**: cielo azul claro, nubes blanco nieve y tonemapping AgX sin aplastamiento gamma (`pow 1.0`, exposición `1.04`, umbral de Bloom `1.78`), preservando cuevas selladas 100 % oscuras (`skyLight == 0`).
+
+### Personaje con Skin `64×64`, Mano Ergonómica & Objetos PBR `32×32`
+- **Atlas de skin `64×64` y 5 peinados 3D (`skin.rs`, `avatar.rs`, `avatar.slang`, `renderer.rs`)**: textura `uSkinTex` (`binding(6, 0)`, filtrado `NEAREST`) con síntesis procedural y carga de PNG personalizados `64×64` (y `64×32` heredados auto-expandidos), 5 peinados 3D esculpidos (`Windswept`, `ShortCrop`, `LongCloak`, `Braided`, `Hooded`), parpadeo de ojos, bufanda animada y mochila opcional.
+- **Mano ergonómica a `~36°` con 4 agarres y texturas PBR `32×32` reales**: antebrazo diagonal con manga doblada, brazalete de cuero, dedos curvados y pulgar sujetando desde abajo/detrás en 4 modos — mano vacía, bloques y compuestos `SubVoxelGrid` con texturas PBR `32×32` reales, linterna colgante de su asa superior con balanceo de péndulo y flora botánica cruzada con recorte alfa — todo unificado en `AvatarVertex` de 52 bytes.
+
+### Personalización de Skin (Launcher + Juego) & `ADR-0006`
+- **Estudio de Skin en Launcher y Live 3D Turntable en juego (`devand_core::config::PlayerSkinConfig`)**: 5 presets curados (`TesseraExplorer`, `BasaltRanger`, `BirchBotanist`, `EmberForger`, `NightNomad`), tono de piel, peinado, color de pelo, ojos, atuendo, bufanda, mochila y ruta PNG `64×64` persistidos en `config/settings.ron`; pestaña dedicada **Player Skin Studio** en el Launcher (vista previa pixel-portrait `12×16` en vivo) y **Skin Customizer** con **Live 3D Turntable** en Menú Principal y Pausa.
+- **Documentación arquitectónica (`ADR-0006`)**: añadido `docs/adr/0006-sistema-de-skins-y-objetos-texturizados-en-mano.md` (enlazado en `docs/adr/README.md`) detallando el vértice unificado de 52 bytes, `PlayerSkinConfig` dual y la iluminación `3.5:1`.
+
+---
+
+## [v0.6.0-alpha] — 2026-11-28 *(Integrada · Pixel Art Artesanal 32×32, Iluminación Natural, GUI Editorial, Intro Devand & ADRs)*
+
+> **Enfoque de la versión:** Salto estético integral con pixel art artesanal `32×32` en 3 módulos especializados, iluminación diurna natural y realista, intro cinematográfico de Devand exclusivamente con logo, GUI editorial Tessera v2 y documentación arquitectónica en ADRs (`docs/adr/`).
+
+### Pixel Art Artesanal `32×32` (3 Especialistas)
+- **Terreno y agua (`pixel_terrain.rs`)**: césped artesanal con flecos laterales, tierra orgánica con textura pintada, camino del bosque con guijarros/hojas caídas y superficie de agua cohesiva.
+- **Mampostería, madera y linternas (`pixel_masonry.rs`)**: sillares biselados de piedra, cojines de musgo con volumen, corteza vertical y anillos concéntricos de roble, ramas y Linterna Ámbar en hierro forjado con vidrio cálido.
+- **Follaje, abedul y sprites botánicos (`pixel_flora.rs`)**: racimos de hojas (`LEAF_EMERALD`, `LEAF_AUTUMN`, `LEAF_LIME`, `PINE_NEEDLES`), corteza marfil de abedul con lenticelas y sprites botánicos (`GRASS_TUFT`, `WOODLAND_FERN`, `BLUEBELL_CLUSTER`, `FOREST_MUSHROOM`) con recorte alfa nítido; las 20 capas × 3 canales PBR son integradas por `atlas.rs` con normales equilibradas.
+
+### Iluminación Natural y Realista
+- **Luz solar diurna neutra y sin quemados**: luz de día en blanco cálido neutro (`(1.00, 0.96, 0.90)` reservando el dorado intenso al atardecer real), sin tinte durazno artificial ni rostros, piedra o abedules blanqueados; piel, ojos y túnica del Explorador armonizados en `avatar.slang` / `avatar.rs`.
+- **Exposición equilibrada (`0.94`) y Bloom selectivo fino**: curva AgX moderada (`pow 1.07`, saturación `1.05`) y umbral de Bloom elevado (`~1.75`, ~45 % menos intensidad) para iluminar solo fuentes HDR auténticas sin halos lechosos.
+- **Materiales mate reales, GI calmado y Linternas Ámbar tipo vela**: dieléctricos secos auténticamente mate (sin brillo plástico en piedra, tierra ni madera), Ground-Bounce GI contenido y linternas en ámbar vela cálido (`(1.00, 0.72, 0.42)`) manteniendo cuevas selladas en oscuridad absoluta.
+
+### Intro de Devand, GUI Editorial Tessera v2 & ADRs
+- **Intro cinematográfico de Devand solo con logo (`intro.rs`)**: coreografía de 4 fases sobre obsidiana `#090909` con halftone radial vivo, cierre de corchetes L, destello y barrido de luz sobre `devand-isologo-blanco.png` con **cero textos**.
+- **GUI Editorial Tessera v2 y Launcher unificado**: píldora Basalto legible en la hotbar, esquinas con incisiones Bronce en menús e inventario, Inspector de ítems, Chat y panel `F3` pulidos con barras de acento Pátina, y Launcher v2 bilingüe unificado con *Release news* alimentado desde `CHANGELOG.md`.
+- **Architecture Decision Records (`docs/adr/`)**: creados 5 ADRs en formato MADR (`ADR-0001` a `ADR-0005` + índice `docs/adr/README.md`) documentando motor Rust/Vulkan/Slang/macOS, mundo vertical/Rayon/bloques esculpidos, iluminación natural/pixel art PBR/nubes, audio procedural/pausa determinista e identidad visual/GUI/intro.
+
+---
+
+## [v0.5.0-alpha] — 2026-11-28 *(Integrada · Pulido Total & Explorador Tessera v2 — 0 bloques nuevos)*
+
+> **Enfoque de la versión:** **0 bloques ni ítems nuevos** — pulido integral de arte, personaje, atmósfera, claro inicial, sensación de control y ambiente sonoro.
+
+### Explorador Tessera v2 & Gráficos
+- **Explorador Tessera v2 articulado en 2 segmentos**: codos y rodillas reales con tobillos plantados al suelo, parpadeo natural de ojos, bufanda de 4 segmentos animada por velocidad/vuelo, mochila de lona con manta Hueso y brújula de bronce, animaciones completas (reposo, caminata, sprint, agachado, salto/aterrizaje elástico, nado y vuelo) y manga/mano enguantada en primera persona.
+- **Sombras reales del personaje y shader PBR**: el explorador en 3ra persona e isométrica proyecta sombras solares en tiempo real (`vsAvatarShadow`) y recibe sombras CSM del mundo con respuesta PBR diferenciada para metal, cuero y tela.
+- **Atmósfera, agua, nubes y texturas PBR `32×32`**: follaje y césped más armónicos y pictóricos, sillares/corteza/linternas con biseles normales más profundos, borde luminoso plateado (*silver-lining*) en nubes, espuma animada en orillas del agua, destellos GGX estables y curva editorial AgX Punchy refinada.
+
+### Claro Inicial, Bosques & Luz
+- **Bosques esculpidos sin hojas flotantes**: raíces ensanchadas en robles, abedules, pinos y troncos secos, y poda automática garantizando cero voxeles de follaje huérfanos.
+- **Claro inicial y puente de ruina anclado a tierra**: eliminadas las plataformas flotantes y sustituidas por un puente/arco de ruina grounded, estanque de 3 bloques de profundidad con pilotes de madera y linternas sumergidas, y degradado suave de luz solar bajo techos y arcos (manteniendo cuevas cerradas a `sky_light == 0.0`).
+
+### Sensación de Control, Cámara & UI
+- **Movimiento y cámara**: *coyote time* + *jump buffer* (`0.10 s`), transición suave de altura ocular al agacharse (`1.62 m ↔ 1.30 m`), amortiguación asimétrica de cámara en 3ra persona y compresión elástica al aterrizar.
+- **Micro-pulido de HUD, Menú y CI**: punto central Pátina en la retícula al apuntar, acento Pátina + transición `equip_dip` en hotbar, órbita escénica despejada en el Menú Principal y actualización de `.github/workflows/ci.yml` a `actions/checkout@v5`.
+
+### Ambiente Sonoro Vivo
+- **Paisaje sonoro dinámico y Foley ampliado**: brisa sutil del bosque, viento de altura (`>85 m`), quietud subterránea en cuevas y transición sumergida (100 % congelable en pausa), junto con **4 variantes Foley no repetitivas** por evento y cadencia estéreo L/R en pasos.
+
+### Tessera Launcher
+- **Portada y Novedades**: acceso a la versión más reciente desde Inicio y búsqueda en las notas incluidas con el launcher.
+- **Instalaciones y consola**: selector de versión en Inicio, registro de compilaciones locales y seguimiento opcional del registro de juego. Los mundos se eligen en el menú de la versión iniciada.
+
+---
+
+## [v0.4.1-alpha] — 2026-11-28 (`ac4e86d`) *(macOS Apple Silicon M1 & CI)*
 
 ### Motor & Gráficos (MoltenVK / Apple Silicon)
 - **Portabilidad Vulkan / MoltenVK (`devand_rhi` & `devand_render`)**: carga automática de `libvulkan.1.dylib` en macOS (`$VULKAN_SDK`, `~/VulkanSDK/*/macOS`, `/usr/local`, `/opt/homebrew`), soporte para `VK_KHR_portability_enumeration` y `VK_KHR_portability_subset`, consulta dinámica de features Vulkan 1.2/1.3, seguridad en *timestamp queries* y MSAA adaptativo, y detección multiplataforma de `slangc`.

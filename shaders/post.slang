@@ -59,9 +59,10 @@ float3 agxPunchyTonemap(float3 val) {
     val = mul(val, agxMatInv);
     val = saturate(val);
 
+    // Clean, honest Troy Sobotka AgX filmic curve (ZERO mid-dark gamma crush — airy shadows,
+    // luminous sunlit foliage, crisp highlights, subtle natural 1.04 saturation!)
     float l = dot(val, float3(0.2126, 0.7152, 0.0722));
-    val = pow(max(val, float3(0.0, 0.0, 0.0)), float3(1.16, 1.16, 1.16));
-    val = lerp(float3(l, l, l), val, 1.18);
+    val = lerp(float3(l, l, l), val, 1.04);
     return saturate(val);
 }
 
@@ -94,11 +95,12 @@ float4 fsPost(VSOutput inp) : SV_Target0 {
 
     float3 minRgb = min(c, min(min(n, s), min(w, e)));
     float3 maxRgb = max(c, max(max(n, s), max(w, e)));
-    float sharpenAmt = pc.params.z * lerp(0.14, 0.06, underwater);
+    float sharpenAmt = pc.params.z * lerp(0.11, 0.04, underwater);
     float3 sharp = c + (c * 4.0 - (n + s + w + e)) * sharpenAmt;
 
     // Physically-based multi-mip Dual-Kawase HDR Bloom (cleanly skipped when bloom is disabled!)
-    float3 hdr = clamp(sharp, minRgb * 0.85, maxRgb * 1.15);
+    // Clean neighbor clamp (0.92..1.08) preserves crisp 32x32 pixel art with zero halos!
+    float3 hdr = clamp(sharp, minRgb * 0.92, maxRgb * 1.08);
     if (pc.params.y > 0.0001) {
         hdr += uBloomTex.Sample(uv).rgb * pc.params.y;
     }

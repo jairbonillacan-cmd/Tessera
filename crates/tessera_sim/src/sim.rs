@@ -3,11 +3,11 @@ use crate::flat_world::{
     stamp_playground_structures, FLAT_SURFACE_Y, WORLD_MAX_CHUNK_Y, WORLD_MAX_Y,
     WORLD_MIN_CHUNK_Y, WORLD_MIN_Y,
 };
-use devand_core::world_meta::{save_world_meta, unix_now, world_dir, WorldMeta};
+use devand_core::world_meta::{save_world_meta, unix_now, world_dir, GameMode, WorldMeta};
 use devand_physics::{CameraMode, MoveInput, PlayerController};
 use devand_voxel::{
-    micro_cell_aabb, raycast_world, storage::load_chunk_zstd, BlockId, Chunk, ChunkMesh, FloraKind,
-    RaycastHit, VoxelWorld, WoodlandPropMesh, CHUNK_SIZE,
+    micro_cell_aabb, raycast_world, storage::load_chunk_zstd, BlockId, BlockSampler, Chunk,
+    ChunkMesh, FloraKind, RaycastHit, VoxelWorld, WoodlandPropMesh, CHUNK_SIZE,
 };
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
@@ -58,23 +58,68 @@ pub enum SimSoundEvent {
 }
 
 /// Pure data-only tactile 3D block-break chip burst event consumed by `devand_render`.
-/// Carries both the broken block's exact PBR `tile_idx` texture layer and real-world `sky_light` (`0.0..=1.0`).
+/// Carries the broken block identity/origin, per-face PBR `face_tiles`, real-world `sky_light` (`0.0..=1.0`),
+/// landing `floor_y`, shatter resolution, and material restitution for realistic micro-voxel fragmentation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BreakChipEvent {
     pub pos: Vec3,
-    /// Normalized 0.0..=1.0 RGB fallback color derived from `block.def().hud_rgb`.
+    pub block: BlockId,
+    pub block_origin: IVec3,
     pub color_rgb: [f32; 3],
     pub is_micro: bool,
-    /// Texture2DArray layer index (`block.def().tile_side as u32`) for textured break particles.
     pub tile_idx: u32,
-    /// Real-world skylight (`0.0..=1.0`) sampled at `pos` (`0.0` in sealed caves, `1.0` outdoors).
+    pub face_tiles: [u8; 6],
     pub sky_light: f32,
+    pub floor_y: f32,
+    pub shatter_res: u8,
+    pub restitution: f32,
+}
+
+type MiningTargetKey = (IVec3, Option<u32>, Option<IVec3>);
+
+#[inline]
+fn mining_target_key(hit: &RaycastHit) -> MiningTargetKey {
+    (hit.block_pos, hit.flora_id, hit.micro_cell)
 }
 
 #[inline]
 fn block_chip_rgb(block: BlockId) -> [f32; 3] {
     let [r, g, b] = block.def().hud_rgb;
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
+}
+
+#[inline]
+fn block_face_tiles(block: BlockId) -> [u8; 6] {
+    let d = block.def();
+    [
+        d.tile_side,
+        d.tile_side,
+        d.tile_top,
+        d.tile_bottom,
+        d.tile_side,
+        d.tile_side,
+    ]
+}
+
+#[inline]
+fn hit_base_hardness_secs(hit: &RaycastHit) -> Option<f32> {
+    if !hit.is_tree
+        && hit.flora_id.is_none()
+        && hit.micro_cell.is_none()
+        && hit.block_pos.y <= WORLD_MIN_Y
+    {
+        return None;
+    }
+    if hit.is_tree || hit.flora_id.is_some() {
+        return Some(hit.block_id.hardness_secs());
+    }
+    if !hit.block_id.breakable() {
+        return None;
+    }
+    if hit.micro_cell.is_some() {
+        return Some(hit.block_id.hardness_secs().clamp(0.10, 0.26));
+    }
+    Some(hit.block_id.hardness_secs())
 }
 
 /// Authoritative 60 Hz simulation state cleanly separated from rendering, audio & OS windowing.
@@ -97,6 +142,12 @@ pub struct TesseraSim {
     break_chip_events: Vec<BreakChipEvent>,
     footstep_dist_acc: f32,
     swim_dist_acc: f32,
+    survival_counts: [u32; 32],
+    player_health: f32,
+    player_air: f32,
+    mining_target: Option<MiningTargetKey>,
+    mining_progress: f32,
+    water_tick_accum: f32,
 }
 
 impl TesseraSim {
@@ -129,9 +180,144 @@ impl TesseraSim {
             break_chip_events: Vec::with_capacity(16),
             footstep_dist_acc: 0.0,
             swim_dist_acc: 0.0,
+            survival_counts: [0; 32],
+            player_health: 20.0,
+            player_air: 10.0,
+            mining_target: None,
+            mining_progress: 0.0,
+            water_tick_accum: 0.0,
         };
+        sim.load_survival_state_from_meta();
         sim.stream_chunks_around_player(64);
         sim
+    }
+
+    #[inline]
+    pub fn game_mode(&self) -> GameMode {
+        self.world_meta.game_mode
+    }
+
+    /// Switches between `GameMode::Story` (survival) and `GameMode::Freeplay` (creative).
+    /// Entering `Story` immediately disengages flight and grants starter stacks if inventory is empty.
+    pub fn set_game_mode(&mut self, mode: GameMode) {
+        self.world_meta.game_mode = mode;
+        if mode.is_story() {
+            self.player_mut().flying = false;
+            self.ensure_story_starter_stacks();
+        } else {
+            self.player_health = 20.0;
+            self.player_air = 10.0;
+            self.cancel_mining();
+        }
+    }
+
+    #[inline]
+    pub fn player_health(&self) -> f32 {
+        self.player_health
+    }
+
+    #[inline]
+    pub fn player_air(&self) -> f32 {
+        self.player_air
+    }
+
+    #[inline]
+    pub fn block_count(&self, block: BlockId) -> u32 {
+        self.survival_counts
+            .get(block.0 as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn all_survival_counts(&self) -> [u32; 32] {
+        self.survival_counts
+    }
+
+    #[inline]
+    pub fn mining_progress(&self) -> f32 {
+        self.mining_progress
+    }
+
+    /// Base break duration in seconds (`Story` mode `1.0×`) for the currently aimed target,
+    /// or `None` if nothing breakable is targeted (e.g. air, water, or `-512` bedrock).
+    #[inline]
+    pub fn aimed_hardness_secs(&self) -> Option<f32> {
+        self.aimed_hit.as_ref().and_then(hit_base_hardness_secs)
+    }
+
+    /// Sets a deterministic mining progress ring preview (`0.0..=0.99`) while keeping
+    /// `mining_target` synchronized with `aimed_hit` for HUD & screenshot verification.
+    pub fn set_mining_progress_preview(&mut self, progress: f32) {
+        self.mining_progress = if progress.is_finite() {
+            progress.clamp(0.0, 0.99)
+        } else {
+            0.0
+        };
+        self.mining_target = self.aimed_hit.as_ref().map(mining_target_key);
+    }
+
+    #[inline]
+    pub fn add_survival_block(&mut self, block: BlockId, amount: u32) {
+        if !block.is_air() {
+            if let Some(slot) = self.survival_counts.get_mut(block.0 as usize) {
+                *slot = slot.saturating_add(amount);
+            }
+        }
+    }
+
+    fn ensure_story_starter_stacks(&mut self) {
+        if self.survival_counts.iter().all(|&c| c == 0) {
+            self.survival_counts[BlockId::WOOD.0 as usize] = 6;
+            self.survival_counts[BlockId::STONE.0 as usize] = 8;
+            self.survival_counts[BlockId::AMBER_LANTERN.0 as usize] = 2;
+        }
+    }
+
+    fn load_survival_state_from_meta(&mut self) {
+        self.survival_counts = [0; 32];
+        for (key, count) in &self.world_meta.survival_counts {
+            if let Some(block) = BlockId::from_key(key) {
+                if let Some(slot) = self.survival_counts.get_mut(block.0 as usize) {
+                    *slot = *count;
+                }
+            }
+        }
+        let h = self.world_meta.player_health;
+        self.player_health = if h.is_finite() && h > 0.0 {
+            h.clamp(0.0, 20.0)
+        } else {
+            20.0
+        };
+        let a = self.world_meta.player_air;
+        self.player_air = if a.is_finite() {
+            a.clamp(0.0, 10.0)
+        } else {
+            10.0
+        };
+        if self.world_meta.game_mode.is_story() {
+            self.ensure_story_starter_stacks();
+            self.player_mut().flying = false;
+        } else {
+            self.player_health = 20.0;
+            self.player_air = 10.0;
+        }
+    }
+
+    fn sync_survival_state_to_meta(&mut self) {
+        self.world_meta.player_health = self.player_health;
+        self.world_meta.player_air = self.player_air;
+        self.world_meta.survival_counts.clear();
+        for (idx, &count) in self.survival_counts.iter().enumerate() {
+            if count > 0 {
+                let b = BlockId(idx as u16);
+                if !b.is_air() {
+                    self.world_meta
+                        .survival_counts
+                        .push((b.def().key.to_string(), count));
+                }
+            }
+        }
     }
 
     pub fn world_path(&self) -> PathBuf {
@@ -186,10 +372,13 @@ impl TesseraSim {
         self.break_chip_events.clear();
         self.footstep_dist_acc = 0.0;
         self.swim_dist_acc = 0.0;
+        self.cancel_mining();
+        self.water_tick_accum = 0.0;
         {
             let mut p = self.player_mut();
             *p = PlayerController::new(spawn, yaw, pitch);
         }
+        self.load_survival_state_from_meta();
         self.stream_chunks_around_player(64);
     }
 
@@ -208,16 +397,22 @@ impl TesseraSim {
         self.break_chip_events.clear();
         self.footstep_dist_acc = 0.0;
         self.swim_dist_acc = 0.0;
+        self.cancel_mining();
+        self.water_tick_accum = 0.0;
         let spawn = Vec3::new(0.5, (FLAT_SURFACE_Y + 1) as f32, 10.5);
         let yaw = -std::f32::consts::FRAC_PI_2;
         let pitch = -0.12;
         self.world_meta.player_pos = spawn.to_array();
         self.world_meta.player_yaw = yaw;
         self.world_meta.player_pitch = pitch;
+        self.world_meta.player_health = 20.0;
+        self.world_meta.player_air = 10.0;
+        self.world_meta.survival_counts.clear();
         {
             let mut p = self.player_mut();
             *p = PlayerController::new(spawn, yaw, pitch);
         }
+        self.load_survival_state_from_meta();
         self.stream_chunks_around_player(64);
         let _ = self.save_world();
     }
@@ -253,9 +448,22 @@ impl TesseraSim {
         self.tick(input, dt, is_playing);
     }
 
-    /// Fixed 60 Hz simulation step + movement audio event detection (footsteps, jump, land, water splash, swim strokes).
-    pub fn tick(&mut self, input: MoveInput, dt: f32, is_playing: bool) {
+    /// Fixed 60 Hz simulation step + bounded cellular water flow + Story survival health/air + movement audio events.
+    pub fn tick(&mut self, mut input: MoveInput, dt: f32, is_playing: bool) {
         if is_playing {
+            // Bounded cellular water simulation (every 0.15 s, max 48 frontier updates)
+            self.water_tick_accum += dt;
+            if self.water_tick_accum >= 0.15 {
+                self.water_tick_accum %= 0.15;
+                self.voxel_world.step_water_flow(48);
+            }
+
+            let is_story = self.world_meta.game_mode.is_story();
+            if is_story {
+                input.allow_fly = false;
+                input.double_tap_fly = false;
+            }
+
             let (
                 prev_pos,
                 was_on_ground,
@@ -281,6 +489,10 @@ impl TesseraSim {
                 let prev_vel_y = controller.vel.y;
                 let was_flying = controller.flying;
 
+                if input.water_current.length_squared() < 1e-6 {
+                    input.water_current = self.voxel_world.sample_water_current(prev_pos);
+                }
+
                 controller.step(&self.voxel_world, input, dt);
 
                 // Safety catch if player somehow falls below the -512 bedrock abyss
@@ -305,6 +517,48 @@ impl TesseraSim {
                     controller.sneaking,
                 )
             };
+
+            // Survival health, fall damage, drowning breath, regeneration, and respawn
+            if is_story {
+                if !flying && !in_water && !was_on_ground && on_ground && prev_vel_y < -12.0 {
+                    let impact = prev_vel_y.abs();
+                    let damage = (impact - 12.0) * 1.35;
+                    self.player_health = (self.player_health - damage).max(0.0);
+                }
+
+                if eyes_underwater {
+                    self.player_air = (self.player_air - (10.0 / 12.0) * dt).max(0.0);
+                    if self.player_air <= 0.0 {
+                        self.player_health = (self.player_health - 2.0 * dt).max(0.0);
+                    }
+                } else {
+                    self.player_air = (self.player_air + 4.0 * dt).min(10.0);
+                    if self.player_air > 5.0 && self.player_health > 0.0 && self.player_health < 20.0
+                    {
+                        self.player_health = (self.player_health + 0.6 * dt).min(20.0);
+                    }
+                }
+
+                if self.player_health <= 0.0 {
+                    let respawn = Vec3::new(0.5, (FLAT_SURFACE_Y + 1) as f32, 10.5);
+                    {
+                        let mut controller = self
+                            .ecs
+                            .get::<&mut PlayerController>(self.player_entity)
+                            .unwrap();
+                        controller.pos = respawn;
+                        controller.prev_pos = respawn;
+                        controller.vel = Vec3::ZERO;
+                        controller.flying = false;
+                    }
+                    self.player_health = 20.0;
+                    self.player_air = 10.0;
+                    self.cancel_mining();
+                }
+            } else {
+                self.player_health = 20.0;
+                self.player_air = 10.0;
+            }
 
             if !was_in_water && in_water {
                 let intensity = (prev_vel_y.abs() / 10.0).clamp(0.25, 1.0);
@@ -392,24 +646,90 @@ impl TesseraSim {
         self.stream_chunks_around_player(8);
     }
 
+    fn sample_chip_floor_y(&self, pos: Vec3) -> f32 {
+        let base = pos.floor().as_ivec3();
+        for dy in 0..=8 {
+            let p = IVec3::new(base.x, base.y - dy, base.z);
+            let b = self.voxel_world.get_block(p);
+            if b.is_solid() {
+                let top_offset = if b == BlockId::STONE_SLAB { 0.5 } else { 1.0 };
+                let surface = p.y as f32 + top_offset;
+                if surface <= pos.y + 0.05 {
+                    return surface;
+                }
+            }
+        }
+        if pos.y >= FLAT_SURFACE_Y as f32 {
+            FLAT_SURFACE_Y as f32
+        } else {
+            pos.y - 0.5
+        }
+    }
+
     #[inline]
-    fn push_break_chip(&mut self, pos: Vec3, block: BlockId, is_micro: bool) {
+    fn push_break_chip(&mut self, pos: Vec3, block: BlockId, block_origin: IVec3, is_micro: bool) {
         let sky_light = self.voxel_world.sample_sky_light_at(pos);
+        let floor_y = self.sample_chip_floor_y(pos);
         self.break_chip_events.push(BreakChipEvent {
             pos,
+            block,
+            block_origin,
             color_rgb: block_chip_rgb(block),
             is_micro,
             tile_idx: block.def().tile_side as u32,
+            face_tiles: block_face_tiles(block),
             sky_light,
+            floor_y,
+            shatter_res: block.shatter_res(),
+            restitution: block.restitution(),
         });
     }
 
+    /// Resets any active progressive mining progress.
+    pub fn cancel_mining(&mut self) {
+        self.mining_target = None;
+        self.mining_progress = 0.0;
+    }
+
+    /// Advances data-driven progressive mining (returns `true` on the tick the target breaks).
+    /// Uses `1.0×` base `BlockDef::hardness_secs` in `Story` and brisk `0.32×` (min `0.02s`) in `Freeplay`.
+    /// Resets automatically whenever aim switches to a different block, flora plant, or micro-voxel cell.
+    pub fn step_mining(&mut self, dt: f32) -> bool {
+        let Some(hit) = self.aimed_hit else {
+            self.cancel_mining();
+            return false;
+        };
+        let Some(base_hardness) = hit_base_hardness_secs(&hit) else {
+            self.cancel_mining();
+            return false;
+        };
+        let key = mining_target_key(&hit);
+        if self.mining_target != Some(key) {
+            self.mining_target = Some(key);
+            self.mining_progress = 0.0;
+        }
+        let mode_scale = if self.world_meta.game_mode.is_story() {
+            1.0
+        } else {
+            0.32
+        };
+        let hardness = (base_hardness * mode_scale).max(0.02);
+        self.mining_progress = (self.mining_progress + dt.max(0.0) / hardness).clamp(0.0, 1.0);
+        if self.mining_progress >= 1.0 {
+            self.cancel_mining();
+            return self.break_aimed_block();
+        }
+        false
+    }
+
     /// Instantly breaks the aimed target: ground flora plant, tree cell (O(1) bucket update!),
-    /// legacy micro-voxel, or whole 1m / sculpted composite block — emitting sound + textured lit chip events.
+    /// legacy micro-voxel, or whole 1m / sculpted composite block — emitting sound + enriched chip events
+    /// and harvesting +1 into `survival_counts` in `Story` mode.
     pub fn break_aimed_block(&mut self) -> bool {
         let Some(hit) = self.aimed_hit else {
             return false;
         };
+        let is_story = self.world_meta.game_mode.is_story();
 
         // 1. Instant zero-lag breaking of ground flora (grass tufts, ferns, bluebells, red mushrooms)
         if let Some(flora_id) = hit.flora_id {
@@ -419,9 +739,12 @@ impl TesseraSim {
                 self.props_dirty = true;
                 let center = (removed.aabb_min + removed.aabb_max) * 0.5;
                 let block = removed.block_id();
+                if is_story {
+                    self.add_survival_block(block, 1);
+                }
                 self.sound_events
                     .push(SimSoundEvent::FloraBreak { pos: center, block });
-                self.push_break_chip(center, block, true);
+                self.push_break_chip(center, block, hit.block_pos, true);
                 return true;
             }
             return false;
@@ -435,12 +758,15 @@ impl TesseraSim {
                     .update_tree_colliders(&self.prop_mesh.colliders);
                 self.props_dirty = true;
                 let center = (hit.selection_min + hit.selection_max) * 0.5;
+                if is_story {
+                    self.add_survival_block(BlockId::WOOD, 1);
+                }
                 self.sound_events.push(SimSoundEvent::BlockBreak {
                     pos: center,
                     block: hit.block_id,
                     is_micro: false,
                 });
-                self.push_break_chip(center, hit.block_id, false);
+                self.push_break_chip(center, hit.block_id, hit.block_pos, false);
                 return true;
             }
             return false;
@@ -448,24 +774,30 @@ impl TesseraSim {
 
         // 3. Legacy single 0.125m micro-voxel breaking (for any older worlds)
         if let Some(micro_cell) = hit.micro_cell {
+            if !hit.block_id.breakable() {
+                return false;
+            }
             if self
                 .voxel_world
                 .set_micro_voxel(hit.block_pos, micro_cell, BlockId::AIR, true)
             {
                 let center = (hit.selection_min + hit.selection_max) * 0.5;
+                if is_story {
+                    self.add_survival_block(hit.block_id, 1);
+                }
                 self.sound_events.push(SimSoundEvent::BlockBreak {
                     pos: center,
                     block: hit.block_id,
                     is_micro: true,
                 });
-                self.push_break_chip(center, hit.block_id, true);
+                self.push_break_chip(center, hit.block_id, hit.block_pos, true);
                 return true;
             }
             return false;
         }
 
         // 4. Standard 1m block & sculpted composite block breaking (breaks as ONE whole unit; bedrock at -512 protected)
-        if hit.block_pos.y <= WORLD_MIN_Y {
+        if hit.block_pos.y <= WORLD_MIN_Y || !hit.block_id.breakable() {
             return false;
         }
         if self
@@ -477,25 +809,45 @@ impl TesseraSim {
             } else {
                 hit.block_pos.as_vec3() + Vec3::splat(0.5)
             };
+            if is_story {
+                self.add_survival_block(hit.block_id, 1);
+            }
             self.sound_events.push(SimSoundEvent::BlockBreak {
                 pos: center,
                 block: hit.block_id,
                 is_micro: false,
             });
-            self.push_break_chip(center, hit.block_id, false);
+            self.push_break_chip(center, hit.block_id, hit.block_pos, false);
             true
         } else {
             false
         }
     }
 
-    /// Places a sculpted composite block, ground flora plant, or standard 1m block at the aimed face
+    fn consume_survival_block(&mut self, block: BlockId) {
+        if self.world_meta.game_mode.is_story() {
+            if let Some(slot) = self.survival_counts.get_mut(block.0 as usize) {
+                *slot = slot.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Places a sculpted composite block, ground flora plant, fluid, or standard 1m block at the aimed face
     /// across the full inclusive vertical build range `-512..=512`.
+    /// Enforces strict anti-overlap against the player's body (for cubes, sculpted composites, and micro-voxels),
+    /// blocks overwriting non-replaceable cells, and prevents embedding blocks into sculpted tree trunks.
+    /// In `Story` mode, requires `block_count(block) > 0` and consumes 1 item on success.
     pub fn place_block_at_aim(&mut self, block: BlockId) -> bool {
         let Some(hit) = self.aimed_hit else {
             return false;
         };
         if hit.normal == IVec3::ZERO {
+            return false;
+        }
+        if block.is_air() || (!block.breakable() && !block.is_flora() && !block.is_water()) {
+            return false;
+        }
+        if self.world_meta.game_mode.is_story() && self.block_count(block) == 0 {
             return false;
         }
 
@@ -508,11 +860,18 @@ impl TesseraSim {
             if target_block.y < WORLD_MIN_Y || target_block.y > WORLD_MAX_Y {
                 return false;
             }
+            if !self.voxel_world.get_block(target_block).replaceable() {
+                return false;
+            }
+            let (bmin, bmax) = micro_cell_aabb(target_block, micro_local);
+            if !self.player().can_place_colliders(&[(bmin, bmax)]) {
+                return false;
+            }
             if self
                 .voxel_world
                 .set_micro_voxel(target_block, micro_local, block, true)
             {
-                let (bmin, bmax) = micro_cell_aabb(target_block, micro_local);
+                self.consume_survival_block(block);
                 self.sound_events.push(SimSoundEvent::BlockPlace {
                     pos: (bmin + bmax) * 0.5,
                     block,
@@ -525,6 +884,10 @@ impl TesseraSim {
 
         // 2. Place breakable ground flora (grass tuft, fern, bluebell, red mushroom)
         if let Some(kind) = FloraKind::from_block_id(block) {
+            let occupying = self.voxel_world.get_block(hit.place_pos);
+            if occupying.is_water() || !occupying.replaceable() {
+                return false;
+            }
             let base = if hit.normal == IVec3::Y {
                 Vec3::new(hit.hit_point.x, hit.selection_max.y, hit.hit_point.z)
             } else {
@@ -537,6 +900,13 @@ impl TesseraSim {
             if base.y < WORLD_MIN_Y as f32 || base.y > WORLD_MAX_Y as f32 {
                 return false;
             }
+            if self
+                .voxel_world
+                .get_block(base.floor().as_ivec3())
+                .is_water()
+            {
+                return false;
+            }
             let seed = ((base.x.to_bits() as u64).wrapping_mul(73856093))
                 ^ ((base.z.to_bits() as u64).wrapping_mul(83492791))
                 ^ (self.prop_mesh.flora_count() as u64).wrapping_mul(2654435761);
@@ -544,6 +914,7 @@ impl TesseraSim {
             self.voxel_world
                 .insert_flora_entry(inst.id, inst.aabb_min, inst.aabb_max, block);
             self.props_dirty = true;
+            self.consume_survival_block(block);
             self.sound_events.push(SimSoundEvent::BlockPlace {
                 pos: (inst.aabb_min + inst.aabb_max) * 0.5,
                 block,
@@ -562,20 +933,42 @@ impl TesseraSim {
             return false;
         }
 
-        // Prevent placing a solid full block overlapping the player's body AABB
-        if block.is_solid() && !block.is_subvoxel() {
-            let player_aabb = self.player().aabb();
-            let bmin = target.as_vec3();
-            let block_aabb = devand_physics::Aabb {
-                min: bmin,
-                max: bmin + Vec3::ONE,
-            };
-            if player_aabb.intersects(&block_aabb) {
+        // Only AIR or WATER may be replaced; never overwrite existing solid blocks or sparse micro-voxel cells
+        if !self.voxel_world.get_block(target).replaceable() {
+            return false;
+        }
+        if self.voxel_world.has_micro_block(target) {
+            return false;
+        }
+
+        // Prevent placing any solid block (full cube OR sculpted composite/subvoxel) overlapping the player
+        // or intersecting an existing sculpted tree trunk
+        if block.is_solid() {
+            let mut boxes = Vec::with_capacity(16);
+            block.collect_world_colliders(target, &mut boxes);
+            if !self.player().can_place_colliders(&boxes) {
+                return false;
+            }
+
+            let mut tree_boxes = Vec::with_capacity(16);
+            self.voxel_world.tree_cell_boxes(target, &mut tree_boxes);
+            if tree_boxes.iter().any(|&(tmin, tmax, _, is_foliage)| {
+                !is_foliage
+                    && boxes.iter().any(|&(bmin, bmax)| {
+                        bmin.x < tmax.x - 1e-3
+                            && bmax.x > tmin.x + 1e-3
+                            && bmin.y < tmax.y - 1e-3
+                            && bmax.y > tmin.y + 1e-3
+                            && bmin.z < tmax.z - 1e-3
+                            && bmax.z > tmin.z + 1e-3
+                    })
+            }) {
                 return false;
             }
         }
 
         if self.voxel_world.set_block(target, block, true) {
+            self.consume_survival_block(block);
             self.sound_events.push(SimSoundEvent::BlockPlace {
                 pos: target.as_vec3() + Vec3::splat(0.5),
                 block,
@@ -750,6 +1143,7 @@ impl TesseraSim {
         self.world_meta.player_yaw = yaw;
         self.world_meta.player_pitch = pitch;
         self.world_meta.last_played_unix = unix_now();
+        self.sync_survival_state_to_meta();
 
         save_world_meta(&self.worlds_root, &self.world_meta)?;
         let wpath = self.world_path();
@@ -1261,6 +1655,439 @@ mod tests {
         assert!(water_sounds
             .iter()
             .any(|e| matches!(e, SimSoundEvent::SwimStroke { .. })));
+
+        let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn polished_clearing_has_deep_pond_grounded_bridge_silky_overhang_sky_and_18_items() {
+        let sim = test_sim("clearing_polish");
+
+        // Strict rule: exact 18 inventory items, zero new blocks added
+        assert_eq!(devand_voxel::ALL_INVENTORY_ITEMS.len(), 18);
+
+        // Pond center is a clean 3-block-deep swimming basin (y = 13..=15) with glowing floor lantern
+        for y in (FLAT_SURFACE_Y - 3)..FLAT_SURFACE_Y {
+            assert_eq!(
+                sim.voxel_world.get_block(IVec3::new(7, y, 9)),
+                BlockId::WATER,
+                "Pond center at y={y} must be navigable water"
+            );
+        }
+        assert_eq!(
+            sim.voxel_world.get_block(IVec3::new(7, FLAT_SURFACE_Y - 4, 8)),
+            BlockId::AMBER_LANTERN
+        );
+
+        // Old awkward floating mid-air test platforms are gone; grounded ruin bridge arch stands cleanly
+        assert_eq!(
+            sim.voxel_world.get_block(IVec3::new(-11, FLAT_SURFACE_Y + 4, 19)),
+            BlockId::AIR
+        );
+        assert_eq!(
+            sim.voxel_world.get_block(IVec3::new(-11, FLAT_SURFACE_Y + 4, 26)),
+            BlockId::AIR
+        );
+        assert_eq!(
+            sim.voxel_world.get_block(IVec3::new(-11, FLAT_SURFACE_Y, 9)),
+            BlockId::CARVED_PILLAR
+        );
+
+        // Silky overhang skylight under the grounded bridge arch (y = 16, z = 11): smooth partial shade, not pitch black!
+        let arch_sky = sim
+            .voxel_world
+            .sample_sky_light_at(Vec3::new(-8.5, FLAT_SURFACE_Y as f32 + 0.5, 11.5));
+        assert!(
+            arch_sky >= 0.75 && arch_sky < 1.0,
+            "Open-air ruin bridge arch should have silky soft overhang skylight (0.75..1.0), got {arch_sky}"
+        );
+
+        // Meanwhile dark enclosed sanctuary back corner remains authentically dim
+        let sanctuary_sky = sim
+            .voxel_world
+            .sample_sky_light_at(Vec3::new(15.5, FLAT_SURFACE_Y as f32 + 3.5, -4.5));
+        assert!(
+            sanctuary_sky < 0.35,
+            "Enclosed sanctuary back corner should stay deeply moody (< 0.35), got {sanctuary_sky}"
+        );
+
+        let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn story_mode_mining_harvesting_finite_stacks_fall_damage_drowning_and_freeplay_rules() {
+        let mut sim = test_sim("story_vs_freeplay");
+        let dt = 1.0 / 60.0;
+
+        // 1. Default Freeplay: unlimited placement, instant break, full health & air
+        assert_eq!(sim.game_mode(), GameMode::Freeplay);
+        assert_eq!(sim.player_health(), 20.0);
+        assert_eq!(sim.player_air(), 10.0);
+        sim.player_mut().flying = true;
+
+        // 2. Switch to Story mode: disables flight immediately & provides starter stacks
+        sim.set_game_mode(GameMode::Story);
+        assert_eq!(sim.game_mode(), GameMode::Story);
+        assert!(!sim.player().flying, "Switching to Story mode must disable flight");
+        assert_eq!(sim.block_count(BlockId::WOOD), 6);
+        assert_eq!(sim.block_count(BlockId::STONE), 8);
+        assert_eq!(sim.block_count(BlockId::AMBER_LANTERN), 2);
+        assert_eq!(sim.block_count(BlockId::GRASS), 0);
+
+        // Finite placement rejects blocks with count == 0 and decrements count on placement
+        sim.aimed_hit = raycast_world(
+            &sim.voxel_world,
+            Vec3::new(0.5, 18.0, 12.5),
+            Vec3::NEG_Y,
+            5.0,
+        );
+        assert!(
+            !sim.place_block_at_aim(BlockId::GRASS),
+            "Story mode must reject placing a block with 0 count"
+        );
+        assert!(sim.place_block_at_aim(BlockId::STONE));
+        assert_eq!(sim.block_count(BlockId::STONE), 7);
+
+        // 3. Progressive mining (`step_mining`): Stone takes 1.12s in Story, emits enriched chips + harvests +1
+        let _ = sim.drain_break_chips();
+        sim.aimed_hit = raycast_world(
+            &sim.voxel_world,
+            Vec3::new(0.5, 19.0, 12.5),
+            Vec3::NEG_Y,
+            5.0,
+        );
+        assert_eq!(sim.aimed_hit.unwrap().block_id, BlockId::STONE);
+        assert_eq!(sim.aimed_hardness_secs(), Some(1.12));
+        assert!(!sim.step_mining(0.35));
+        assert!(
+            sim.mining_progress() > 0.28 && sim.mining_progress() < 0.35,
+            "0.35 / 1.12 should be ~0.3125, got {}",
+            sim.mining_progress()
+        );
+        assert!(!sim.step_mining(0.35));
+        assert!(
+            sim.mining_progress() > 0.60 && sim.mining_progress() < 0.65,
+            "0.70 / 1.12 should be ~0.625, got {}",
+            sim.mining_progress()
+        );
+        assert!(sim.step_mining(0.45), "Stone should finish breaking once >= 1.12s");
+        assert_eq!(sim.mining_progress(), 0.0);
+        assert_eq!(sim.block_count(BlockId::STONE), 8, "Breaking stone in Story harvests +1");
+        let chips = sim.drain_break_chips();
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].block, BlockId::STONE);
+        assert_eq!(chips[0].block_origin, IVec3::new(0, FLAT_SURFACE_Y, 12));
+        assert_eq!(chips[0].shatter_res, 4);
+        assert!((chips[0].restitution - 0.44).abs() < 1e-4);
+        assert_eq!(chips[0].face_tiles, [tiles::STONE; 6]);
+        assert!((chips[0].floor_y - FLAT_SURFACE_Y as f32).abs() < 1e-4);
+
+        // Multi-face GRASS chip check (`GRASS_TOP`, `GRASS_SIDE`, `DIRT`)
+        sim.voxel_world
+            .set_block(IVec3::new(0, FLAT_SURFACE_Y - 1, 12), BlockId::GRASS, false);
+        sim.aimed_hit = raycast_world(
+            &sim.voxel_world,
+            Vec3::new(0.5, 18.0, 12.5),
+            Vec3::NEG_Y,
+            5.0,
+        );
+        assert_eq!(sim.aimed_hit.unwrap().block_id, BlockId::GRASS);
+        assert!(sim.break_aimed_block());
+        assert_eq!(sim.block_count(BlockId::GRASS), 1);
+        let grass_chips = sim.drain_break_chips();
+        assert_eq!(
+            grass_chips[0].face_tiles,
+            [
+                tiles::GRASS_SIDE,
+                tiles::GRASS_SIDE,
+                tiles::GRASS_TOP,
+                tiles::DIRT,
+                tiles::GRASS_SIDE,
+                tiles::GRASS_SIDE,
+            ]
+        );
+
+        // 4. Fall damage in Story mode: high drop (>12 m/s impact) reduces player_health
+        {
+            let mut p = sim.player_mut();
+            p.pos = Vec3::new(0.5, FLAT_SURFACE_Y as f32 + 8.0, 16.5);
+            p.prev_pos = p.pos;
+            p.vel = Vec3::ZERO;
+            p.on_ground = false;
+        }
+        for _ in 0..70 {
+            sim.tick(MoveInput::default().with_fly_toggle(true), dt, true);
+            assert!(!sim.player().flying, "Story tick must strictly prevent flight");
+        }
+        let health_after_fall = sim.player_health();
+        assert!(
+            health_after_fall < 20.0 && health_after_fall > 0.0,
+            "High fall in Story mode must deal fall damage (health={health_after_fall})"
+        );
+
+        // 5. Underwater air drain & gentle surface refill + regeneration
+        {
+            let mut p = sim.player_mut();
+            p.pos = Vec3::new(7.5, FLAT_SURFACE_Y as f32 - 3.0, 9.0);
+            p.prev_pos = p.pos;
+            p.vel = Vec3::ZERO;
+        }
+        for _ in 0..180 {
+            sim.tick(MoveInput::default(), dt, true);
+        }
+        assert!(
+            sim.player_air() < 8.0,
+            "Staying submerged in Story mode must drain breath (air={})",
+            sim.player_air()
+        );
+
+        // Persist survival counts via save_world and verify world_meta sync
+        let _ = sim.save_world();
+        assert!(sim
+            .world_meta
+            .survival_counts
+            .iter()
+            .any(|(k, c)| k == "stone" && *c == 8));
+
+        // Switching back to Freeplay restores full health & air
+        sim.set_game_mode(GameMode::Freeplay);
+        assert_eq!(sim.player_health(), 20.0);
+        assert_eq!(sim.player_air(), 10.0);
+
+        let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn block_hardness_progression_in_story_and_freeplay_and_preview() {
+        let mut sim = test_sim("hardness_modes");
+
+        // Place blocks with distinct BlockDef hardness values side-by-side
+        let dirt_pos = IVec3::new(2, FLAT_SURFACE_Y, 12);
+        let wood_pos = IVec3::new(3, FLAT_SURFACE_Y, 12);
+        let stone_pos = IVec3::new(4, FLAT_SURFACE_Y, 12);
+        let post_pos = IVec3::new(5, FLAT_SURFACE_Y, 12);
+        sim.voxel_world.set_block(dirt_pos, BlockId::DIRT, false);
+        sim.voxel_world.set_block(wood_pos, BlockId::WOOD, false);
+        sim.voxel_world.set_block(stone_pos, BlockId::STONE, false);
+        sim.voxel_world.set_block(post_pos, BlockId::LANTERN_POST, false);
+
+        let aim_top = |sim: &mut TesseraSim, p: IVec3| {
+            sim.aimed_hit = raycast_world(
+                &sim.voxel_world,
+                Vec3::new(p.x as f32 + 0.5, p.y as f32 + 2.5, p.z as f32 + 0.5),
+                Vec3::NEG_Y,
+                5.0,
+            );
+        };
+
+        // 1. Freeplay uses 0.32x hardness scale while preserving relative progression
+        assert_eq!(sim.game_mode(), GameMode::Freeplay);
+        aim_top(&mut sim, dirt_pos);
+        assert_eq!(sim.aimed_hardness_secs(), Some(0.34));
+        // Dirt in Freeplay: 0.34 * 0.32 = 0.1088s
+        assert!(!sim.step_mining(0.06));
+        assert!(sim.mining_progress() > 0.50 && sim.mining_progress() < 0.62);
+        assert!(sim.step_mining(0.06), "Dirt breaks in ~0.109s in Freeplay");
+        assert_eq!(sim.voxel_world.get_block(dirt_pos), BlockId::AIR);
+
+        // Stone in Freeplay: 1.12 * 0.32 = 0.3584s (significantly longer than Dirt)
+        aim_top(&mut sim, stone_pos);
+        assert_eq!(sim.aimed_hardness_secs(), Some(1.12));
+        assert!(!sim.step_mining(0.18));
+        assert!(sim.mining_progress() > 0.45 && sim.mining_progress() < 0.56);
+        // Switching aim to Wood resets progress immediately
+        aim_top(&mut sim, wood_pos);
+        assert!(!sim.step_mining(0.05));
+        assert!(
+            sim.mining_progress() < 0.30,
+            "Switching target must reset mining progress (got {})",
+            sim.mining_progress()
+        );
+        // Preview clamp check (0.0..=0.99)
+        sim.set_mining_progress_preview(1.5);
+        assert!((sim.mining_progress() - 0.99).abs() < 1e-6);
+        sim.set_mining_progress_preview(0.42);
+        assert!((sim.mining_progress() - 0.42).abs() < 1e-6);
+
+        // 2. Story mode uses 1.0x full BlockDef hardness (LANTERN_POST = 1.30s > WOOD = 0.65s)
+        sim.set_game_mode(GameMode::Story);
+        aim_top(&mut sim, wood_pos);
+        assert_eq!(sim.aimed_hardness_secs(), Some(0.65));
+        assert!(!sim.step_mining(0.35));
+        assert!(sim.step_mining(0.35), "Wood breaks in 0.65s in Story mode");
+        assert_eq!(sim.voxel_world.get_block(wood_pos), BlockId::AIR);
+
+        aim_top(&mut sim, post_pos);
+        assert_eq!(sim.aimed_hardness_secs(), Some(1.30));
+        assert!(!sim.step_mining(0.65));
+        assert!(
+            sim.mining_progress() > 0.48 && sim.mining_progress() < 0.52,
+            "LANTERN_POST at 0.65s / 1.30s should be ~0.50, got {}",
+            sim.mining_progress()
+        );
+        assert!(!sim.step_mining(0.55));
+        assert!(sim.step_mining(0.15), "LANTERN_POST breaks once >= 1.30s");
+        let chips = sim.drain_break_chips();
+        let last_chip = chips.last().expect("LANTERN_POST should emit enriched chip");
+        assert_eq!(last_chip.block, BlockId::LANTERN_POST);
+        assert_eq!(last_chip.block_origin, post_pos);
+        assert_eq!(last_chip.shatter_res, 3);
+        assert!((last_chip.restitution - 0.40).abs() < 1e-4);
+
+        // Bedrock returns None for aimed_hardness_secs
+        sim.aimed_hit = Some(RaycastHit {
+            block_pos: IVec3::new(0, WORLD_MIN_Y, 0),
+            place_pos: IVec3::new(0, WORLD_MIN_Y + 1, 0),
+            normal: IVec3::Y,
+            block_id: BlockId::STONE,
+            is_tree: false,
+            distance: 2.0,
+            hit_point: Vec3::new(0.5, WORLD_MIN_Y as f32 + 1.0, 0.5),
+            selection_min: Vec3::new(0.0, WORLD_MIN_Y as f32, 0.0),
+            selection_max: Vec3::new(1.0, WORLD_MIN_Y as f32 + 1.0, 1.0),
+            flora_id: None,
+            micro_cell: None,
+            micro_place_cell: None,
+        });
+        assert_eq!(sim.aimed_hardness_secs(), None);
+        assert!(!sim.step_mining(5.0));
+
+        let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn strict_placement_anti_overlap_composites_micro_water_and_overhead_slab() {
+        let mut sim = test_sim("strict_placement");
+
+        // Stand player solidly at (4.5, 16.0, 12.5) -> occupies cells (4, 16, 12) and (4, 17, 12), head at 17.80
+        {
+            let mut p = sim.player_mut();
+            p.pos = Vec3::new(4.5, FLAT_SURFACE_Y as f32, 12.5);
+            p.prev_pos = p.pos;
+            p.vel = Vec3::ZERO;
+        }
+
+        let make_place_hit = |target: IVec3, normal: IVec3| RaycastHit {
+            block_pos: target - normal,
+            place_pos: target,
+            normal,
+            block_id: BlockId::GRASS,
+            is_tree: false,
+            distance: 2.0,
+            hit_point: target.as_vec3() + Vec3::splat(0.5),
+            selection_min: (target - normal).as_vec3(),
+            selection_max: (target - normal).as_vec3() + Vec3::ONE,
+            flora_id: None,
+            micro_cell: None,
+            micro_place_cell: Some(IVec3::new(4, 2, 4)),
+        };
+
+        // 1. Reject placing full cube AND every sculpted composite/subvoxel overlapping player's feet/body
+        let feet_cell = IVec3::new(4, FLAT_SURFACE_Y, 12);
+        sim.aimed_hit = Some(make_place_hit(feet_cell, IVec3::Y));
+        for block in [
+            BlockId::STONE,
+            BlockId::STONE_SLAB,
+            BlockId::CARVED_PILLAR,
+            BlockId::LANTERN_POST,
+            BlockId::BRANCH_CLUSTER,
+        ] {
+            assert!(
+                !sim.place_block_at_aim(block),
+                "Placing {:?} inside player's feet cell MUST be rejected",
+                block
+            );
+            assert_eq!(sim.voxel_world.get_block(feet_cell), BlockId::AIR);
+        }
+
+        // Also reject overlapping legacy 0.125m micro-voxel inside player's legs
+        assert!(
+            !sim.place_block_at_aim(BlockId::MICRO_STONE),
+            "Placing MICRO_STONE overlapping player legs MUST be rejected"
+        );
+        assert!(!sim.voxel_world.has_micro_block(feet_cell));
+
+        // Reject torso/head cell overlap too
+        let head_cell = IVec3::new(4, FLAT_SURFACE_Y + 1, 12);
+        sim.aimed_hit = Some(make_place_hit(head_cell, IVec3::X));
+        for block in [
+            BlockId::STONE,
+            BlockId::CARVED_PILLAR,
+            BlockId::LANTERN_POST,
+            BlockId::BRANCH_CLUSTER,
+        ] {
+            assert!(
+                !sim.place_block_at_aim(block),
+                "Placing {:?} inside player's head cell MUST be rejected",
+                block
+            );
+        }
+
+        // Reject invalid AIR placement & overwriting an existing non-replaceable block
+        let solid_ground = IVec3::new(4, FLAT_SURFACE_Y - 1, 12);
+        sim.aimed_hit = Some(make_place_hit(solid_ground, IVec3::Y));
+        assert!(
+            !sim.place_block_at_aim(BlockId::STONE),
+            "Must never overwrite an existing non-replaceable block"
+        );
+        sim.aimed_hit = Some(make_place_hit(IVec3::new(6, FLAT_SURFACE_Y, 12), IVec3::Y));
+        assert!(!sim.place_block_at_aim(BlockId::AIR), "AIR cannot be placed");
+
+        // 2. Allow placing a non-overlapping micro-voxel beside the player
+        assert!(
+            sim.place_block_at_aim(BlockId::MICRO_STONE),
+            "Non-overlapping micro-voxel placement should succeed"
+        );
+        assert!(sim.voxel_world.has_micro_block(IVec3::new(6, FLAT_SURFACE_Y, 12)));
+
+        // Reject placing a full block on top of an occupied micro-voxel cell
+        assert!(
+            !sim.place_block_at_aim(BlockId::STONE),
+            "Must not place a 1m block over an occupied micro-voxel cell"
+        );
+
+        // 3. Allow placing STONE_SLAB directly above the player's head (y = 18 > head 17.80)
+        let above_head = IVec3::new(4, FLAT_SURFACE_Y + 2, 12);
+        sim.aimed_hit = Some(make_place_hit(above_head, IVec3::X));
+        assert!(
+            sim.place_block_at_aim(BlockId::STONE_SLAB),
+            "Placing STONE_SLAB above player's head (y=18) MUST be allowed"
+        );
+        assert_eq!(sim.voxel_world.get_block(above_head), BlockId::STONE_SLAB);
+
+        // 4. Allow replacing WATER in the pond with a solid block, while rejecting flora inside WATER
+        let pond_water = IVec3::new(7, FLAT_SURFACE_Y - 1, 9);
+        assert_eq!(sim.voxel_world.get_block(pond_water), BlockId::WATER);
+        sim.aimed_hit = Some(make_place_hit(pond_water, IVec3::Y));
+        assert!(
+            !sim.place_block_at_aim(BlockId::FERN),
+            "Ground flora must not be placed inside WATER"
+        );
+        assert!(
+            sim.place_block_at_aim(BlockId::STONE),
+            "Solid blocks MUST be allowed to replace WATER"
+        );
+        assert_eq!(sim.voxel_world.get_block(pond_water), BlockId::STONE);
+
+        // 5. Reject embedding a solid block inside a sculpted tree trunk cell
+        let trunk_cell = *sim
+            .voxel_world
+            .tree_cells
+            .iter()
+            .find_map(|(pos, boxes)| {
+                if pos.y == FLAT_SURFACE_Y && boxes.iter().any(|&(_, _, _, is_foliage)| !is_foliage)
+                {
+                    Some(pos)
+                } else {
+                    None
+                }
+            })
+            .expect("Woodland grove should have a trunk cell at surface Y");
+        sim.aimed_hit = Some(make_place_hit(trunk_cell, IVec3::Y));
+        assert!(
+            !sim.place_block_at_aim(BlockId::STONE),
+            "Solid block placement inside an existing tree trunk cell MUST be rejected"
+        );
 
         let _ = std::fs::remove_dir_all(sim.worlds_dir());
     }

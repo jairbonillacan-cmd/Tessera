@@ -13,7 +13,7 @@ pub struct CloudLayerSpec {
     pub index: usize,
     pub name: &'static str,
     pub altitude: f32,
-    pub tier_heights: [f32; 4], // [empty, low, mid, towering]
+    pub tier_heights: [f32; 6], // [empty, t1, t2, t3, t4, t5] (5 sculpted cumulus height tiers!)
     pub cell_size: f32,
     pub grid_half: i32,
     pub freq: f32,
@@ -23,11 +23,11 @@ pub struct CloudLayerSpec {
     pub threshold_hi: f32,
 }
 
-/// Three altitude-smart synchronized 3D volumetric cloud decks spanning the tall `-512..+512` sky:
+/// Three altitude-smart synchronized 5-tier 3D volumetric cloud decks spanning the tall `-512..+512` sky:
 /// - Layer 0 (y = 112..126): Low Fair-Weather Cumulus -> spacious above trees, soft shadow (~34%),
 ///   dissolves softly when soaring high above `y > 320`.
-/// - Layer 1 (y = 212..246): Mid Towering Cumulus -> majestic multi-tiered crowns & sky-blue undersides,
-///   strong dramatic shadow (~74%).
+/// - Layer 1 (y = 212..246): Mid Towering Cumulus -> majestic 5-tier sculpted cumulus crowns &
+///   cool sky-blue clefted undersides, strong dramatic shadow (~74%).
 /// - Layer 2 (y = 360..378): High Stratospheric Altocumulus -> delicate high deck sharpening as you climb,
 ///   subtle shadow (~24%).
 /// Parameters mirror `shaders/common.slang` 1:1 so 3D cloud geometry, layered ground shadows,
@@ -37,7 +37,7 @@ pub const CLOUD_LAYERS: [CloudLayerSpec; 3] = [
         index: 0,
         name: "Low Fair-Weather Cumulus",
         altitude: 112.0,
-        tier_heights: [0.0, 4.5, 9.0, 14.0],
+        tier_heights: [0.0, 2.8, 5.6, 8.6, 11.4, 14.0],
         cell_size: 9.0,
         grid_half: 36,
         freq: 0.0135,
@@ -50,7 +50,7 @@ pub const CLOUD_LAYERS: [CloudLayerSpec; 3] = [
         index: 1,
         name: "Mid Towering Cumulus",
         altitude: 212.0,
-        tier_heights: [0.0, 11.0, 22.0, 34.0],
+        tier_heights: [0.0, 6.5, 13.5, 20.5, 27.5, 34.0],
         cell_size: 15.0,
         grid_half: 34,
         freq: 0.0080,
@@ -63,7 +63,7 @@ pub const CLOUD_LAYERS: [CloudLayerSpec; 3] = [
         index: 2,
         name: "High Stratospheric Altocumulus",
         altitude: 360.0,
-        tier_heights: [0.0, 6.0, 12.0, 18.0],
+        tier_heights: [0.0, 3.6, 7.2, 11.0, 14.6, 18.0],
         cell_size: 24.0,
         grid_half: 30,
         freq: 0.0052,
@@ -109,47 +109,67 @@ fn value_noise_2d(px: f32, py: f32) -> f32 {
     ab + (cd - ab) * fy
 }
 
+/// Domain-warped 3-octave billow FBM cloud density field, mirrored 1:1 in `shaders/common.slang`!
 pub fn eval_cloud_layer_density(spec: &CloudLayerSpec, wx: f32, wz: f32) -> f32 {
     let px = wx * spec.freq + spec.seed_offset[0];
     let pz = wz * spec.freq + spec.seed_offset[1];
-    let n1 = value_noise_2d(px, pz);
-    let n2 = value_noise_2d(px * 2.25 + 19.3, pz * 2.25 + 41.7);
-    let d = n1 * 0.68 + n2 * 0.32;
+    // Smooth low-frequency domain warp creates sweeping organic cumulus lobes (zero axis grid feel!)
+    let warp_x = (value_noise_2d(px * 0.52 + 3.1, pz * 0.52 + 7.4) - 0.5) * 0.62;
+    let warp_z = (value_noise_2d(px * 0.52 + 17.2, pz * 0.52 - 5.8) - 0.5) * 0.62;
+    let qx = px + warp_x;
+    let qz = pz + warp_z;
+
+    let o1 = value_noise_2d(qx, qz);
+    let o2 = value_noise_2d(qx * 1.85 + 19.3, qz * 1.85 + 41.7);
+    let o3 = value_noise_2d(qx * 3.10 + 53.7, qz * 3.10 + 11.9);
+    let b2 = ((o2 * 2.0 - 1.0).abs() * 1.35).min(1.0);
+    let b3 = ((o3 * 2.0 - 1.0).abs() * 1.35).min(1.0);
+    let d = o1 * 0.62 + (o2 * 0.68 + b2 * 0.32) * 0.27 + (o3 * 0.65 + b3 * 0.35) * 0.11;
+
     let t = ((d - spec.threshold_lo) / (spec.threshold_hi - spec.threshold_lo)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+pub fn cloud_density_to_tier(d: f32) -> u8 {
+    if d > 0.80 {
+        5
+    } else if d > 0.62 {
+        4
+    } else if d > 0.42 {
+        3
+    } else if d > 0.22 {
+        2
+    } else if d > 0.06 {
+        1
+    } else {
+        0
+    }
 }
 
 /// Returns which cloud layer (if any) currently encloses `world_pos` (used by HUD & `/pos`).
 pub fn cloud_layer_at_pos(world_pos: glam::Vec3, elapsed: f32) -> Option<&'static CloudLayerSpec> {
     for spec in &CLOUD_LAYERS {
-        let max_y = spec.altitude + spec.tier_heights[3];
+        let max_y = spec.altitude + spec.tier_heights[5];
         if world_pos.y >= spec.altitude && world_pos.y <= max_y {
             let cx = world_pos.x - elapsed * spec.drift[0];
             let cz = world_pos.z - elapsed * spec.drift[1];
             let d = eval_cloud_layer_density(spec, cx, cz);
-            if d > 0.08 {
-                let tier_h = if d > 0.72 {
-                    spec.tier_heights[3]
-                } else if d > 0.36 {
-                    spec.tier_heights[2]
-                } else {
-                    spec.tier_heights[1]
-                };
-                if world_pos.y <= spec.altitude + tier_h {
-                    return Some(spec);
-                }
+            let tier = cloud_density_to_tier(d);
+            if tier > 0 && world_pos.y <= spec.altitude + spec.tier_heights[tier as usize] {
+                return Some(spec);
             }
         }
     }
     None
 }
 
-/// Builds a seamless 3D multi-tiered volumetric cloud mesh for a specific `CloudLayerSpec`
+/// Builds a seamless 5-tier 3D volumetric cloud mesh for a specific `CloudLayerSpec`
 /// centered around `(origin_x, origin_z)` using full **2D greedy merging**:
 /// - Bottom underside (`-Y`): merges all occupied cells across the cloud footprint into large seamless quads.
-/// - Top crowns (`+Y`): merges adjacent same-tier cells per height tier (`1..=3`) into large seamless quads.
+/// - Top crowns (`+Y`): merges adjacent same-tier cells per height tier (`1..=5`) into large seamless quads.
 /// - Side faces (`±X`, `±Z`): run-length merges adjacent same-`(neighbor_tier, tier)` spans into long walls.
-/// Zero internal grid seams and ~75%+ fewer triangles than naive per-cell emission!
+/// Zero internal grid seams and >50% fewer triangles than naive per-cell emission!
 pub fn build_3d_cloud_layer_mesh(
     spec: &CloudLayerSpec,
     origin_x: f32,
@@ -168,16 +188,7 @@ pub fn build_3d_cloud_layer_mesh(
             let wx = origin_grid_x + (gx as f32 + 0.5) * spec.cell_size;
             let wz = origin_grid_z + (gz as f32 + 0.5) * spec.cell_size;
             let d = eval_cloud_layer_density(spec, wx, wz);
-            let tier = if d > 0.72 {
-                3
-            } else if d > 0.36 {
-                2
-            } else if d > 0.08 {
-                1
-            } else {
-                0
-            };
-            tiers[gx + gz * dim] = tier;
+            tiers[gx + gz * dim] = cloud_density_to_tier(d);
         }
     }
 
@@ -215,9 +226,9 @@ pub fn build_3d_cloud_layer_mesh(
     );
 
     // -------------------------------------------------------------------------
-    // 2. Top Crown Faces (+Y): 2D Greedy Merge per height tier (1, 2, 3)
+    // 2. Top Crown Faces (+Y): 2D Greedy Merge per height tier (1..=5)
     // -------------------------------------------------------------------------
-    for target_tier in 1u8..=3u8 {
+    for target_tier in 1u8..=5u8 {
         let mut any = false;
         for i in 0..(dim * dim) {
             let hit = tiers[i] == target_tier;
@@ -228,7 +239,7 @@ pub fn build_3d_cloud_layer_mesh(
             continue;
         }
         let y1 = spec.altitude + spec.tier_heights[target_tier as usize];
-        let top_h = (target_tier as f32) / 3.0;
+        let top_h = (target_tier as f32) / 5.0;
         greedy_emit_horizontal_plane(
             &mut mask,
             dim,
@@ -276,8 +287,8 @@ pub fn build_3d_cloud_layer_mesh(
                 let z1 = z0 + run as f32 * spec.cell_size;
                 let sy0 = spec.altitude + spec.tier_heights[nt as usize];
                 let y1 = spec.altitude + spec.tier_heights[tier as usize];
-                let h0 = (nt as f32) / 3.0;
-                let top_h = (tier as f32) / 3.0;
+                let h0 = (nt as f32) / 5.0;
+                let top_h = (tier as f32) / 5.0;
                 push_quad(
                     &mut vertices,
                     &mut indices,
@@ -320,8 +331,8 @@ pub fn build_3d_cloud_layer_mesh(
                 let x1 = x0 + run as f32 * spec.cell_size;
                 let sy0 = spec.altitude + spec.tier_heights[nt as usize];
                 let y1 = spec.altitude + spec.tier_heights[tier as usize];
-                let h0 = (nt as f32) / 3.0;
-                let top_h = (tier as f32) / 3.0;
+                let h0 = (nt as f32) / 5.0;
+                let top_h = (tier as f32) / 5.0;
                 push_quad(
                     &mut vertices,
                     &mut indices,
@@ -461,21 +472,24 @@ mod tests {
             let mut tiers_check = vec![0u8; dim * dim];
             let origin_gx = -(spec.grid_half as f32) * spec.cell_size;
             let origin_gz = -(spec.grid_half as f32) * spec.cell_size;
+            let mut tier_hits = [0usize; 6];
             for gz in 0..dim {
                 for gx in 0..dim {
                     let wx = origin_gx + (gx as f32 + 0.5) * spec.cell_size;
                     let wz = origin_gz + (gz as f32 + 0.5) * spec.cell_size;
                     let d = eval_cloud_layer_density(spec, wx, wz);
-                    tiers_check[gx + gz * dim] = if d > 0.72 {
-                        3
-                    } else if d > 0.36 {
-                        2
-                    } else if d > 0.08 {
-                        1
-                    } else {
-                        0
-                    };
+                    let t = cloud_density_to_tier(d);
+                    tiers_check[gx + gz * dim] = t;
+                    tier_hits[t as usize] += 1;
                 }
+            }
+            for tier_idx in 1..=5 {
+                assert!(
+                    tier_hits[tier_idx] > 0,
+                    "Layer {} should populate all 5 sculpted height tiers (tier {} was empty)",
+                    spec.name,
+                    tier_idx
+                );
             }
             let get_t = |gx: i32, gz: i32| -> u8 {
                 if gx < 0 || gz < 0 || gx >= dim as i32 || gz >= dim as i32 {
@@ -502,7 +516,7 @@ mod tests {
             let greedy_total_quads = indices.len() / 6;
             let reduction_pct = 100.0 * (1.0 - greedy_total_quads as f32 / naive_total_quads as f32);
             println!(
-                "Cloud layer '{}': naive={} quads -> greedy={} quads ({:.1}% reduction)",
+                "Cloud layer '{}' (5-tier): naive={} quads -> greedy={} quads ({:.1}% reduction)",
                 spec.name, naive_total_quads, greedy_total_quads, reduction_pct
             );
             assert!(
@@ -516,20 +530,20 @@ mod tests {
 
         // Verify altitude specs match Layer 0 (112..126), Layer 1 (212..246), Layer 2 (360..378)
         assert_eq!(CLOUD_LAYERS[0].altitude, 112.0);
-        assert_eq!(CLOUD_LAYERS[0].altitude + CLOUD_LAYERS[0].tier_heights[3], 126.0);
+        assert_eq!(CLOUD_LAYERS[0].altitude + CLOUD_LAYERS[0].tier_heights[5], 126.0);
         assert_eq!(CLOUD_LAYERS[1].altitude, 212.0);
-        assert_eq!(CLOUD_LAYERS[1].altitude + CLOUD_LAYERS[1].tier_heights[3], 246.0);
+        assert_eq!(CLOUD_LAYERS[1].altitude + CLOUD_LAYERS[1].tier_heights[5], 246.0);
         assert_eq!(CLOUD_LAYERS[2].altitude, 360.0);
-        assert_eq!(CLOUD_LAYERS[2].altitude + CLOUD_LAYERS[2].tier_heights[3], 378.0);
+        assert_eq!(CLOUD_LAYERS[2].altitude + CLOUD_LAYERS[2].tier_heights[5], 378.0);
 
-        // Find a dense interior coordinate inside Layer 1 (Mid Towering Cumulus) for live visual tests
+        // Find a dense tier-5 interior coordinate inside Layer 1 (Mid Towering Cumulus)
         let mut found = None;
-        'outer: for ix in -20..=20 {
-            for iz in -20..=20 {
+        'outer: for ix in -24..=24 {
+            for iz in -24..=24 {
                 let x = ix as f32 * CLOUD_LAYERS[1].cell_size;
                 let z = iz as f32 * CLOUD_LAYERS[1].cell_size;
-                if eval_cloud_layer_density(&CLOUD_LAYERS[1], x, z) > 0.72 {
-                    let pos = glam::Vec3::new(x, CLOUD_LAYERS[1].altitude + 12.0, z);
+                if eval_cloud_layer_density(&CLOUD_LAYERS[1], x, z) > 0.80 {
+                    let pos = glam::Vec3::new(x, CLOUD_LAYERS[1].altitude + 18.0, z);
                     if let Some(layer) = cloud_layer_at_pos(pos, 0.0) {
                         if layer.index == 1 {
                             found = Some((x, pos.y, z));

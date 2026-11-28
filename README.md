@@ -19,7 +19,7 @@ Next-generation voxel survival game (**Tessera**) and custom Rust + Vulkan 1.3/1
 - **Procedural 3D Spatial Audio (`devand_audio` / `cpal`)**: 32-voice organic Foley synthesis per block material, footsteps, jumping/landing, swimming splashes, live 460 Hz underwater low-pass filter, and true pause freeze
 - **World, Flora & Sculpted Architectural Blocks**: `32³` palette-compressed chunks, parallel `rayon` Binary Greedy Meshing (**5.6× speedup**), sculpted breakable `0.25 m` trees & flora, whole-unit sculpted architectural blocks (`Carved Stone Pillar`, `Stone Lantern Post`, `Timber Crossbeam`, `Carved Stone Slab`, `Mossy Ruin Plinth`), and `zstd` chunk persistence
 - **60 Hz Fixed-Timestep Swept-AABB Physics (`hecs` ECS)** with render interpolation, true zero-tremor pause, smooth walking, swimming/buoyancy, sprint-flying (`~2.6×` + dynamic FOV), continuous block placement, and 4 cameras (**First Person**, **Third Person Back**, **Third Person Front**, **Isometric**) + articulated explorer & 1:1 3D held models
-- **Native Rust GPU Launcher (`iced` 0.14)** with World Manager, Quality Presets, Audio Settings, built-in **Changelog** tab (linking to [`docs/changelog.html`](docs/changelog.html)) & live console + **`egui` HUD, Full Inventory (`E`), Chat (`T`/`/`), & `F3` Diagnostics**
+- **Native Rust GPU Launcher (`iced` 0.14)** with local version selection, quality presets, audio settings, searchable **Release News** & live console + **`egui` HUD, Full Inventory (`E`), Chat (`T`/`/`), & `F3` Diagnostics**
 
 ---
 
@@ -35,7 +35,7 @@ Next-generation voxel survival game (**Tessera**) and custom Rust + Vulkan 1.3/1
 | `crates/devand_render` | Full HDR PBR renderer, 32×32 PBR atlas generator, 3D greedy clouds, 3D held models, PBR break chips, bloom/AgX post-processing & `egui` Vulkan pass |
 | `crates/tessera_sim` | Authoritative 60 Hz simulation (`hecs` ECS), `Y = -512..=512` woodland world, pond, sculpted showcase, sound/chip event bus & parallel chunk streaming |
 | `crates/tessera_client` | Native `winit` + Vulkan game client, Devand intro, isolated Main Menu, 9-slot hotbar & Inventory (`E`), chat (`T`/`/`), rebindable controls, `F2` screenshots & `F3` telemetry |
-| `crates/tessera_launcher` | Native Rust GPU-accelerated launcher (`iced`) with world manager, Quality Presets, Audio & Changelog tabs, and live console |
+| `crates/tessera_launcher` | Native Rust GPU-accelerated launcher (`iced`) with local installations, quality presets, audio settings, release news, and live console |
 
 ---
 
@@ -70,6 +70,12 @@ Tessera runs natively on Apple Silicon Macs (`arm64`) through **Vulkan 1.3+ / Mo
 4. **Launch Tessera**:
    - Double-click **`Launch_Tessera.command`** straight from Finder, or run `./Launch_Tessera.command` in Terminal. The launcher automatically locates the Vulkan SDK / MoltenVK ICD and starts the client.
 
+### Choosing a game version
+
+Select a version on **Play** and start the game. Choose or create your world from that version's main menu.
+
+To add a build you already have, open **Versions**, enter the absolute path to the folder containing `tessera_client` (`tessera_client.exe` on Windows), `assets/` and `shaders/`, then select **Add**. The launcher can read the version from `version.txt`, the first release heading in `CHANGELOG.md`, or a version-shaped folder name. Enter the version manually if those are unavailable. Each registered build runs from its own folder and uses its own settings and worlds.
+
 ### Default Controls
 - `W A S D` — Move | `Space` — Jump / Swim Up / Fly Up | `Ctrl` — Sprint / Sprint-Fly (`~2.6×`) | `Shift` — Sneak / Dive / Fly Down | `F` — Toggle Fly
 - `Left Click` / `Right Click` (hold supported) — Break / Place block | `1–9` or Scroll / Trackpad — 9-Slot Hotbar | `E` — Full Inventory
@@ -81,5 +87,7 @@ Tessera runs natively on Apple Silicon Macs (`arm64`) through **Vulkan 1.3+ / Mo
 ---
 
 ## Changelog
+
+- **Release News** in the launcher includes the version history from `CHANGELOG.md` at build time and works offline.
 - Full interactive web changelog (zero external dependencies): [`docs/changelog.html`](docs/changelog.html)
 - Markdown version history: [`CHANGELOG.md`](CHANGELOG.md)

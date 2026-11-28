@@ -1,5 +1,5 @@
-use crate::aabb::{collect_world_colliders, sweep_axis, Aabb};
-use devand_voxel::{raycast_world_ex, BlockSampler};
+use crate::aabb::{collect_world_colliders, sweep_axis, would_aabbs_overlap_entity, Aabb};
+use devand_voxel::{raycast_world_ex, BlockId, BlockSampler};
 use glam::{IVec3, Mat4, Vec3};
 
 /// Exposed water top-surface offset inside a water voxel (matches `devand_voxel::mesher`).
@@ -50,9 +50,10 @@ impl CameraMode {
 }
 
 /// Per-tick movement and action inputs for `PlayerController::step`.
-/// `toggle_fly` is the edge-triggered fly toggle (bound to `F` by default) and never interferes
-/// with continuous hold-Space jumping on ground.
-#[derive(Debug, Clone, Copy, Default)]
+/// `toggle_fly` is the edge-triggered fly toggle (bound to `F` by default); `double_tap_fly`
+/// enables Freeplay double-tap Space flight; `allow_fly` enforces Story-mode no-fly rules;
+/// `water_current` gently carries the player horizontally when swimming in flowing water.
+#[derive(Debug, Clone, Copy)]
 pub struct MoveInput {
     pub forward: f32,
     pub right: f32,
@@ -63,6 +64,28 @@ pub struct MoveInput {
     pub fly_up: bool,
     pub fly_down: bool,
     pub toggle_fly: bool,
+    pub allow_fly: bool,
+    pub double_tap_fly: bool,
+    pub water_current: Vec3,
+}
+
+impl Default for MoveInput {
+    fn default() -> Self {
+        Self {
+            forward: 0.0,
+            right: 0.0,
+            jump_held: false,
+            jump_just_pressed: false,
+            sprint: false,
+            sneak: false,
+            fly_up: false,
+            fly_down: false,
+            toggle_fly: false,
+            allow_fly: true,
+            double_tap_fly: false,
+            water_current: Vec3::ZERO,
+        }
+    }
 }
 
 /// Backwards-compatible alias for `MoveInput`.
@@ -73,6 +96,15 @@ impl MoveInput {
     #[inline]
     pub fn with_fly_toggle(mut self, fly_toggle_just_pressed: bool) -> Self {
         self.toggle_fly = fly_toggle_just_pressed;
+        self
+    }
+
+    /// Configures flight rules for the active `GameMode`:
+    /// Freeplay enables both `allow_fly` and `double_tap_fly`; Story disables flight.
+    #[inline]
+    pub fn with_game_mode(mut self, is_freeplay: bool) -> Self {
+        self.allow_fly = is_freeplay;
+        self.double_tap_fly = is_freeplay;
         self
     }
 
@@ -113,6 +145,12 @@ pub struct PlayerController {
     pub air_blend: f32,
     pub swing_progress: f32, // 0.0 = idle, 0.0..1.0 = active break/place arm swing
     pub horiz_speed: f32,
+    pub landing_squash: f32,
+    pub prev_landing_squash: f32,
+    pub swim_phase: f32,
+    pub prev_swim_phase: f32,
+    pub sprint_fly_blend: f32,
+    pub prev_sprint_fly_blend: f32,
 
     pub half_width: f32,
     pub stand_height: f32,
@@ -144,6 +182,8 @@ pub struct PlayerController {
     pub prev_bob_blend: f32,
     pub fov_offset: f32,
     pub prev_fov_offset: f32,
+    pub cam_dist_smooth: f32,
+    pub prev_cam_dist_smooth: f32,
 }
 
 impl PlayerController {
@@ -158,14 +198,17 @@ impl PlayerController {
     const SWIM_ASCEND_SPEED: f32 = 3.45;
     const SWIM_DIVE_SPEED: f32 = 3.35;
     const WATER_IDLE_SINK_SPEED: f32 = -0.75;
-    const WATER_SURFACE_EXIT_VELOCITY: f32 = 8.15;
+    const WATER_SURFACE_EXIT_VELOCITY: f32 = 8.25;
+    const DOUBLE_TAP_FLY_WINDOW: f32 = 0.32;
     const GRAVITY: f32 = 26.5;
     const JUMP_VELOCITY: f32 = 8.85;
     const STEP_UP_HEIGHT: f32 = 0.56;
-    const COYOTE_SECS: f32 = 0.115;
-    const JUMP_BUFFER_SECS: f32 = 0.165;
+    const COYOTE_SECS: f32 = 0.10;
+    const JUMP_BUFFER_SECS: f32 = 0.10;
     const STAND_EYE: f32 = 1.62;
-    const SNEAK_EYE: f32 = 1.28;
+    const SNEAK_EYE: f32 = 1.30;
+    const TP_BACK_DIST: f32 = 4.4;
+    const TP_FRONT_DIST: f32 = 3.85;
 
     pub fn new(spawn: Vec3, yaw: f32, pitch: f32) -> Self {
         Self {
@@ -181,6 +224,12 @@ impl PlayerController {
             air_blend: 0.0,
             swing_progress: 0.0,
             horiz_speed: 0.0,
+            landing_squash: 0.0,
+            prev_landing_squash: 0.0,
+            swim_phase: 0.0,
+            prev_swim_phase: 0.0,
+            sprint_fly_blend: 0.0,
+            prev_sprint_fly_blend: 0.0,
             half_width: 0.30,
             stand_height: 1.80,
             sneak_height: 1.48,
@@ -207,6 +256,8 @@ impl PlayerController {
             prev_bob_blend: 0.0,
             fov_offset: 0.0,
             prev_fov_offset: 0.0,
+            cam_dist_smooth: Self::TP_BACK_DIST,
+            prev_cam_dist_smooth: Self::TP_BACK_DIST,
         }
     }
 
@@ -221,6 +272,39 @@ impl PlayerController {
 
     pub fn aabb(&self) -> Aabb {
         Aabb::from_feet(self.pos, self.half_width, self.current_height)
+    }
+
+    /// Swept union of current and previous-tick player AABBs (when displacement `< 1.0 m`)
+    /// so fast motion cannot slip a newly placed block inside the player between ticks.
+    #[inline]
+    pub fn placement_guard_aabb(&self) -> Aabb {
+        let cur = self.aabb();
+        if (self.pos - self.prev_pos).length_squared() < 1.0 {
+            let prev = Aabb::from_feet(self.prev_pos, self.half_width, self.current_height);
+            Aabb {
+                min: cur.min.min(prev.min),
+                max: cur.max.max(prev.max),
+            }
+        } else {
+            cur
+        }
+    }
+
+    /// Returns `true` if placing the solid collider `boxes` does not intrude (`> 2 mm`) into the player.
+    #[inline]
+    pub fn can_place_colliders(&self, boxes: &[(Vec3, Vec3)]) -> bool {
+        !would_aabbs_overlap_entity(self.placement_guard_aabb(), boxes)
+    }
+
+    /// Returns `true` if placing `block` at `block_pos` does not overlap the player's body.
+    /// Non-solid blocks (`AIR`, `WATER`, flora) always return `true`.
+    pub fn can_place_block(&self, block_pos: IVec3, block: BlockId) -> bool {
+        if !block.is_solid() {
+            return true;
+        }
+        let mut boxes = Vec::with_capacity(24);
+        block.collect_world_colliders(block_pos, &mut boxes);
+        self.can_place_colliders(&boxes)
     }
 
     /// Returns `true` if the given camera eye position is submerged in water.
@@ -348,10 +432,22 @@ impl PlayerController {
         self.prev_body_yaw = self.body_yaw;
         self.prev_bob_phase = self.bob_phase;
         self.prev_bob_blend = self.bob_blend;
+        self.prev_landing_squash = self.landing_squash;
+        self.prev_swim_phase = self.swim_phase;
+        self.prev_sprint_fly_blend = self.sprint_fly_blend;
+        self.prev_cam_dist_smooth = self.cam_dist_smooth;
 
         self.step_visual_offset *= (-16.0 * dt).exp();
         if self.step_visual_offset.abs() < 0.001 {
             self.step_visual_offset = 0.0;
+        }
+
+        // Smooth exponential decay of elastic landing squash (~0.22 s recovery)
+        if self.landing_squash > 0.0 {
+            self.landing_squash *= (-14.0 * dt).exp();
+            if self.landing_squash < 0.005 {
+                self.landing_squash = 0.0;
+            }
         }
 
         if self.water_exit_boost_timer > 0.0 {
@@ -372,16 +468,47 @@ impl PlayerController {
             self.double_tap_space_timer = (self.double_tap_space_timer - dt).max(0.0);
         }
 
-        // Dedicated Fly key (`F` by default) toggles flying cleanly without interfering with rapid jumping!
-        if input.toggle_fly {
-            self.flying = !self.flying;
-            self.vel.y = 0.0;
-            if self.flying {
-                self.on_ground = false;
-                self.coyote_timer = 0.0;
-                self.jump_buffer_timer = 0.0;
-                self.water_exit_boost_timer = 0.0;
+        // Enforce Story-mode no-fly guard, Freeplay double-tap Space flight, and dedicated `F` fly key
+        let mut toggled_by_double_tap = false;
+        if !input.allow_fly {
+            self.flying = false;
+            self.double_tap_space_timer = 0.0;
+        } else {
+            if input.double_tap_fly && input.jump_just_pressed {
+                if self.double_tap_space_timer > 0.0 {
+                    self.flying = !self.flying;
+                    self.vel.y = 0.0;
+                    self.double_tap_space_timer = 0.0;
+                    self.coyote_timer = 0.0;
+                    self.jump_buffer_timer = 0.0;
+                    self.water_exit_boost_timer = 0.0;
+                    if self.flying {
+                        self.on_ground = false;
+                    }
+                    toggled_by_double_tap = true;
+                } else {
+                    self.double_tap_space_timer = Self::DOUBLE_TAP_FLY_WINDOW;
+                }
             }
+
+            if input.toggle_fly && !toggled_by_double_tap {
+                self.flying = !self.flying;
+                self.vel.y = 0.0;
+                self.double_tap_space_timer = 0.0;
+                if self.flying {
+                    self.on_ground = false;
+                    self.coyote_timer = 0.0;
+                    self.jump_buffer_timer = 0.0;
+                    self.water_exit_boost_timer = 0.0;
+                }
+            }
+        }
+
+        let mut colliders = Vec::with_capacity(48);
+
+        // Gentle minimum-axis depenetration if an external edit or tight seam overlaps the player
+        if !self.flying {
+            self.resolve_penetration(sampler, &mut colliders);
         }
 
         // Sample current water immersion before physics integration
@@ -420,7 +547,7 @@ impl PlayerController {
             self.stand_height
         };
         if target_height > self.current_height {
-            let probe = Aabb::from_feet(self.pos, self.half_width - 0.01, target_height);
+            let probe = Aabb::from_feet(self.pos, self.half_width - 0.002, target_height);
             let mut cols = Vec::with_capacity(16);
             collect_world_colliders(sampler, probe, &mut cols);
             if !cols.iter().any(|c| probe.intersects(c)) {
@@ -437,9 +564,10 @@ impl PlayerController {
         } else {
             Self::STAND_EYE
         };
-        self.eye_height += (target_eye - self.eye_height) * (1.0 - (-18.0 * dt).exp());
-
-        let mut colliders = Vec::with_capacity(48);
+        self.eye_height += (target_eye - self.eye_height) * (1.0 - (-14.0 * dt).exp());
+        if (target_eye - self.eye_height).abs() < 1e-4 {
+            self.eye_height = target_eye;
+        }
 
         if self.flying {
             self.on_ground = false;
@@ -454,8 +582,23 @@ impl PlayerController {
             let target_vel = wish * speed + Vec3::Y * (vertical * speed * 0.72);
             let accel = 1.0 - (-13.0 * dt).exp();
             self.vel = self.vel.lerp(target_vel, accel);
+            let prev_y = self.pos.y;
             self.move_with_collision(sampler, self.vel * dt, false, false, &mut colliders);
-            self.on_ground = false;
+            let landed_while_descending = input.double_tap_fly
+                && fly_down
+                && !fly_up
+                && (self.on_ground
+                    || (self.vel.y <= 0.0
+                        && (self.pos.y - prev_y).abs() < 1e-4
+                        && sweep_axis(self.aabb(), &colliders, 1, -0.06).abs() < 0.055));
+            if landed_while_descending {
+                self.flying = false;
+                self.on_ground = true;
+                self.vel.y = 0.0;
+                self.double_tap_space_timer = 0.0;
+            } else {
+                self.on_ground = false;
+            }
         } else if self.in_water {
             self.coyote_timer = 0.0;
             self.jump_buffer_timer = 0.0;
@@ -466,7 +609,8 @@ impl PlayerController {
                 Self::SWIM_SPEED
             };
             let look = self.look_direction();
-            let target_horiz = wish * swim_speed;
+            let current_horiz = Vec3::new(input.water_current.x, 0.0, input.water_current.z);
+            let target_horiz = wish * swim_speed + current_horiz * 1.8;
 
             // Check if the player is actively executing a riverbank exit hop
             if self.water_exit_boost_timer > 0.0 {
@@ -479,8 +623,14 @@ impl PlayerController {
                     self.water_exit_boost_timer = 0.0;
                 }
             } else {
-                // Hydrodynamic drag & fluid 3D swimming + natural buoyancy
-                let horiz_rate = if wish.length_squared() > 0.01 { 7.5 } else { 5.0 };
+                // Hydrodynamic drag & fluid 3D swimming + natural buoyancy + flowing water current
+                let horiz_rate = if wish.length_squared() > 0.01 {
+                    7.5
+                } else if current_horiz.length_squared() > 0.001 {
+                    4.2
+                } else {
+                    5.0
+                };
                 let alpha_h = 1.0 - (-horiz_rate * dt).exp();
                 self.vel.x += (target_horiz.x - self.vel.x) * alpha_h;
                 self.vel.z += (target_horiz.z - self.vel.z) * alpha_h;
@@ -489,10 +639,13 @@ impl PlayerController {
                     && (self.eyes_underwater || (look.y < -0.12 && self.water_submersion > 0.45));
                 let target_vy = if input.jump_held {
                     if let Some(surface_y) = pre_water.surface_y {
-                        // Treading cleanly at the surface (head comfortably above waterline)
-                        let float_y = surface_y - 0.92;
-                        if self.pos.y >= float_y - 0.18 {
-                            ((float_y - self.pos.y) * 6.0).clamp(-0.6, Self::SWIM_ASCEND_SPEED)
+                        // Smooth Archimedes spring-damper bob toward surface_y - 0.90
+                        let float_y = surface_y - 0.90;
+                        if self.pos.y >= float_y - 0.24 {
+                            let err = float_y - self.pos.y;
+                            let wave_bob = (self.swim_phase * 0.9).sin() * 0.14;
+                            (err * 7.2 - self.vel.y * 0.22 + wave_bob)
+                                .clamp(-0.85, Self::SWIM_ASCEND_SPEED)
                         } else {
                             Self::SWIM_ASCEND_SPEED
                         }
@@ -523,23 +676,23 @@ impl PlayerController {
                 let alpha_v = 1.0 - (-vert_rate * dt).exp();
                 self.vel.y += (target_vy - self.vel.y) * alpha_v;
 
-                // Clean riverbank hop: holding Space + moving into a 1-block bank at the water surface
+                // Responsive dolphin-hop onto 1-block riverbanks when pressing Space + forward at surface
                 if input.jump_held
                     && !self.eyes_underwater
                     && wish.length_squared() > 0.04
-                    && self.vel.y < 3.5
+                    && self.vel.y < 3.8
                 {
                     if let Some(surface_y) = pre_water.surface_y {
-                        if self.pos.y >= surface_y - 1.25 {
+                        if self.pos.y >= surface_y - 1.30 {
                             let wish_dir = wish.normalize();
-                            let bank_probe = self.aabb().translate(wish_dir * 0.24);
+                            let bank_probe = self.aabb().translate(wish_dir * 0.26);
                             collect_world_colliders(sampler, bank_probe, &mut colliders);
                             let hitting_bank = colliders.iter().any(|c| bank_probe.intersects(c));
                             if hitting_bank {
                                 let landing_probe = Aabb::from_feet(
                                     Vec3::new(
                                         self.pos.x + wish_dir.x * 0.38,
-                                        surface_y + 0.18,
+                                        surface_y + 0.16,
                                         self.pos.z + wish_dir.z * 0.38,
                                     ),
                                     self.half_width - 0.04,
@@ -566,7 +719,7 @@ impl PlayerController {
             } else {
                 self.coyote_timer = (self.coyote_timer - dt).max(0.0);
             }
-            if input.jump_just_pressed {
+            if input.jump_just_pressed && !toggled_by_double_tap {
                 self.jump_buffer_timer = Self::JUMP_BUFFER_SECS;
             } else {
                 self.jump_buffer_timer = (self.jump_buffer_timer - dt).max(0.0);
@@ -582,7 +735,22 @@ impl PlayerController {
             let target_horiz = wish * target_speed;
 
             let horiz_rate = if self.on_ground {
-                if wish.length_squared() > 0.01 { 18.0 } else { 22.0 }
+                let ground_block = sampler.get_block(IVec3::new(
+                    self.pos.x.floor() as i32,
+                    (self.pos.y - 0.06).floor() as i32,
+                    self.pos.z.floor() as i32,
+                ));
+                let surface_friction = if ground_block.is_solid() {
+                    ground_block.friction().clamp(0.65, 1.0)
+                } else {
+                    0.88
+                };
+                let base_rate = if wish.length_squared() > 0.01 {
+                    18.0
+                } else {
+                    22.0
+                };
+                base_rate * surface_friction
             } else if wish.length_squared() > 0.01 {
                 5.5
             } else {
@@ -607,6 +775,9 @@ impl PlayerController {
 
             self.vel.y = (self.vel.y - Self::GRAVITY * dt).max(-48.0);
 
+            let was_on_ground = self.on_ground;
+            let pre_impact_speed = (-self.vel.y).max(0.0);
+
             self.move_with_collision(
                 sampler,
                 self.vel * dt,
@@ -614,6 +785,13 @@ impl PlayerController {
                 self.on_ground && self.sneaking,
                 &mut colliders,
             );
+
+            // Elastic landing squash proportional to touchdown speed (0.25..=1.0), silent on flat walking
+            if !was_on_ground && self.on_ground && pre_impact_speed >= 2.2 {
+                let t = ((pre_impact_speed - 2.2) / 14.0).clamp(0.0, 1.0);
+                let spike = (0.25 + 0.75 * t).clamp(0.25, 1.0);
+                self.landing_squash = self.landing_squash.max(spike);
+            }
         }
 
         // Refresh post-movement water state so public fields & entry cushioning are exact this tick
@@ -624,6 +802,9 @@ impl PlayerController {
         self.water_submersion = post_water.submersion;
         if entered_during_move {
             self.apply_water_entry_cushion();
+        }
+        if self.in_water || self.flying {
+            self.landing_squash = 0.0;
         }
         if !self.in_water {
             self.water_exit_boost_timer = 0.0;
@@ -673,6 +854,27 @@ impl PlayerController {
             self.gait_phase += dt * rate;
         }
 
+        // Rhythmic swim stroke phase: gentle idle tread + faster stroke cadence while swimming
+        if self.in_water && !self.flying {
+            self.swim_phase += dt * (2.4 + self.vel.length() * 1.45);
+            if self.swim_phase > std::f32::consts::TAU * 1024.0 {
+                self.swim_phase -= std::f32::consts::TAU * 1024.0;
+            }
+        }
+
+        // Smooth aerodynamic sprint-flight blend (0.0..=1.0)
+        let sprint_fly_target = if self.flying && self.sprinting {
+            1.0
+        } else {
+            0.0
+        };
+        self.sprint_fly_blend = (self.sprint_fly_blend
+            + (sprint_fly_target - self.sprint_fly_blend) * (1.0 - (-8.0 * dt).exp()))
+        .clamp(0.0, 1.0);
+        if sprint_fly_target == 0.0 && self.sprint_fly_blend < 0.001 {
+            self.sprint_fly_blend = 0.0;
+        }
+
         let air_target = if !self.on_ground && !self.flying && !self.in_water {
             1.0
         } else {
@@ -700,6 +902,122 @@ impl PlayerController {
         self.bob_blend += (bob_target - self.bob_blend) * (1.0 - (-12.0 * dt).exp());
         if bob_target > 0.05 {
             self.bob_phase += dt * (6.2 + horiz_speed * 0.45);
+        }
+
+        // Smooth 3rd-person camera pull-in / pull-out damping (instant pull-in, smooth glide back out)
+        self.update_smooth_camera_distance(sampler, dt);
+    }
+
+    fn update_smooth_camera_distance<S: BlockSampler>(&mut self, sampler: &S, dt: f32) {
+        let head = self.pos + Vec3::Y * (self.eye_height + self.step_visual_offset);
+        let forward = self.look_direction();
+        let target_dist = match self.camera_mode {
+            CameraMode::ThirdPersonBack => {
+                let back_dir = -forward;
+                if let Some(hit) =
+                    raycast_world_ex(sampler, head, back_dir, Self::TP_BACK_DIST, true, false)
+                {
+                    (hit.distance - 0.30).max(0.85)
+                } else {
+                    Self::TP_BACK_DIST
+                }
+            }
+            CameraMode::ThirdPersonFront => {
+                let front_dir = Vec3::new(
+                    forward.x,
+                    (-forward.y * 0.55 + 0.10).clamp(-0.65, 0.72),
+                    forward.z,
+                )
+                .normalize_or_zero();
+                let pivot = head - Vec3::Y * 0.24;
+                if let Some(hit) =
+                    raycast_world_ex(sampler, pivot, front_dir, Self::TP_FRONT_DIST, true, false)
+                {
+                    (hit.distance - 0.28).max(0.95)
+                } else {
+                    Self::TP_FRONT_DIST
+                }
+            }
+            CameraMode::FirstPerson | CameraMode::Isometric => Self::TP_BACK_DIST,
+        };
+
+        if target_dist < self.cam_dist_smooth {
+            // Instant pull-in prevents clipping into trees or walls
+            self.cam_dist_smooth = target_dist;
+        } else {
+            // Smooth glide back out once the obstruction clears
+            let pull_out_alpha = 1.0 - (-7.5 * dt).exp();
+            self.cam_dist_smooth += (target_dist - self.cam_dist_smooth) * pull_out_alpha;
+            if (target_dist - self.cam_dist_smooth).abs() < 0.002 {
+                self.cam_dist_smooth = target_dist;
+            }
+        }
+    }
+
+    /// Gently pushes the player out along the minimum-penetration axis (`±X`, `±Z`, or `+Y <= 0.56 m`)
+    /// if their `2 mm`-inset AABB overlaps any solid collider, never pushing downward into the floor.
+    fn resolve_penetration<S: BlockSampler>(&mut self, sampler: &S, colliders: &mut Vec<Aabb>) {
+        for _ in 0..3 {
+            let cur = self.aabb();
+            let inner = cur.inset(0.002);
+            let search = Aabb {
+                min: cur.min - Vec3::new(0.70, 0.05, 0.70),
+                max: cur.max + Vec3::new(0.70, Self::STEP_UP_HEIGHT + 0.15, 0.70),
+            };
+            collect_world_colliders(sampler, search, colliders);
+
+            let Some(&hit) = colliders.iter().find(|c| inner.intersects(c)) else {
+                break;
+            };
+
+            let mut candidates: Vec<(f32, Vec3)> = Vec::with_capacity(5);
+            let push_neg_x = hit.min.x - cur.max.x - 0.001;
+            let push_pos_x = hit.max.x - cur.min.x + 0.001;
+            let push_neg_z = hit.min.z - cur.max.z - 0.001;
+            let push_pos_z = hit.max.z - cur.min.z + 0.001;
+            let push_pos_y = hit.max.y - cur.min.y + 0.0001;
+
+            if push_neg_x < 0.0 {
+                candidates.push((push_neg_x.abs(), Vec3::new(push_neg_x, 0.0, 0.0)));
+            }
+            if push_pos_x > 0.0 {
+                candidates.push((push_pos_x.abs(), Vec3::new(push_pos_x, 0.0, 0.0)));
+            }
+            if push_neg_z < 0.0 {
+                candidates.push((push_neg_z.abs(), Vec3::new(0.0, 0.0, push_neg_z)));
+            }
+            if push_pos_z > 0.0 {
+                candidates.push((push_pos_z.abs(), Vec3::new(0.0, 0.0, push_pos_z)));
+            }
+            if push_pos_y > 0.0 && push_pos_y <= Self::STEP_UP_HEIGHT {
+                candidates.push((push_pos_y, Vec3::new(0.0, push_pos_y, 0.0)));
+            }
+
+            if candidates.is_empty() {
+                break;
+            }
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            // Prefer the smallest displacement that lands clear of all neighboring colliders
+            let chosen = candidates
+                .iter()
+                .find(|&&(_, push)| {
+                    let dest = cur.translate(push).inset(0.002);
+                    !colliders.iter().any(|c| dest.intersects(c))
+                })
+                .map(|&(_, push)| push)
+                .unwrap_or(candidates[0].1);
+
+            self.pos += chosen;
+            if chosen.x != 0.0 && self.vel.x * chosen.x < 0.0 {
+                self.vel.x = 0.0;
+            }
+            if chosen.z != 0.0 && self.vel.z * chosen.z < 0.0 {
+                self.vel.z = 0.0;
+            }
+            if chosen.y > 0.0 && self.vel.y < 0.0 {
+                self.vel.y = 0.0;
+            }
         }
     }
 
@@ -738,7 +1056,7 @@ impl PlayerController {
         let start_aabb = self.aabb();
         let broad = start_aabb
             .expanded(delta)
-            .expanded(Vec3::new(0.0, Self::STEP_UP_HEIGHT + 0.15, 0.0))
+            .expanded(Vec3::new(0.0, Self::STEP_UP_HEIGHT + 0.25, 0.0))
             .expanded(Vec3::new(0.0, -0.05, 0.0));
         collect_world_colliders(sampler, broad, colliders);
 
@@ -763,7 +1081,11 @@ impl PlayerController {
                     let raised_xz = raised_x.translate(Vec3::new(0.0, 0.0, sz));
                     let down = sweep_axis(raised_xz, colliders, 1, -up);
                     let net_y = up + down;
-                    if net_y > 0.01 && net_y <= Self::STEP_UP_HEIGHT + 0.01 {
+                    let dest_aabb = start_aabb.translate(Vec3::new(sx, net_y, sz));
+                    let dest_clear = !colliders
+                        .iter()
+                        .any(|c| dest_aabb.inset(0.001).intersects(c));
+                    if net_y > 0.01 && net_y <= Self::STEP_UP_HEIGHT + 0.01 && dest_clear {
                         self.pos.x += sx;
                         self.pos.z += sz;
                         self.pos.y += net_y;
@@ -827,6 +1149,8 @@ impl PlayerController {
             self.prev_bob_phase + (self.bob_phase - self.prev_bob_phase) * alpha;
         let interp_bob_blend =
             self.prev_bob_blend + (self.bob_blend - self.prev_bob_blend) * alpha;
+        let interp_cam_dist =
+            self.prev_cam_dist_smooth + (self.cam_dist_smooth - self.prev_cam_dist_smooth) * alpha;
 
         let head = interp_pos + Vec3::Y * (interp_eye + interp_step);
         let forward = self.look_direction();
@@ -858,15 +1182,17 @@ impl PlayerController {
                 }
             }
             CameraMode::ThirdPersonBack => {
-                let desired_dist = 4.4;
+                let desired_dist = Self::TP_BACK_DIST;
                 let back_dir = -forward;
-                let dist = if let Some(hit) =
+                let live_dist = if let Some(hit) =
                     raycast_world_ex(sampler, head, back_dir, desired_dist, true, false)
                 {
                     (hit.distance - 0.30).max(0.85)
                 } else {
                     desired_dist
                 };
+                // Pull in immediately against live occlusion; glide smoothly back out via `interp_cam_dist`
+                let dist = interp_cam_dist.clamp(0.85, desired_dist).min(live_dist);
                 let eye = head + back_dir * dist + Vec3::Y * 0.22;
                 let target = head + forward * 1.4;
                 let tp_forward = (target - eye).normalize_or_zero();
@@ -891,7 +1217,7 @@ impl PlayerController {
             }
             CameraMode::ThirdPersonFront => {
                 // Front-facing selfie/showcase camera looking straight back at the explorer's face!
-                let desired_dist = 3.85;
+                let desired_dist = Self::TP_FRONT_DIST;
                 let front_dir = Vec3::new(
                     forward.x,
                     (-forward.y * 0.55 + 0.10).clamp(-0.65, 0.72),
@@ -899,13 +1225,14 @@ impl PlayerController {
                 )
                 .normalize_or_zero();
                 let pivot = head - Vec3::Y * 0.24;
-                let dist = if let Some(hit) =
+                let live_dist = if let Some(hit) =
                     raycast_world_ex(sampler, pivot, front_dir, desired_dist, true, false)
                 {
                     (hit.distance - 0.28).max(0.95)
                 } else {
                     desired_dist
                 };
+                let dist = interp_cam_dist.clamp(0.95, desired_dist).min(live_dist);
                 let eye = pivot + front_dir * dist;
                 let target = pivot + Vec3::Y * 0.08;
                 let fov = (base_fov_deg * 0.92).clamp(50.0, 100.0).to_radians();
@@ -1492,6 +1819,696 @@ mod tests {
         assert!(
             max_seen > 0.25,
             "Rapid clicking should still advance swing smoothly past 0.25 (max_seen={max_seen})"
+        );
+    }
+
+    #[test]
+    fn coyote_time_and_jump_buffer_work_reliably() {
+        /// Stone ledge for `x < 4`, open air drop for `x >= 4`.
+        struct LedgeWorld;
+        impl BlockSampler for LedgeWorld {
+            fn get_block(&self, p: IVec3) -> BlockId {
+                if p.y < 16 && p.x < 4 {
+                    BlockId::STONE
+                } else {
+                    BlockId::AIR
+                }
+            }
+        }
+
+        let dt = 1.0 / 60.0;
+
+        // 1. Coyote time: walking off ledge still allows jumping within 0.10s window
+        let mut p = PlayerController::new(Vec3::new(3.5, 16.0, 0.5), 0.0, 0.0);
+        for _ in 0..5 {
+            p.step(&LedgeWorld, MoveInput::default(), dt);
+        }
+        assert!(p.on_ground);
+
+        let mut left_ledge = false;
+        for _ in 0..40 {
+            p.step(
+                &LedgeWorld,
+                MoveInput {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+                dt,
+            );
+            if !p.on_ground {
+                left_ledge = true;
+                break;
+            }
+        }
+        assert!(left_ledge, "Player should walk off the ledge");
+        // Advance 3 more ticks (~0.05s < 0.10s coyote window) then tap jump
+        for _ in 0..3 {
+            p.step(
+                &LedgeWorld,
+                MoveInput {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(!p.on_ground);
+        p.step(
+            &LedgeWorld,
+            MoveInput {
+                forward: 1.0,
+                jump_held: true,
+                jump_just_pressed: true,
+                ..Default::default()
+            },
+            dt,
+        );
+        assert!(
+            p.vel.y > 6.0,
+            "Coyote-time jump within 0.10s of leaving ledge must succeed (vel.y={})",
+            p.vel.y
+        );
+
+        // 2. After coyote window expires (> 0.10s), mid-air jump must be rejected
+        let mut p2 = PlayerController::new(Vec3::new(3.5, 16.0, 0.5), 0.0, 0.0);
+        for _ in 0..5 {
+            p2.step(&LedgeWorld, MoveInput::default(), dt);
+        }
+        while p2.on_ground {
+            p2.step(
+                &LedgeWorld,
+                MoveInput {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        for _ in 0..9 {
+            p2.step(&LedgeWorld, MoveInput::default(), dt);
+        }
+        p2.step(
+            &LedgeWorld,
+            MoveInput {
+                jump_held: true,
+                jump_just_pressed: true,
+                ..Default::default()
+            },
+            dt,
+        );
+        assert!(
+            p2.vel.y < 0.0,
+            "Mid-air jump after 0.10s coyote window must be rejected (vel.y={})",
+            p2.vel.y
+        );
+
+        // 3. Jump buffer: pressing Space just before touching down triggers an automatic jump on landing
+        let mut p3 = PlayerController::new(Vec3::new(0.5, 16.35, 0.5), 0.0, 0.0);
+        p3.vel.y = -6.0; // ~0.05s from touching y=16.0 floor
+        p3.step(
+            &FlatFloor,
+            MoveInput {
+                jump_just_pressed: true,
+                ..Default::default()
+            },
+            dt,
+        );
+        let mut buffered_jump_fired = false;
+        for _ in 0..10 {
+            p3.step(&FlatFloor, MoveInput::default(), dt);
+            if p3.vel.y > 6.0 {
+                buffered_jump_fired = true;
+                break;
+            }
+        }
+        assert!(
+            buffered_jump_fired,
+            "Buffered Space press right before landing must trigger jump on touchdown"
+        );
+    }
+
+    #[test]
+    fn smooth_crouch_eye_height_lerp_and_alpha_interpolation() {
+        let world = FlatFloor;
+        let dt = 1.0 / 60.0;
+        let mut p = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.0, 0.0);
+        for _ in 0..5 {
+            p.step(&world, MoveInput::default(), dt);
+        }
+        assert!((p.eye_height - 1.62).abs() < 1e-4);
+
+        // First sneak tick must glide smoothly downward rather than snapping instantly to 1.30
+        p.step(
+            &world,
+            MoveInput {
+                sneak: true,
+                ..Default::default()
+            },
+            dt,
+        );
+        assert!(
+            p.eye_height < 1.62 && p.eye_height > 1.35,
+            "Crouch eye_height should ease smoothly on first tick (got {})",
+            p.eye_height
+        );
+        let cam_mid = p.build_camera(&world, 0.5, 16.0 / 9.0, 78.0, false);
+        let expected_mid = p.pos.y + 0.5 * (p.prev_eye_height + p.eye_height);
+        assert!(
+            (cam_mid.eye.y - expected_mid).abs() < 1e-4,
+            "Camera eye.y must interpolate prev_eye_height -> eye_height by alpha"
+        );
+
+        // Settle cleanly onto 1.30 m sneaking eye height
+        for _ in 0..45 {
+            p.step(
+                &world,
+                MoveInput {
+                    sneak: true,
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(
+            (p.eye_height - 1.30).abs() < 0.005,
+            "Sneak eye_height should converge cleanly to 1.30m (got {})",
+            p.eye_height
+        );
+
+        // Stand back up smoothly to 1.62 m
+        for _ in 0..45 {
+            p.step(&world, MoveInput::default(), dt);
+        }
+        assert!(
+            (p.eye_height - 1.62).abs() < 0.005,
+            "Standing eye_height should converge cleanly back to 1.62m (got {})",
+            p.eye_height
+        );
+    }
+
+    #[test]
+    fn landing_squash_spikes_proportionally_and_decays_smoothly() {
+        let world = FlatFloor;
+        let dt = 1.0 / 60.0;
+
+        // Flat walking must never trigger false landing squash
+        let mut walker = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.0, 0.0);
+        for _ in 0..30 {
+            walker.step(
+                &world,
+                MoveInput {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+                dt,
+            );
+            assert_eq!(walker.landing_squash, 0.0);
+        }
+
+        // Low drop vs high drop: higher impact produces stronger squash in 0.25..=1.0
+        let measure_drop = |drop_height: f32| -> (f32, PlayerController) {
+            let mut p = PlayerController::new(Vec3::new(0.5, 16.0 + drop_height, 0.5), 0.0, 0.0);
+            let mut peak = 0.0f32;
+            for _ in 0..90 {
+                p.step(&world, MoveInput::default(), dt);
+                peak = peak.max(p.landing_squash);
+                if peak > 0.0 {
+                    break;
+                }
+            }
+            (peak, p)
+        };
+
+        let (small_peak, _) = measure_drop(0.6);
+        let (big_peak, mut p_big) = measure_drop(4.5);
+        assert!(
+            (0.25..=1.0).contains(&small_peak),
+            "Small drop squash should spike in 0.25..=1.0 (got {small_peak})"
+        );
+        assert!(
+            (0.25..=1.0).contains(&big_peak) && big_peak > small_peak + 0.15,
+            "Higher drop should spike stronger squash (small={small_peak}, big={big_peak})"
+        );
+
+        // Decays smoothly back toward 0.0 over ~0.22s and reaches exact 0.0 shortly after
+        for _ in 0..14 {
+            p_big.step(&world, MoveInput::default(), dt);
+        }
+        assert!(
+            p_big.landing_squash < big_peak * 0.12,
+            "landing_squash should mostly decay within ~0.22s (peak={big_peak}, now={})",
+            p_big.landing_squash
+        );
+        for _ in 0..20 {
+            p_big.step(&world, MoveInput::default(), dt);
+        }
+        assert_eq!(p_big.landing_squash, 0.0);
+    }
+
+    #[test]
+    fn swim_phase_and_sprint_fly_blend_advance_cleanly() {
+        let dt = 1.0 / 60.0;
+
+        // 1. swim_phase advances when treading idle and faster while actively swimming
+        let mut swimmer = PlayerController::new(Vec3::new(4.0, 14.0, 4.0), 0.0, 0.0);
+        for _ in 0..30 {
+            swimmer.step(&PondWorld, MoveInput::default(), dt);
+        }
+        let idle_phase = swimmer.swim_phase;
+        assert!(
+            idle_phase > 0.8,
+            "swim_phase should advance gently while idle in water (got {idle_phase})"
+        );
+
+        let before_active = swimmer.swim_phase;
+        for _ in 0..30 {
+            swimmer.step(
+                &PondWorld,
+                MoveInput {
+                    forward: 1.0,
+                    sprint: true,
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        let active_delta = swimmer.swim_phase - before_active;
+        assert!(
+            active_delta > idle_phase * 1.4,
+            "Active swimming should drive faster swim_phase strokes (idle={idle_phase}, active={active_delta})"
+        );
+
+        // 2. sprint_fly_blend ramps smoothly 0.0 -> ~1.0 while sprint-flying and back to 0.0 on release
+        let mut flyer = PlayerController::new(Vec3::new(0.5, 40.0, 0.5), 0.0, 0.0);
+        flyer.flying = true;
+        for _ in 0..45 {
+            flyer.step(
+                &FlatFloor,
+                MoveInput {
+                    forward: 1.0,
+                    sprint: true,
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(
+            flyer.sprint_fly_blend > 0.95 && flyer.sprint_fly_blend <= 1.0,
+            "sprint_fly_blend should approach 1.0 while sprint-flying (got {})",
+            flyer.sprint_fly_blend
+        );
+        for _ in 0..60 {
+            flyer.step(&FlatFloor, MoveInput::default(), dt);
+        }
+        assert!(
+            flyer.sprint_fly_blend < 0.02,
+            "sprint_fly_blend should smoothly return to 0.0 when cruise/idle (got {})",
+            flyer.sprint_fly_blend
+        );
+    }
+
+    #[test]
+    fn third_person_camera_pulls_in_instantly_and_glides_out_smoothly() {
+        /// Flat floor with a solid stone wall at `x == -2` blocking behind the player at x=0.5.
+        struct WallBehindWorld;
+        impl BlockSampler for WallBehindWorld {
+            fn get_block(&self, p: IVec3) -> BlockId {
+                if p.y < 16 || (p.x == -2 && p.y < 24) {
+                    BlockId::STONE
+                } else {
+                    BlockId::AIR
+                }
+            }
+        }
+
+        let dt = 1.0 / 60.0;
+        let mut p = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.0, 0.0);
+        p.camera_mode = CameraMode::ThirdPersonBack;
+
+        // 1. Wall at x=-2 (surface x=-1.0) is 1.5m behind player at x=0.5: instant pull-in!
+        p.step(&WallBehindWorld, MoveInput::default(), dt);
+        assert!(
+            p.cam_dist_smooth <= 1.35,
+            "3rd-person camera must pull in immediately near wall (got {})",
+            p.cam_dist_smooth
+        );
+        let cam_near = p.build_camera(&WallBehindWorld, 1.0, 16.0 / 9.0, 78.0, false);
+        assert!(
+            cam_near.eye.x > -1.0,
+            "Camera eye must never clip past the wall at x=-1.0 (eye.x={})",
+            cam_near.eye.x
+        );
+
+        // 2. Move clear of the wall: camera glides smoothly back out rather than snapping to 4.4m!
+        p.pos.x = 12.0;
+        p.prev_pos.x = 12.0;
+        let pulled_in = p.cam_dist_smooth;
+        p.step(&WallBehindWorld, MoveInput::default(), dt);
+        let after_one_tick = p.cam_dist_smooth;
+        assert!(
+            after_one_tick > pulled_in && after_one_tick < 2.5,
+            "Pull-out should glide gradually after 1 tick (from {pulled_in} to {after_one_tick})"
+        );
+
+        // Mid-pull-out build_camera with frozen alpha stays bit-identical
+        let frozen_a = p.build_camera(&WallBehindWorld, 0.42, 16.0 / 9.0, 78.0, false);
+        let frozen_b = p.build_camera(&WallBehindWorld, 0.42, 16.0 / 9.0, 78.0, false);
+        assert_eq!(
+            frozen_a.view_proj.to_cols_array().map(f32::to_bits),
+            frozen_b.view_proj.to_cols_array().map(f32::to_bits)
+        );
+
+        for _ in 0..55 {
+            p.step(&WallBehindWorld, MoveInput::default(), dt);
+        }
+        assert!(
+            (p.cam_dist_smooth - 4.4).abs() < 0.05,
+            "Camera should glide smoothly all the way back out to 4.4m (got {})",
+            p.cam_dist_smooth
+        );
+    }
+
+    #[test]
+    fn story_mode_forbids_flight_and_freeplay_double_tap_space_toggles_and_lands() {
+        let world = FlatFloor;
+        let dt = 1.0 / 60.0;
+
+        // 1. Story mode (`with_game_mode(false)`): immediately forces flying OFF & ignores both F and double-tap Space
+        let mut story_p = PlayerController::new(Vec3::new(0.5, 22.0, 0.5), 0.0, 0.0);
+        story_p.flying = true;
+        story_p.step(
+            &world,
+            MoveInput::default().with_game_mode(false).with_fly_toggle(true),
+            dt,
+        );
+        assert!(
+            !story_p.flying,
+            "Story mode must immediately disable flight even if flying was true or toggle_fly pressed"
+        );
+        for _ in 0..4 {
+            story_p.step(
+                &world,
+                MoveInput {
+                    jump_held: true,
+                    jump_just_pressed: true,
+                    ..MoveInput::default().with_game_mode(false)
+                },
+                dt,
+            );
+            assert!(!story_p.flying, "Double-tap Space must never fly in Story mode");
+        }
+
+        // 2. Freeplay (`with_game_mode(true)`): double-tap Space toggles flight ON, then OFF
+        let mut fp = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.0, 0.0);
+        for _ in 0..5 {
+            fp.step(&world, MoveInput::default().with_game_mode(true), dt);
+        }
+        assert!(fp.on_ground && !fp.flying);
+
+        // First tap of Space: jumps normally and arms double-tap timer (0.32s)
+        fp.step(
+            &world,
+            MoveInput {
+                jump_held: true,
+                jump_just_pressed: true,
+                ..MoveInput::default().with_game_mode(true)
+            },
+            dt,
+        );
+        assert!(!fp.flying);
+        assert!(fp.double_tap_space_timer > 0.25);
+
+        // Wait 6 ticks (0.10s < 0.32s), then second tap of Space -> engages flight!
+        for _ in 0..6 {
+            fp.step(&world, MoveInput::default().with_game_mode(true), dt);
+        }
+        fp.step(
+            &world,
+            MoveInput {
+                jump_held: true,
+                jump_just_pressed: true,
+                ..MoveInput::default().with_game_mode(true)
+            },
+            dt,
+        );
+        assert!(fp.flying, "Second Space tap within 0.32s in Freeplay must engage flight");
+        assert!(!fp.on_ground);
+
+        // Ascend a bit, then double-tap Space again -> disengages flight!
+        for _ in 0..15 {
+            fp.step(
+                &world,
+                MoveInput {
+                    jump_held: true,
+                    ..MoveInput::default().with_game_mode(true)
+                },
+                dt,
+            );
+        }
+        fp.step(
+            &world,
+            MoveInput {
+                jump_just_pressed: true,
+                ..MoveInput::default().with_game_mode(true)
+            },
+            dt,
+        );
+        assert!(fp.flying, "First Space tap while flying should only arm double-tap timer");
+        for _ in 0..5 {
+            fp.step(&world, MoveInput::default().with_game_mode(true), dt);
+        }
+        fp.step(
+            &world,
+            MoveInput {
+                jump_just_pressed: true,
+                ..MoveInput::default().with_game_mode(true)
+            },
+            dt,
+        );
+        assert!(!fp.flying, "Second Space tap while flying must disengage flight");
+
+        // 3. Freeplay floor disengage: flying down with Sneak onto solid ground smoothly exits flight
+        fp.pos = Vec3::new(0.5, 17.5, 0.5);
+        fp.prev_pos = fp.pos;
+        fp.vel = Vec3::ZERO;
+        fp.flying = true;
+        for _ in 0..45 {
+            fp.step(
+                &world,
+                MoveInput {
+                    sneak: true,
+                    ..MoveInput::default().with_game_mode(true)
+                },
+                dt,
+            );
+            if !fp.flying {
+                break;
+            }
+        }
+        assert!(
+            !fp.flying && fp.on_ground,
+            "Descending onto solid floor with Sneak in Freeplay must smoothly disengage flight (flying={}, on_ground={}, y={})",
+            fp.flying,
+            fp.on_ground,
+            fp.pos.y
+        );
+    }
+
+    #[test]
+    fn water_current_carries_swimmer_and_surface_tread_stabilizes() {
+        let world = PondWorld;
+        let dt = 1.0 / 60.0;
+        let mut p = PlayerController::new(Vec3::new(2.0, 14.2, 4.0), 0.0, 0.0);
+
+        // Apply +X water current while holding Space to tread at the surface
+        let start_x = p.pos.x;
+        for _ in 0..60 {
+            p.step(
+                &world,
+                MoveInput {
+                    jump_held: true,
+                    water_current: Vec3::new(1.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(p.in_water);
+        assert!(
+            p.pos.x > start_x + 1.1,
+            "Water current should gently carry swimmer horizontally (from {start_x} to {})",
+            p.pos.x
+        );
+        assert!(
+            (p.pos.y - (15.86 - 0.90)).abs() < 0.20,
+            "Archimedes surface treading should hold player smoothly near surface_y - 0.90 (got y={})",
+            p.pos.y
+        );
+    }
+
+    #[test]
+    fn placement_guard_rejects_overlap_and_allows_flush_adjacent_or_overhead() {
+        // Verify Aabb::inset never inverts even when eps exceeds half-extent
+        let tiny = Aabb {
+            min: Vec3::new(1.0, 2.0, 3.0),
+            max: Vec3::new(1.001, 2.001, 3.001),
+        };
+        let inset_tiny = tiny.inset(0.002);
+        assert!(inset_tiny.min.x <= inset_tiny.max.x);
+        assert!(inset_tiny.min.y <= inset_tiny.max.y);
+        assert!(inset_tiny.min.z <= inset_tiny.max.z);
+
+        let mut p = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.0, 0.0);
+
+        // Full solid cubes overlapping feet (y=16) or torso/head (y=17) must be rejected
+        assert!(!p.can_place_block(IVec3::new(0, 16, 0), BlockId::STONE));
+        assert!(!p.can_place_block(IVec3::new(0, 17, 0), BlockId::STONE));
+
+        // Sculpted composites overlapping player body must also be strictly rejected
+        assert!(!p.can_place_block(IVec3::new(0, 16, 0), BlockId::STONE_SLAB));
+        assert!(!p.can_place_block(IVec3::new(0, 17, 0), BlockId::STONE_SLAB));
+        assert!(!p.can_place_block(IVec3::new(0, 16, 0), BlockId::CARVED_PILLAR));
+        assert!(!p.can_place_block(IVec3::new(0, 17, 0), BlockId::CARVED_PILLAR));
+        assert!(!p.can_place_block(IVec3::new(0, 16, 0), BlockId::LANTERN_POST));
+        assert!(!p.can_place_block(IVec3::new(0, 17, 0), BlockId::LANTERN_POST));
+
+        // Non-solid blocks remain placeable
+        assert!(p.can_place_block(IVec3::new(0, 16, 0), BlockId::WATER));
+        assert!(p.can_place_block(IVec3::new(0, 16, 0), BlockId::FERN));
+
+        // Overhead (y=18, above 17.80 head) and flush floor beneath feet (y=15, top=16.0) are allowed
+        assert!(p.can_place_block(IVec3::new(0, 18, 0), BlockId::STONE));
+        assert!(p.can_place_block(IVec3::new(0, 15, 0), BlockId::STONE));
+
+        // Standing flush against x=1.0 (max.x == 1.000): placing adjacent block at x=1 is allowed!
+        p.pos = Vec3::new(0.70, 16.0, 0.5);
+        p.prev_pos = p.pos;
+        assert!(p.can_place_block(IVec3::new(1, 16, 0), BlockId::STONE));
+        assert!(p.can_place_block(IVec3::new(1, 16, 0), BlockId::STONE_SLAB));
+
+        // Swept prev_pos -> pos guard blocks placing at previous tick footprint during motion (< 1m)
+        p.prev_pos = Vec3::new(0.5, 16.0, 0.5);
+        p.pos = Vec3::new(1.35, 16.0, 0.5);
+        assert!(!p.can_place_block(IVec3::new(0, 16, 0), BlockId::STONE));
+    }
+
+    #[test]
+    fn uncrouch_blocked_under_150cm_slab_and_step_up_blocked_under_200cm_ceiling() {
+        let dt = 1.0 / 60.0;
+
+        // 1. Exact 1.50 m headroom: STONE_SLAB floor at y=15 (top 15.50) + STONE ceiling at y=17 (bottom 17.00)
+        struct LowClearanceWorld;
+        impl BlockSampler for LowClearanceWorld {
+            fn get_block(&self, p: IVec3) -> BlockId {
+                if p.y < 15 {
+                    BlockId::STONE
+                } else if p.y == 15 {
+                    BlockId::STONE_SLAB
+                } else if p.y == 17 && p.x == 0 && p.z == 0 {
+                    BlockId::STONE
+                } else {
+                    BlockId::AIR
+                }
+            }
+        }
+
+        let mut p = PlayerController::new(Vec3::new(0.5, 15.5, 0.5), 0.0, 0.0);
+        p.current_height = p.sneak_height; // 1.48 m fits cleanly inside 1.50 m gap
+        p.sneaking = true;
+        // Release Sneak directly beneath the 1.50 m ceiling: must remain crouched!
+        for _ in 0..15 {
+            p.step(&LowClearanceWorld, MoveInput::default(), dt);
+            assert!(
+                p.sneaking && (p.current_height - p.sneak_height).abs() < 1e-4,
+                "Uncrouch must stay blocked under 1.50 m slab clearance (sneaking={}, h={})",
+                p.sneaking,
+                p.current_height
+            );
+        }
+
+        // Move clear of the low ceiling -> now standing up succeeds cleanly
+        p.pos.x = 2.5;
+        p.prev_pos.x = 2.5;
+        p.step(&LowClearanceWorld, MoveInput::default(), dt);
+        assert!(
+            !p.sneaking && (p.current_height - p.stand_height).abs() < 1e-4,
+            "Player should uncrouch smoothly once clear of low ceiling"
+        );
+
+        // 2. Step-up onto 0.5m STONE_SLAB at (1, 16, 0) under a 2.0m ceiling at (1, 18, 0) must be rejected
+        struct LowStepCeilingWorld;
+        impl BlockSampler for LowStepCeilingWorld {
+            fn get_block(&self, p: IVec3) -> BlockId {
+                if p.y < 16 {
+                    BlockId::STONE
+                } else if p.x == 1 && p.y == 16 && p.z == 0 {
+                    BlockId::STONE_SLAB
+                } else if (p.x == 0 || p.x == 1) && p.y == 18 && p.z == 0 {
+                    BlockId::STONE
+                } else {
+                    BlockId::AIR
+                }
+            }
+        }
+
+        let mut stepper = PlayerController::new(Vec3::new(0.45, 16.0, 0.5), 0.0, 0.0);
+        for _ in 0..5 {
+            stepper.step(&LowStepCeilingWorld, MoveInput::default(), dt);
+        }
+        assert!(stepper.on_ground);
+        for _ in 0..35 {
+            stepper.step(
+                &LowStepCeilingWorld,
+                MoveInput {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(
+            stepper.pos.y < 16.05 && stepper.pos.x <= 0.71,
+            "step_up onto 0.5m slab under 2.0m ceiling must be rejected (pos={:?})",
+            stepper.pos
+        );
+    }
+
+    #[test]
+    fn resolve_penetration_pushes_out_minimum_axis_and_never_downward() {
+        struct WallAndFloorWorld;
+        impl BlockSampler for WallAndFloorWorld {
+            fn get_block(&self, p: IVec3) -> BlockId {
+                if p.y < 16 || (p.x == 1 && (16..=18).contains(&p.y) && p.z == 0) {
+                    BlockId::STONE
+                } else {
+                    BlockId::AIR
+                }
+            }
+        }
+
+        let dt = 1.0 / 60.0;
+
+        // 1. Overlapping 0.12 m into -X side of solid wall at x=1: pushed cleanly out along -X, never down
+        let mut p = PlayerController::new(Vec3::new(0.82, 16.0, 0.5), 0.0, 0.0);
+        p.step(&WallAndFloorWorld, MoveInput::default(), dt);
+        assert!(
+            p.aabb().max.x <= 1.0 + 1e-3,
+            "resolve_penetration must push player out of wall (max.x={})",
+            p.aabb().max.x
+        );
+        assert!(
+            p.pos.y >= 15.999,
+            "resolve_penetration must never push downward into the floor (y={})",
+            p.pos.y
+        );
+
+        // 2. Feet embedded 0.18 m inside flat floor (<= 0.56 m): gently lifted up onto y=16.0
+        let mut sunk = PlayerController::new(Vec3::new(-2.5, 15.82, 0.5), 0.0, 0.0);
+        sunk.step(&WallAndFloorWorld, MoveInput::default(), dt);
+        assert!(
+            sunk.pos.y >= 15.999,
+            "resolve_penetration should lift feet embedded <= 0.56m cleanly onto floor (y={})",
+            sunk.pos.y
         );
     }
 }

@@ -8,8 +8,8 @@ pub mod storage;
 pub mod world;
 
 pub use block::{
-    BlockDef, BlockId, ItemCategory, SubVoxelCell, SubVoxelGrid, ALL_INVENTORY_ITEMS,
-    DEFAULT_HOTBAR_9, HOTBAR_BLOCKS, SUBVOXEL_RES,
+    BlockDef, BlockId, ItemCategory, MaterialClass, SubVoxelCell, SubVoxelGrid,
+    ALL_INVENTORY_ITEMS, DEFAULT_HOTBAR_9, HOTBAR_BLOCKS, SUBVOXEL_RES,
 };
 pub use chunk::{Chunk, ChunkStorage, CHUNK_SIZE, CHUNK_VOLUME};
 pub use flora::{FloraInstance, FloraKind, TreeSpecies, WoodlandPropMesh};

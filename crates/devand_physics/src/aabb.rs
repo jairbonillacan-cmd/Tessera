@@ -1,4 +1,4 @@
-use devand_voxel::{BlockSampler, SubVoxelGrid};
+use devand_voxel::BlockSampler;
 use glam::{IVec3, Vec3};
 
 #[derive(Debug, Clone, Copy)]
@@ -28,6 +28,16 @@ impl Aabb {
         }
     }
 
+    /// Contracts the AABB inward by `eps` on every face, clamping each axis to its midpoint
+    /// if `eps` exceeds half the box extent so the resulting AABB is never inverted.
+    #[inline]
+    pub fn inset(&self, eps: f32) -> Self {
+        let mid = (self.min + self.max) * 0.5;
+        let min = (self.min + Vec3::splat(eps)).min(mid);
+        let max = (self.max - Vec3::splat(eps)).max(mid);
+        Self { min, max }
+    }
+
     #[inline]
     pub fn intersects(&self, other: &Self) -> bool {
         self.min.x < other.max.x
@@ -47,7 +57,21 @@ impl Aabb {
     }
 }
 
-/// Gathers exact solid collision AABBs (both full 1m voxels and 0.25m sub-voxels) overlapping `region`.
+/// Returns `true` if any solid `(min, max)` collider in `boxes` intrudes more than `2 mm`
+/// into `entity_aabb`. Touching flush at `0.0` (e.g. floor beneath feet or adjacent wall)
+/// returns `false` so adjacent block placement stays clean while overlapping body/head/feet is blocked.
+#[inline]
+pub fn would_aabbs_overlap_entity(entity_aabb: Aabb, boxes: &[(Vec3, Vec3)]) -> bool {
+    let guarded = entity_aabb.inset(0.002);
+    boxes.iter().any(|&(bmin, bmax)| {
+        guarded.intersects(&Aabb {
+            min: bmin,
+            max: bmax,
+        })
+    })
+}
+
+/// Gathers exact solid collision AABBs (full 1m cubes, sculpted composites, and extra props) overlapping `region`.
 pub fn collect_world_colliders<S: BlockSampler>(
     sampler: &S,
     region: Aabb,
@@ -56,7 +80,7 @@ pub fn collect_world_colliders<S: BlockSampler>(
     out.clear();
     let min_b = (region.min - Vec3::splat(0.01)).floor().as_ivec3();
     let max_b = (region.max + Vec3::splat(0.01)).floor().as_ivec3();
-    let mut sub_boxes = Vec::with_capacity(24);
+    let mut raw = Vec::with_capacity(24);
 
     for y in min_b.y..=max_b.y {
         for z in min_b.z..=max_b.z {
@@ -66,22 +90,12 @@ pub fn collect_world_colliders<S: BlockSampler>(
                 if !block.is_solid() {
                     continue;
                 }
-                if block.is_subvoxel() {
-                    if let Some(grid) = SubVoxelGrid::for_block(block, p) {
-                        sub_boxes.clear();
-                        grid.world_aabbs(p, &mut sub_boxes);
-                        for &(bmin, bmax) in &sub_boxes {
-                            out.push(Aabb {
-                                min: bmin,
-                                max: bmax,
-                            });
-                        }
-                    }
-                } else {
-                    let bmin = p.as_vec3();
+                raw.clear();
+                block.collect_world_colliders(p, &mut raw);
+                for &(bmin, bmax) in &raw {
                     out.push(Aabb {
                         min: bmin,
-                        max: bmin + Vec3::ONE,
+                        max: bmax,
                     });
                 }
             }

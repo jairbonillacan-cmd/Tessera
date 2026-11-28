@@ -1,13 +1,14 @@
 use crate::atlas::{build_pbr_texture_suite, TILE_SIZE};
 use crate::avatar::{
     build_animated_avatar, build_first_person_held_item_locked, AvatarRenderState, AvatarVertex,
-    FirstPersonItemState,
+    FirstPersonItemState, AVATAR_MAX_VERTICES,
 };
 use crate::chips::{BreakChipSystem, MAX_CHIP_VERTICES};
 use crate::clouds::{
     build_3d_cloud_layer_mesh, CloudVertex, CLOUD_ALTITUDE, CLOUD_DRIFT_SPEED, CLOUD_LAYERS,
 };
 use crate::egui_pass::EguiVulkanPass;
+use crate::skin::build_player_skin_rgba;
 use crate::uniforms::{
     build_cascade_view_proj, eval_sun_atmosphere, pack_point_lights, FrameUniforms,
     SHADOW_FAR_RADIUS, SHADOW_FAR_RADIUS_ULTRA, SHADOW_MAP_SIZE, SHADOW_NEAR_RADIUS,
@@ -15,6 +16,7 @@ use crate::uniforms::{
 };
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
+use devand_core::config::PlayerSkinConfig;
 use devand_core::time::FrameMetrics;
 use devand_physics::controller::CameraMatrices;
 use devand_rhi::{
@@ -22,7 +24,7 @@ use devand_rhi::{
     transition_image_layout, DeviceCapabilities, GpuBuffer, GpuImage, Swapchain, VulkanContext,
     BLOOM_MIP_COUNT,
 };
-use devand_voxel::{ChunkMesh, EmitterLight, VoxelVertex, WoodlandPropMesh, CHUNK_SIZE};
+use devand_voxel::{BlockId, ChunkMesh, EmitterLight, VoxelVertex, WoodlandPropMesh, CHUNK_SIZE};
 use glam::{IVec3, Mat4, Vec3, Vec4};
 use gpu_allocator::MemoryLocation;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -90,6 +92,18 @@ impl GpuChunkMesh {
     }
 }
 
+struct GpuPropRegion {
+    min: Vec3,
+    max: Vec3,
+    mesh: GpuMesh,
+}
+
+impl GpuPropRegion {
+    fn destroy(self, ctx: &VulkanContext) {
+        self.mesh.destroy(ctx);
+    }
+}
+
 struct FrameSync {
     cmd_buffer: vk::CommandBuffer,
     image_available: vk::Semaphore,
@@ -147,6 +161,7 @@ pub struct TesseraRenderer {
     post_layout: vk::PipelineLayout,
     sky_pipeline: vk::Pipeline,
     shadow_pipeline: vk::Pipeline,
+    avatar_shadow_pipeline: vk::Pipeline,
     voxel_pipeline: vk::Pipeline,
     cutout_pipeline: vk::Pipeline,
     water_pipeline: vk::Pipeline,
@@ -160,6 +175,7 @@ pub struct TesseraRenderer {
     albedo_array: GpuImage,
     normal_array: GpuImage,
     material_array: GpuImage,
+    skin_texture: GpuImage,
     shadow_near_image: GpuImage,
     shadow_far_image: GpuImage,
     bloom_down_sets: Vec<vk::DescriptorSet>,
@@ -172,8 +188,8 @@ pub struct TesseraRenderer {
     break_chips: BreakChipSystem,
     smoothed_gpu_ms: f32,
     chunk_meshes: HashMap<IVec3, GpuChunkMesh>,
-    prop_opaque_mesh: Option<GpuMesh>,
-    prop_cutout_mesh: Option<GpuMesh>,
+    prop_opaque_regions: Vec<GpuPropRegion>,
+    prop_cutout_regions: Vec<GpuPropRegion>,
     cloud_meshes: [Option<GpuMesh>; 3],
     cloud_origins: [[f32; 2]; 3],
     egui_pass: EguiVulkanPass,
@@ -228,6 +244,7 @@ impl TesseraRenderer {
         // 3: Cascade 1 Far Shadow Map (FS)
         // 4: Tangent-Space Normal PBR Texture2DArray (FS)
         // 5: Roughness / Metallic / AO / Emissive PBR Texture2DArray (FS)
+        // 6: 64x64 Pixel-Art Player Skin Texture2D (FS, nearest-neighbor)
         let scene_bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -256,6 +273,11 @@ impl TesseraRenderer {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(5)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -306,7 +328,7 @@ impl TesseraRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 5 + BLOOM_MIP_COUNT * 2 + 8) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 6 + BLOOM_MIP_COUNT * 2 + 8) as u32,
             },
         ];
         let desc_pool = unsafe {
@@ -387,6 +409,18 @@ impl TesseraRenderer {
             "pbr_material_array",
         )?;
 
+        // Upload default 64x64 pixel-art Explorer skin texture (sRGB, crisp Filter::NEAREST)
+        let (skin_w, skin_h, skin_rgba) = build_player_skin_rgba(&PlayerSkinConfig::default());
+        let skin_texture = GpuImage::new_rgba8(
+            &ctx,
+            skin_w,
+            skin_h,
+            &skin_rgba,
+            true,
+            true,
+            "player_skin_tex",
+        )?;
+
         // Create Near & Far 2048x2048 Cascaded Shadow Maps
         let shadow_near_image =
             GpuImage::new_depth(&ctx, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, "shadow_near")?;
@@ -419,8 +453,8 @@ impl TesseraRenderer {
             scene_layout,
             HDR_COLOR_FORMAT,
         )?;
-        let shadow_pipeline =
-            create_shadow_pipeline(&ctx, workspace_root, shaders_dir, scene_layout)?;
+        let (shadow_pipeline, avatar_shadow_pipeline) =
+            create_shadow_pipelines(&ctx, workspace_root, shaders_dir, scene_layout)?;
         let (voxel_pipeline, cutout_pipeline) = create_voxel_and_cutout_pipelines(
             &ctx,
             workspace_root,
@@ -574,7 +608,7 @@ impl TesseraRenderer {
             )?;
             let avatar_vbuf = GpuBuffer::new(
                 &ctx,
-                (std::mem::size_of::<AvatarVertex>() * 12288) as vk::DeviceSize,
+                (std::mem::size_of::<AvatarVertex>() * AVATAR_MAX_VERTICES) as vk::DeviceSize,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
                 MemoryLocation::CpuToGpu,
                 "player_avatar",
@@ -626,6 +660,11 @@ impl TesseraRenderer {
                 image_view: material_array.view,
                 image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             }];
+            let skin_info = [vk::DescriptorImageInfo {
+                sampler: skin_texture.sampler.unwrap(),
+                image_view: skin_texture.view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }];
 
             let writes = [
                 vk::WriteDescriptorSet::default()
@@ -658,6 +697,11 @@ impl TesseraRenderer {
                     .dst_binding(5)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&material_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(desc_set)
+                    .dst_binding(6)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&skin_info),
             ];
             unsafe {
                 ctx.device.update_descriptor_sets(&writes, &[]);
@@ -692,6 +736,7 @@ impl TesseraRenderer {
             post_layout,
             sky_pipeline,
             shadow_pipeline,
+            avatar_shadow_pipeline,
             voxel_pipeline,
             cutout_pipeline,
             water_pipeline,
@@ -705,6 +750,7 @@ impl TesseraRenderer {
             albedo_array,
             normal_array,
             material_array,
+            skin_texture,
             shadow_near_image,
             shadow_far_image,
             bloom_down_sets,
@@ -717,8 +763,8 @@ impl TesseraRenderer {
             break_chips: BreakChipSystem::new(),
             smoothed_gpu_ms: 0.0,
             chunk_meshes: HashMap::with_capacity(256),
-            prop_opaque_mesh: None,
-            prop_cutout_mesh: None,
+            prop_opaque_regions: Vec::new(),
+            prop_cutout_regions: Vec::new(),
             cloud_meshes,
             cloud_origins: [[0.0, 0.0]; 3],
             egui_pass,
@@ -851,6 +897,82 @@ impl TesseraRenderer {
         self.player_sky_light = sky_light.clamp(0.0, 1.0);
     }
 
+    /// Rebuilds and uploads the 64x64 pixel-art player skin texture (`uSkinTex`, binding 6)
+    /// from a `PlayerSkinConfig` (procedural preset/traits or optional custom 64x64/64x32 PNG).
+    pub fn update_player_skin(&mut self, skin: &PlayerSkinConfig) {
+        let (w, h, rgba) = build_player_skin_rgba(skin);
+        self.update_player_skin_rgba(w, h, &rgba);
+    }
+
+    /// Uploads raw RGBA8 sRGB pixel bytes directly into `uSkinTex` (binding 6) with ZERO disk I/O
+    /// and ZERO `device_wait_idle()` stall on matching dimensions so interactive 64x64 pixel
+    /// painting updates the Live 3D Turntable Explorer smoothly at 60–144 FPS!
+    pub fn update_player_skin_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if !validate_skin_rgba_dims(width, height, rgba.len()) {
+            tracing::warn!(
+                width,
+                height,
+                len = rgba.len(),
+                "Ignoring invalid RGBA buffer passed to update_player_skin_rgba"
+            );
+            return;
+        }
+
+        if width == self.skin_texture.width && height == self.skin_texture.height {
+            // Wait ONLY on active in-flight frame fences (never `ctx.wait_idle()`) before
+            // overwriting `skin_texture` pixels via one-shot staging upload!
+            if self.frame_serial > 0 {
+                let fences: Vec<vk::Fence> = self
+                    .frames
+                    .iter()
+                    .filter(|f| f.last_submitted_serial > 0)
+                    .map(|f| f.in_flight)
+                    .collect();
+                if !fences.is_empty() {
+                    unsafe {
+                        let _ = self.ctx.device.wait_for_fences(&fences, true, u64::MAX);
+                    }
+                }
+            }
+            if let Err(err) = self
+                .skin_texture
+                .update_subregion_rgba8(&self.ctx, 0, 0, width, height, rgba)
+            {
+                tracing::warn!("Failed to update player skin texture: {err}");
+            }
+        } else {
+            // Dimension change requires recreating the VkImage & updating descriptor sets
+            self.ctx.wait_idle();
+            match GpuImage::new_rgba8(&self.ctx, width, height, rgba, true, true, "player_skin_tex")
+            {
+                Ok(new_tex) => {
+                    let old = std::mem::replace(&mut self.skin_texture, new_tex);
+                    old.destroy(&self.ctx);
+                    let skin_info = [vk::DescriptorImageInfo {
+                        sampler: self.skin_texture.sampler.unwrap(),
+                        image_view: self.skin_texture.view,
+                        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    }];
+                    for f in &self.frames {
+                        let write = [vk::WriteDescriptorSet::default()
+                            .dst_set(f.desc_set)
+                            .dst_binding(6)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&skin_info)];
+                        unsafe {
+                            self.ctx.device.update_descriptor_sets(&write, &[]);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to recreate player skin texture ({width}x{height}): {err}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Updates live graphics quality tiers (applied immediately next frame with zero stalls):
     /// - `shader_tier`: `0` Fast, `1` Standard, `2` Cinematic
     /// - `shadow_tier`: `0` Off, `1` Low, `2` Medium, `3` High, `4` Ultra
@@ -874,6 +996,48 @@ impl TesseraRenderer {
     pub fn spawn_break_chips_textured(&mut self, world_pos: Vec3, tile_idx: u32, sky_light: f32) {
         self.break_chips
             .spawn_textured_burst(world_pos, tile_idx, sky_light, false);
+    }
+
+    /// Spawns a fine 4x4x4 micro-voxel shatter burst sampling each block's exact 6-face PBR
+    /// atlas tiles (`+X, -X, +Y, -Y, +Z, -Z`), with tumbling gravity, bounce on `floor_y`, and
+    /// strict world `sky_light` cave lighting.
+    pub fn spawn_block_shatter(
+        &mut self,
+        world_pos: Vec3,
+        face_tiles: [u8; 6],
+        sky_light: f32,
+        is_small: bool,
+        floor_y: f32,
+    ) {
+        self.break_chips
+            .spawn_block_shatter(world_pos, face_tiles, sky_light, is_small, floor_y);
+    }
+
+    /// Extended micro-voxel shatter supporting sculpted `SubVoxelGrid` multi-material fragmentation
+    /// (e.g. `LANTERN_POST` launching stone, mossy stone, and emissive amber shards) and
+    /// material-specific floor bounce `restitution`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_block_shatter_ex(
+        &mut self,
+        world_pos: Vec3,
+        block: BlockId,
+        block_origin: IVec3,
+        face_tiles: [u8; 6],
+        sky_light: f32,
+        is_small: bool,
+        floor_y: f32,
+        restitution: f32,
+    ) {
+        self.break_chips.spawn_block_shatter_ex(
+            world_pos,
+            block,
+            block_origin,
+            face_tiles,
+            sky_light,
+            is_small,
+            floor_y,
+            restitution,
+        );
     }
 
     /// Backwards-compatible legacy break-chip helper (delegates to textured `VoxelVertex` chips
@@ -928,11 +1092,11 @@ impl TesseraRenderer {
         for (_, gm) in self.chunk_meshes.drain() {
             gm.destroy(&self.ctx);
         }
-        if let Some(m) = self.prop_opaque_mesh.take() {
-            m.destroy(&self.ctx);
+        for region in self.prop_opaque_regions.drain(..) {
+            region.destroy(&self.ctx);
         }
-        if let Some(m) = self.prop_cutout_mesh.take() {
-            m.destroy(&self.ctx);
+        for region in self.prop_cutout_regions.drain(..) {
+            region.destroy(&self.ctx);
         }
     }
 
@@ -948,46 +1112,64 @@ impl TesseraRenderer {
     }
 
     pub fn upload_prop_mesh(&mut self, props: &WoodlandPropMesh) -> Result<()> {
-        if let Some(m) = self.prop_opaque_mesh.take() {
-            self.retire_mesh(m);
+        for old in std::mem::take(&mut self.prop_opaque_regions) {
+            self.retire_mesh(old.mesh);
         }
-        if let Some(m) = self.prop_cutout_mesh.take() {
-            self.retire_mesh(m);
+        for old in std::mem::take(&mut self.prop_cutout_regions) {
+            self.retire_mesh(old.mesh);
         }
 
-        if !props.opaque_indices.is_empty() {
-            self.prop_opaque_mesh = Some(GpuMesh {
-                vertex_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
-                    bytemuck::cast_slice(&props.opaque_vertices),
-                    vk::BufferUsageFlags::VERTEX_BUFFER,
-                    "props_opaque_vtx",
-                )?,
-                index_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
-                    bytemuck::cast_slice(&props.opaque_indices),
-                    vk::BufferUsageFlags::INDEX_BUFFER,
-                    "props_opaque_idx",
-                )?,
-                index_count: props.opaque_indices.len() as u32,
+        let opaque_regions = props.build_opaque_regions();
+        self.prop_opaque_regions.reserve(opaque_regions.len());
+        for r in opaque_regions {
+            if r.indices.is_empty() || r.vertices.is_empty() {
+                continue;
+            }
+            self.prop_opaque_regions.push(GpuPropRegion {
+                min: r.min,
+                max: r.max,
+                mesh: GpuMesh {
+                    vertex_buffer: GpuBuffer::new_device_local_with_data(
+                        &self.ctx,
+                        bytemuck::cast_slice(&r.vertices),
+                        vk::BufferUsageFlags::VERTEX_BUFFER,
+                        "props_opaque_region_vtx",
+                    )?,
+                    index_buffer: GpuBuffer::new_device_local_with_data(
+                        &self.ctx,
+                        bytemuck::cast_slice(&r.indices),
+                        vk::BufferUsageFlags::INDEX_BUFFER,
+                        "props_opaque_region_idx",
+                    )?,
+                    index_count: r.indices.len() as u32,
+                },
             });
         }
 
-        if !props.cutout_indices.is_empty() {
-            self.prop_cutout_mesh = Some(GpuMesh {
-                vertex_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
-                    bytemuck::cast_slice(&props.cutout_vertices),
-                    vk::BufferUsageFlags::VERTEX_BUFFER,
-                    "props_cutout_vtx",
-                )?,
-                index_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
-                    bytemuck::cast_slice(&props.cutout_indices),
-                    vk::BufferUsageFlags::INDEX_BUFFER,
-                    "props_cutout_idx",
-                )?,
-                index_count: props.cutout_indices.len() as u32,
+        let cutout_regions = props.build_cutout_regions();
+        self.prop_cutout_regions.reserve(cutout_regions.len());
+        for r in cutout_regions {
+            if r.indices.is_empty() || r.vertices.is_empty() {
+                continue;
+            }
+            self.prop_cutout_regions.push(GpuPropRegion {
+                min: r.min,
+                max: r.max,
+                mesh: GpuMesh {
+                    vertex_buffer: GpuBuffer::new_device_local_with_data(
+                        &self.ctx,
+                        bytemuck::cast_slice(&r.vertices),
+                        vk::BufferUsageFlags::VERTEX_BUFFER,
+                        "props_cutout_region_vtx",
+                    )?,
+                    index_buffer: GpuBuffer::new_device_local_with_data(
+                        &self.ctx,
+                        bytemuck::cast_slice(&r.indices),
+                        vk::BufferUsageFlags::INDEX_BUFFER,
+                        "props_cutout_region_idx",
+                    )?,
+                    index_count: r.indices.len() as u32,
+                },
             });
         }
         Ok(())
@@ -1294,6 +1476,8 @@ impl TesseraRenderer {
                 visible_chunks.push(coord);
             }
         }
+        // Sort visible chunks front-to-back relative to the camera eye for maximum GPU Early-Z rejection!
+        sort_chunks_front_to_back(&mut visible_chunks, input.camera.eye);
 
         // Update FrameUniforms UBO (Quality-Tiered CSM + Clouds + God Rays + HDR Post Params + Dynamic Lights)
         let (sun_dir, sun_intensity, zenith, horizon) =
@@ -1586,40 +1770,110 @@ impl TesseraRenderer {
                 let zero_push = ChunkPush {
                     chunk_origin: [0.0, 0.0, 0.0, cascade_idx],
                 };
-                self.ctx.device.cmd_push_constants(
-                    cmd,
-                    self.scene_layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    bytemuck::bytes_of(&zero_push),
-                );
-                if let Some(pm) = &self.prop_opaque_mesh {
-                    self.ctx
-                        .device
-                        .cmd_bind_vertex_buffers(cmd, 0, &[pm.vertex_buffer.handle], &[0]);
+                let mut pushed_prop_origin = false;
+                for region in &self.prop_opaque_regions {
+                    if !shadow_frustum.intersects_aabb(
+                        region.min - Vec3::splat(0.25),
+                        region.max + Vec3::splat(0.25),
+                    ) {
+                        continue;
+                    }
+                    if !pushed_prop_origin {
+                        self.ctx.device.cmd_push_constants(
+                            cmd,
+                            self.scene_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytemuck::bytes_of(&zero_push),
+                        );
+                        pushed_prop_origin = true;
+                    }
+                    self.ctx.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[region.mesh.vertex_buffer.handle],
+                        &[0],
+                    );
                     self.ctx.device.cmd_bind_index_buffer(
                         cmd,
-                        pm.index_buffer.handle,
+                        region.mesh.index_buffer.handle,
                         0,
                         vk::IndexType::UINT32,
                     );
-                    self.ctx.device.cmd_draw_indexed(cmd, pm.index_count, 1, 0, 0, 0);
+                    self.ctx.device.cmd_draw_indexed(
+                        cmd,
+                        region.mesh.index_count,
+                        1,
+                        0,
+                        0,
+                        0,
+                    );
                     draw_calls += 1;
                 }
                 if cascade_idx < 0.5 {
-                    if let Some(cm) = &self.prop_cutout_mesh {
-                        self.ctx
-                            .device
-                            .cmd_bind_vertex_buffers(cmd, 0, &[cm.vertex_buffer.handle], &[0]);
+                    for region in &self.prop_cutout_regions {
+                        if !shadow_frustum.intersects_aabb(
+                            region.min - Vec3::splat(0.25),
+                            region.max + Vec3::splat(0.25),
+                        ) {
+                            continue;
+                        }
+                        if !pushed_prop_origin {
+                            self.ctx.device.cmd_push_constants(
+                                cmd,
+                                self.scene_layout,
+                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                                0,
+                                bytemuck::bytes_of(&zero_push),
+                            );
+                            pushed_prop_origin = true;
+                        }
+                        self.ctx.device.cmd_bind_vertex_buffers(
+                            cmd,
+                            0,
+                            &[region.mesh.vertex_buffer.handle],
+                            &[0],
+                        );
                         self.ctx.device.cmd_bind_index_buffer(
                             cmd,
-                            cm.index_buffer.handle,
+                            region.mesh.index_buffer.handle,
                             0,
                             vk::IndexType::UINT32,
                         );
-                        self.ctx.device.cmd_draw_indexed(cmd, cm.index_count, 1, 0, 0, 0);
+                        self.ctx.device.cmd_draw_indexed(
+                            cmd,
+                            region.mesh.index_count,
+                            1,
+                            0,
+                            0,
+                            0,
+                        );
                         draw_calls += 1;
                     }
+                }
+
+                // Cast crisp real-time animated sun shadow from the 3rd-Person / Isometric explorer!
+                // Never cast shadows from the 1st-person foreground viewmodel (`input.avatar.is_none()`).
+                if input.avatar.is_some() && avatar_vtx_count > 0 {
+                    if !pushed_prop_origin {
+                        self.ctx.device.cmd_push_constants(
+                            cmd,
+                            self.scene_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytemuck::bytes_of(&zero_push),
+                        );
+                    }
+                    self.ctx.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.avatar_shadow_pipeline,
+                    );
+                    self.ctx
+                        .device
+                        .cmd_bind_vertex_buffers(cmd, 0, &[avatar_vbuf_handle], &[0]);
+                    self.ctx.device.cmd_draw(cmd, avatar_vtx_count, 1, 0, 0);
+                    draw_calls += 1;
                 }
 
                 self.ctx.device.cmd_end_rendering(cmd);
@@ -1763,7 +2017,24 @@ impl TesseraRenderer {
                 draw_calls += 1;
             }
 
-            if let Some(pm) = &self.prop_opaque_mesh {
+            // Frustum-culled 32x32m sculpted woodland tree regions (front-to-back for Early-Z!)
+            let mut visible_opaque_props: Vec<usize> = self
+                .prop_opaque_regions
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, r)| {
+                    frustum
+                        .intersects_aabb(r.min - Vec3::splat(0.25), r.max + Vec3::splat(0.25))
+                        .then_some(idx)
+                })
+                .collect();
+            if !visible_opaque_props.is_empty() {
+                visible_opaque_props.sort_by(|&a, &b| {
+                    let ca = (self.prop_opaque_regions[a].min + self.prop_opaque_regions[a].max) * 0.5;
+                    let cb = (self.prop_opaque_regions[b].min + self.prop_opaque_regions[b].max) * 0.5;
+                    ca.distance_squared(input.camera.eye)
+                        .total_cmp(&cb.distance_squared(input.camera.eye))
+                });
                 let zero_push = ChunkPush {
                     chunk_origin: [0.0, 0.0, 0.0, 0.0],
                 };
@@ -1774,18 +2045,21 @@ impl TesseraRenderer {
                     0,
                     bytemuck::bytes_of(&zero_push),
                 );
-                self.ctx
-                    .device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[pm.vertex_buffer.handle], &[0]);
-                self.ctx.device.cmd_bind_index_buffer(
-                    cmd,
-                    pm.index_buffer.handle,
-                    0,
-                    vk::IndexType::UINT32,
-                );
-                self.ctx.device.cmd_draw_indexed(cmd, pm.index_count, 1, 0, 0, 0);
-                rendered_tris += (pm.index_count / 3) as usize;
-                draw_calls += 1;
+                for idx in visible_opaque_props {
+                    let pm = &self.prop_opaque_regions[idx].mesh;
+                    self.ctx
+                        .device
+                        .cmd_bind_vertex_buffers(cmd, 0, &[pm.vertex_buffer.handle], &[0]);
+                    self.ctx.device.cmd_bind_index_buffer(
+                        cmd,
+                        pm.index_buffer.handle,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.ctx.device.cmd_draw_indexed(cmd, pm.index_count, 1, 0, 0, 0);
+                    rendered_tris += (pm.index_count / 3) as usize;
+                    draw_calls += 1;
+                }
             }
 
             // 2b-chips: Textured PBR 3D Block-Break Chips (sampled from 32x32 PBR atlas, lit by real skyVis + point lights!)
@@ -1808,23 +2082,34 @@ impl TesseraRenderer {
                 draw_calls += 1;
             }
 
-            // 2c. Alpha-Cutout Ground Flora (Grass Tufts, Ferns, Bluebells, Mushrooms with 4x MSAA A2C)
-            if let Some(cm) = &self.prop_cutout_mesh {
-                self.ctx.device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.cutout_pipeline,
-                );
-                let zero_push = ChunkPush {
-                    chunk_origin: [0.0, 0.0, 0.0, 0.0],
-                };
-                self.ctx.device.cmd_push_constants(
-                    cmd,
-                    self.scene_layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    bytemuck::bytes_of(&zero_push),
-                );
+            // 2c. Frustum-Culled Alpha-Cutout Ground Flora Regions (4x MSAA A2C)
+            let mut bound_cutout = false;
+            for region in &self.prop_cutout_regions {
+                if !frustum.intersects_aabb(
+                    region.min - Vec3::splat(0.25),
+                    region.max + Vec3::splat(0.25),
+                ) {
+                    continue;
+                }
+                if !bound_cutout {
+                    self.ctx.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.cutout_pipeline,
+                    );
+                    let zero_push = ChunkPush {
+                        chunk_origin: [0.0, 0.0, 0.0, 0.0],
+                    };
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.scene_layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&zero_push),
+                    );
+                    bound_cutout = true;
+                }
+                let cm = &region.mesh;
                 self.ctx
                     .device
                     .cmd_bind_vertex_buffers(cmd, 0, &[cm.vertex_buffer.handle], &[0]);
@@ -1842,11 +2127,11 @@ impl TesseraRenderer {
             // 2d. Articulated Voxel Explorer (TP/Iso) OR First-Person Camera-Locked 1:1 Held Item
             if avatar_vtx_count > 0 {
                 if is_fp_held_item {
-                    // Foreground viewmodel depth range [0.0, 0.05] prevents clipping into tight
+                    // Foreground viewmodel depth range [0.0, 0.02] prevents clipping into tight
                     // cave walls while maintaining exact internal self-depth-sorting!
                     let fp_viewport = vk::Viewport {
                         min_depth: 0.0,
-                        max_depth: 0.05,
+                        max_depth: 0.02,
                         ..viewport
                     };
                     self.ctx.device.cmd_set_viewport(cmd, 0, &[fp_viewport]);
@@ -1855,6 +2140,16 @@ impl TesseraRenderer {
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
                     self.avatar_pipeline,
+                );
+                let avatar_push = ChunkPush {
+                    chunk_origin: [0.0, 0.0, 0.0, if is_fp_held_item { 1.0 } else { 0.0 }],
+                };
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.scene_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&avatar_push),
                 );
                 self.ctx
                     .device
@@ -1867,9 +2162,9 @@ impl TesseraRenderer {
                 }
             }
 
-            // 2e. Animated Reflective Translucent Woodland Water
+            // 2e. Animated Reflective Translucent Woodland Water (back-to-front for clean alpha blending!)
             let mut bound_water = false;
-            for coord in &visible_chunks {
+            for coord in visible_chunks.iter().rev() {
                 let Some(gm) = self.chunk_meshes.get(coord) else {
                     continue;
                 };
@@ -2082,8 +2377,8 @@ impl TesseraRenderer {
                     texel_and_mode: [
                         1.0 / src_w.max(1) as f32,
                         1.0 / src_h.max(1) as f32,
-                        if i == 0 { 1.15 } else { 0.0 },
-                        0.50,
+                        if i == 0 { 1.78 } else { 0.0 },
+                        0.32,
                     ],
                 };
                 self.ctx.device.cmd_push_constants(
@@ -2237,13 +2532,13 @@ impl TesseraRenderer {
             );
             let post_push = PostPush {
                 params: [
-                    1.14,
+                    1.04,
                     if run_bloom {
-                        input.bloom_strength * 0.32
+                        input.bloom_strength * 0.16
                     } else {
                         0.0
                     },
-                    0.50,
+                    0.30,
                     underwater_factor,
                 ],
                 texel: [
@@ -2407,12 +2702,16 @@ impl TesseraRenderer {
         self.albedo_array.destroy(&self.ctx);
         self.normal_array.destroy(&self.ctx);
         self.material_array.destroy(&self.ctx);
+        self.skin_texture.destroy(&self.ctx);
         self.shadow_near_image.destroy(&self.ctx);
         self.shadow_far_image.destroy(&self.ctx);
         self.swapchain.destroy(&self.ctx);
         unsafe {
             self.ctx.device.destroy_pipeline(self.sky_pipeline, None);
             self.ctx.device.destroy_pipeline(self.shadow_pipeline, None);
+            self.ctx
+                .device
+                .destroy_pipeline(self.avatar_shadow_pipeline, None);
             self.ctx.device.destroy_pipeline(self.voxel_pipeline, None);
             self.ctx.device.destroy_pipeline(self.cutout_pipeline, None);
             self.ctx.device.destroy_pipeline(self.water_pipeline, None);
@@ -2567,16 +2866,17 @@ fn voxel_vertex_layout() -> (
     (bindings, attrs)
 }
 
-fn create_shadow_pipeline(
+fn create_shadow_pipelines(
     ctx: &VulkanContext,
     workspace_root: &Path,
     shaders_dir: &Path,
     layout: vk::PipelineLayout,
-) -> Result<vk::Pipeline> {
+) -> Result<(vk::Pipeline, vk::Pipeline)> {
     let spv = compile_slang_to_spirv(workspace_root, shaders_dir, "shadow.slang", "shadow")?;
     let module = create_shader_module(&ctx.device, &spv)?;
     let vs = CString::new("vsShadow")?;
     let fs = CString::new("fsShadow")?;
+    let vs_avatar = CString::new("vsAvatarShadow")?;
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
@@ -2587,11 +2887,31 @@ fn create_shadow_pipeline(
             .module(module)
             .name(&fs),
     ];
+    let avatar_stages = [vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::VERTEX)
+        .module(module)
+        .name(&vs_avatar)];
 
     let (bindings, attrs) = voxel_vertex_layout();
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
+
+    let avatar_bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: std::mem::size_of::<AvatarVertex>() as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let avatar_attrs = [vk::VertexInputAttributeDescription {
+        location: 0,
+        binding: 0,
+        format: vk::Format::R32G32B32_SFLOAT,
+        offset: 0,
+    }];
+    let avatar_vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&avatar_bindings)
+        .vertex_attribute_descriptions(&avatar_attrs);
+
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport_state = vk::PipelineViewportStateCreateInfo::default()
@@ -2615,10 +2935,12 @@ fn create_shadow_pipeline(
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dyn_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
-    let mut rendering =
+    let mut rendering_voxel =
+        vk::PipelineRenderingCreateInfo::default().depth_attachment_format(vk::Format::D32_SFLOAT);
+    let mut rendering_avatar =
         vk::PipelineRenderingCreateInfo::default().depth_attachment_format(vk::Format::D32_SFLOAT);
 
-    let gp = vk::GraphicsPipelineCreateInfo::default()
+    let gp_voxel = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vertex_input)
         .input_assembly_state(&input_assembly)
@@ -2629,17 +2951,30 @@ fn create_shadow_pipeline(
         .color_blend_state(&color_blend)
         .dynamic_state(&dyn_state)
         .layout(layout)
-        .push_next(&mut rendering);
+        .push_next(&mut rendering_voxel);
 
-    let pipe = unsafe {
+    let gp_avatar = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&avatar_stages)
+        .vertex_input_state(&avatar_vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blend)
+        .dynamic_state(&dyn_state)
+        .layout(layout)
+        .push_next(&mut rendering_avatar);
+
+    let pipes = unsafe {
         ctx.device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[gp], None)
-            .map_err(|(_, e)| e)?[0]
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[gp_voxel, gp_avatar], None)
+            .map_err(|(_, e)| e)?
     };
     unsafe {
         ctx.device.destroy_shader_module(module, None);
     }
-    Ok(pipe)
+    Ok((pipes[0], pipes[1]))
 }
 
 fn create_voxel_and_cutout_pipelines(
@@ -3157,8 +3492,20 @@ fn create_avatar_pipeline(
         vk::VertexInputAttributeDescription {
             location: 2,
             binding: 0,
-            format: vk::Format::R32G32B32A32_SFLOAT,
+            format: vk::Format::R32G32_SFLOAT,
             offset: 24,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 3,
+            binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 32,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 4,
+            binding: 0,
+            format: vk::Format::R32_SFLOAT,
+            offset: 48,
         },
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
@@ -3471,6 +3818,26 @@ fn build_wireframe_box_vertices(min: Vec3, max: Vec3) -> Vec<LineVertex> {
     out
 }
 
+fn sort_chunks_front_to_back(chunks: &mut [IVec3], eye: Vec3) {
+    let half = Vec3::splat(CHUNK_SIZE as f32 * 0.5);
+    chunks.sort_by(|a, b| {
+        let ca = (*a * CHUNK_SIZE as i32).as_vec3() + half;
+        let cb = (*b * CHUNK_SIZE as i32).as_vec3() + half;
+        ca.distance_squared(eye)
+            .total_cmp(&cb.distance_squared(eye))
+    });
+}
+
+fn validate_skin_rgba_dims(width: u32, height: u32, byte_len: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    expected == Some(byte_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3534,5 +3901,31 @@ mod tests {
         assert!(build_wireframe_box_vertices(Vec3::ZERO, Vec3::splat(10.0)).is_empty());
         assert!(build_wireframe_box_vertices(Vec3::ONE, Vec3::ZERO).is_empty());
         assert!(build_wireframe_box_vertices(Vec3::NAN, Vec3::ONE).is_empty());
+    }
+
+    #[test]
+    fn skin_rgba_dimension_guard_rejects_invalid_buffers() {
+        assert!(validate_skin_rgba_dims(64, 64, 64 * 64 * 4));
+        assert!(validate_skin_rgba_dims(128, 128, 128 * 128 * 4));
+        assert!(!validate_skin_rgba_dims(0, 64, 0));
+        assert!(!validate_skin_rgba_dims(64, 0, 0));
+        assert!(!validate_skin_rgba_dims(64, 64, 64 * 64 * 3));
+        assert!(!validate_skin_rgba_dims(u32::MAX, u32::MAX, 16));
+    }
+
+    #[test]
+    fn front_to_back_chunk_sort_orders_closest_chunks_first_for_early_z() {
+        let eye = Vec3::new(16.0, 20.0, 16.0);
+        let mut chunks = vec![
+            IVec3::new(3, 0, 3),
+            IVec3::new(0, 0, 0),
+            IVec3::new(1, 0, 0),
+            IVec3::new(-2, 0, 1),
+        ];
+        sort_chunks_front_to_back(&mut chunks, eye);
+        assert_eq!(chunks[0], IVec3::new(0, 0, 0));
+        assert_eq!(chunks[1], IVec3::new(1, 0, 0));
+        assert_eq!(chunks[2], IVec3::new(-2, 0, 1));
+        assert_eq!(chunks[3], IVec3::new(3, 0, 3));
     }
 }

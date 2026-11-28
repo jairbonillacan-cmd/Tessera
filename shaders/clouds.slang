@@ -63,25 +63,38 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     }
 
     float daylight = smoothstep(-0.14, 0.14, L.y);
-    float twilight = 1.0 - smoothstep(0.05, 0.42, L.y);
-    float3 sunTrans = evalSunTransmittance(L.y);
+    // Reserve warm rose/gold cloud tinting strictly for true sunrise/sunset (< 13 deg!)
+    float twilight = 1.0 - smoothstep(0.05, 0.22, L.y);
+    float3 sunColor = evalNaturalSunColor(L.y);
 
-    // Drift-locked continuous multi-octave cloud billow shading (turns seamless greedy slabs into fluffy cumulus!)
+    // Drift-locked continuous multi-octave cloud billow shading (turns 5-tier greedy slabs into fluffy cumulus!)
     float puffScale = (layerIdx < 0.5) ? 0.024 : ((layerIdx < 1.5) ? 0.015 : 0.011);
     float puffA = fbm2D(inp.cloudXZ * puffScale + float2(layerIdx * 17.3, layerIdx * 29.1));
-    float puffB = valueNoise2D(inp.cloudXZ * (puffScale * 2.3) + float2(inp.height * 3.1, -inp.height * 2.4));
-    float fluff = saturate(puffA * 0.68 + puffB * 0.32);
+    float puffB = valueNoise2D(inp.cloudXZ * (puffScale * 2.4) + float2(inp.height * 3.4, -inp.height * 2.6));
+    float billowLobe = min(abs(puffB * 2.0 - 1.0) * 1.40, 1.0);
+    float fluff = saturate(puffA * 0.62 + (puffB * 0.55 + billowLobe * 0.45) * 0.38);
 
-    // Sculptural multi-scattering volumetric cloud lighting:
-    // - Warm cream-gold sunlit crowns (+Y & sun-facing sides)
-    // - Silky cool sky-blue shaded undersides (-Y) with subtle cloud-thickness variation
-    // - Forward-scattering silver-lining rim around the sun
-    float ndotl = saturate(dot(N, L) * 0.52 + 0.48);
+    // Sculpted Cleft Ambient Occlusion in lower cloud hollows & vertical step creases:
+    float ndotl = saturate(dot(N, L) * 0.42 + 0.58);
     float isUnderside = saturate(-N.y);
     float isCrown = saturate(N.y);
-    float topMask = saturate(inp.height * 0.66 + isCrown * 0.38 + (fluff - 0.5) * 0.22);
-    float powder = 1.0 - exp(-(0.48 + inp.height * 1.65 + fluff * 0.35) * 1.35);
-    float silverLining = pow(saturate(dot(viewDir, L)), 5.0) * (0.70 + 0.90 * twilight) * daylight;
+    float isSide = saturate(1.0 - abs(N.y));
+    float vertSmooth = smoothstep(0.0, 1.0, inp.height);
+    float lowerHollow = saturate((1.0 - smoothstep(0.0, 0.58, inp.height)) * (0.52 + 0.48 * isSide));
+    float cleftAo = lerp(1.0, lerp(0.68, 0.96, fluff), lowerHollow)
+                  * lerp(0.84, 1.0, smoothstep(0.0, 0.34, inp.height) * 0.74 + isCrown * 0.26);
+
+    float topMask = saturate(vertSmooth * 0.68 + isCrown * 0.26 + (fluff - 0.5) * 0.22);
+    float powder = 1.0 - exp(-(0.54 + vertSmooth * 1.48 + fluff * 0.36) * 1.30);
+
+    // Dual-Lobe Henyey-Greenstein Silver Lining facing the sun (forward rim peak + soft back-scatter lobe!)
+    float sunCos = dot(viewDir, L);
+    float hgFwd  = (1.0 - 0.80 * 0.80) / max(4.0 * PI * pow(max(1.0 + 0.6400 - 1.60 * sunCos, 0.055), 1.5), 0.01);
+    float hgBack = (1.0 - 0.25 * 0.25) / max(4.0 * PI * pow(max(1.0 + 0.0625 + 0.50 * sunCos, 0.120), 1.5), 0.01);
+    float dualHg = clamp(hgFwd, 0.0, 2.20) * 0.76 + hgBack * 0.24;
+    float hgRim  = pow(saturate(sunCos), 16.0);
+    float edgeSoftness = saturate(1.0 - isCrown * 0.38) * (0.46 + 0.54 * fluff) * lerp(1.12, 0.82, vertSmooth);
+    float silverLining = (dualHg * 0.28 + hgRim * 0.68) * edgeSoftness * (0.64 + 0.68 * twilight) * daylight;
 
     // Upper cloud decks cast real subtle shadows onto lower decks!
     float cloudTier = uFrame.qualityParams.z;
@@ -93,45 +106,41 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
             uFrame.cameraPos.w,
             uFrame.cloudParams.x,
             uFrame.cloudParams.y,
-            uFrame.cloudParams.z * 0.52,
+            uFrame.cloudParams.z * 0.50,
             cloudTier
         );
     }
 
-    // Distinct per-layer palette:
-    // - Layer 0: crisp airy cream-white cumulus
-    // - Layer 1: majestic warm cream-gold crowns & rich sky-blue undersides
-    // - Layer 2: luminous silky stratospheric altocumulus
+    // Crisp snowy-white sunlit cloud crowns with cool sky-blue clefted bellies (below 1.78 bloom threshold!):
     float3 crownTint = (layerIdx < 0.5)
-        ? float3(1.78, 1.80, 1.84)
-        : ((layerIdx < 1.5) ? float3(1.98, 1.88, 1.70) : float3(1.88, 1.92, 2.02));
-    float3 litColor = lerp(crownTint, sunTrans * float3(2.85, 1.58, 0.86), twilight * 0.82)
-                    * (0.09 + 0.91 * daylight) * lerp(0.62, 1.0, upperShadow);
+        ? float3(1.32, 1.34, 1.38)
+        : ((layerIdx < 1.5) ? float3(1.40, 1.40, 1.43) : float3(1.36, 1.38, 1.44));
+    float3 litColor = lerp(crownTint, sunColor * float3(1.50, 1.02, 0.68), twilight * 0.72)
+                    * (0.10 + 0.90 * daylight) * lerp(0.72, 1.0, upperShadow);
 
-    float3 skyAmb = evalPhysicalSkyHDR(float3(0.0, 0.50, 0.0), L);
+    float3 skyAmb = evalPhysicalSkyHDR(float3(0.0, 0.52, 0.0), L);
     float3 baseShadeDay = lerp(
-        skyAmb * float3(0.56, 0.64, 0.78) + float3(0.24, 0.30, 0.42) * daylight,
-        float3(0.36, 0.24, 0.44),
-        twilight * daylight * 0.62
+        skyAmb * float3(0.66, 0.78, 0.96) + float3(0.22, 0.34, 0.50) * daylight,
+        float3(0.34, 0.26, 0.42),
+        twilight * daylight * 0.55
     );
-    // Undersides stay luminous sky-blue/silver (never dark muddy grey) with soft pillowy variation!
-    float3 undersideCol = lerp(baseShadeDay * 0.88, litColor * 0.72, saturate(0.28 + fluff * 0.36 + silverLining * 0.35));
-    float3 nightShade = float3(0.025, 0.040, 0.088);
-    float3 shadeColor = lerp(nightShade, lerp(baseShadeDay, undersideCol, isUnderside * 0.72), daylight);
+    float3 undersideCol = lerp(baseShadeDay * 0.90, litColor * 0.74, saturate(0.22 + fluff * 0.30 + silverLining * 0.22));
+    float3 nightShade = float3(0.022, 0.036, 0.078);
+    float3 shadeColor = lerp(nightShade, lerp(baseShadeDay, undersideCol, isUnderside * 0.68), daylight) * cleftAo;
 
-    float lightMix = saturate((topMask * 0.58 + ndotl * 0.48) * powder);
+    float lightMix = smoothstep(0.06, 0.94, saturate((topMask * 0.60 + ndotl * 0.44) * powder * lerp(0.84, 1.0, cleftAo)));
     float3 col = lerp(shadeColor, litColor, lightMix);
-    col += sunTrans * float3(2.65, 1.82, 1.05) * silverLining * (0.48 + 0.32 * (1.0 - isCrown));
+    col += sunColor * float3(0.74, 0.72, 0.66) * silverLining * (0.46 + 0.34 * (1.0 - vertSmooth * 0.45));
 
-    // Blend seamlessly into physical atmospheric sky at distance (and give high Layer 2 an airy
-    // stratospheric presence when viewed from far below, sharpening crisply as you climb!)
-    float3 skyCol = evalPhysicalSkyHDR(viewDir, L);
+    // Ultra-smooth horizon aerial-haze mist blending into the physical sky dome!
+    float3 hazeCol = evalAerialHazeHDR(viewDir, L);
     if (layerIdx > 1.5 && camY < 355.0) {
         float climbCrisp = smoothstep(40.0, 310.0, camY);
-        float stratosphericPresence = lerp(0.70, 0.96, climbCrisp);
-        col = lerp(skyCol, col, stratosphericPresence);
+        float stratosphericPresence = lerp(0.68, 0.96, climbCrisp);
+        col = lerp(hazeCol, col, stratosphericPresence);
     }
-    col = lerp(skyCol, col, smoothstep(0.0, 0.85, farFade));
+    float horizonBlend = pow(smoothstep(0.0, 0.92, farFade), 0.84);
+    col = lerp(hazeCol, col, horizonBlend);
 
     // Apply volumetric inside-cloud mist & underwater fog seamlessly!
     col = applyInsideCloudFogTiered(col, uFrame.cameraPos.xyz, viewDir, camDist, L, uFrame.cameraPos.w, cloudTier);

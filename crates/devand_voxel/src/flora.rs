@@ -1,7 +1,7 @@
 use crate::block::{tiles, BlockId};
 use crate::mesher::{VoxelVertex, FACE_NORMALS};
 use glam::{IVec3, Vec3};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Sub-meter micro-voxel scale for sculpted non-1x1x1 trees (4x4x4 micro-voxels per meter = 0.25m!).
 /// Storing every tree on a discrete 0.25m grid guarantees:
@@ -18,6 +18,18 @@ const OCC_DIM: usize = (TREE_BUCKET_VOXELS as usize) + 2; // 18 (1-voxel padded 
 const OCC_VOL: usize = OCC_DIM * OCC_DIM * OCC_DIM; // 5832 bytes (fits in L1 cache!)
 /// Spatial column bucket dimension (in 1m blocks) for incremental ground flora re-meshing (16x16 m).
 const FLORA_BUCKET_SIZE: i32 = 16;
+/// Frustum-culling prop region dimension (32x32 m horizontal columns matching chunk columns).
+pub const PROP_REGION_SIZE: i32 = 32;
+
+/// A frustum-cullable 32x32 m world-space prop mesh slice (trees or ground flora) with exact
+/// tight vertex AABB bounds (`min`, `max`) for Shadow and Main pass frustum culling.
+#[derive(Debug, Clone)]
+pub struct PropRegionMesh {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub vertices: Vec<VoxelVertex>,
+    pub indices: Vec<u32>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeVoxel {
@@ -27,13 +39,13 @@ pub struct TreeVoxel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TreeSpecies {
-    /// Wide gnarled dark-bark oak with buttress roots, crooked limbs & billowing lush crown + tendrils
+    /// S-curved gnarled oak with flared buttress roots, visible crooked boughs & airy horizontal foliage pads
     GnarledOak,
-    /// Tall slender 0.50m white-bark birch rising 12-17.5m with golden/lime feathery crown
+    /// Graceful gently curving white-bark birch (occasionally twin-trunked) with airy feathery crown tufts
     SlenderBirch,
-    /// Tall tapering evergreen conifer with sweeping layered needle boughs
+    /// Tall straight conifer spire with asymmetric drooping whorl boughs and clear vertical light gaps
     WoodlandPine,
-    /// Twisted bare / mossy snag branch tree for organic forest contrast
+    /// Lush golden-autumn maple with sweeping dark-bark boughs and warm amber/lime horizontal crown pads
     GnarledSnag,
 }
 
@@ -532,9 +544,140 @@ impl WoodlandPropMesh {
         self.tree_buckets.len()
     }
 
+    /// Groups cached opaque tree bucket meshes into frustum-cullable 32x32 m horizontal regions
+    /// `(block_x.div_euclid(32), block_z.div_euclid(32))` with exact tight vertex AABBs (`min`, `max`).
+    pub fn build_opaque_regions(&self) -> Vec<PropRegionMesh> {
+        const BUCKETS_PER_REGION: i32 = PROP_REGION_SIZE / TREE_BUCKET_SIZE;
+        let mut counts: BTreeMap<(i32, i32), (usize, usize)> = BTreeMap::new();
+        for (&bkey, bucket) in &self.tree_buckets {
+            if bucket.indices.is_empty() || bucket.vertices.is_empty() {
+                continue;
+            }
+            let rkey = (
+                bkey.x.div_euclid(BUCKETS_PER_REGION),
+                bkey.z.div_euclid(BUCKETS_PER_REGION),
+            );
+            let entry = counts.entry(rkey).or_insert((0, 0));
+            entry.0 += bucket.vertices.len();
+            entry.1 += bucket.indices.len();
+        }
+        if counts.is_empty() {
+            return Vec::new();
+        }
+
+        let mut regions: HashMap<(i32, i32), PropRegionMesh> =
+            HashMap::with_capacity(counts.len());
+        for (&rkey, &(v_cap, i_cap)) in &counts {
+            regions.insert(
+                rkey,
+                PropRegionMesh {
+                    min: Vec3::splat(f32::INFINITY),
+                    max: Vec3::splat(f32::NEG_INFINITY),
+                    vertices: Vec::with_capacity(v_cap),
+                    indices: Vec::with_capacity(i_cap),
+                },
+            );
+        }
+
+        for (&bkey, bucket) in &self.tree_buckets {
+            if bucket.indices.is_empty() || bucket.vertices.is_empty() {
+                continue;
+            }
+            let rkey = (
+                bkey.x.div_euclid(BUCKETS_PER_REGION),
+                bkey.z.div_euclid(BUCKETS_PER_REGION),
+            );
+            if let Some(region) = regions.get_mut(&rkey) {
+                let base = region.vertices.len() as u32;
+                for v in &bucket.vertices {
+                    let p = Vec3::from_array(v.pos);
+                    region.min = region.min.min(p);
+                    region.max = region.max.max(p);
+                }
+                region.vertices.extend_from_slice(&bucket.vertices);
+                region
+                    .indices
+                    .extend(bucket.indices.iter().map(|&idx| base + idx));
+            }
+        }
+
+        counts
+            .keys()
+            .filter_map(|rkey| regions.remove(rkey))
+            .filter(|r| !r.indices.is_empty() && r.min.is_finite() && r.max.is_finite())
+            .collect()
+    }
+
+    /// Groups cached alpha-cutout ground flora bucket meshes into frustum-cullable 32x32 m horizontal
+    /// regions `(block_x.div_euclid(32), block_z.div_euclid(32))` with exact tight vertex AABBs.
+    pub fn build_cutout_regions(&self) -> Vec<PropRegionMesh> {
+        const BUCKETS_PER_REGION: i32 = PROP_REGION_SIZE / FLORA_BUCKET_SIZE;
+        let mut counts: BTreeMap<(i32, i32), (usize, usize)> = BTreeMap::new();
+        for (&bkey, bucket) in &self.flora_buckets {
+            if bucket.indices.is_empty() || bucket.vertices.is_empty() {
+                continue;
+            }
+            let rkey = (
+                bkey.0.div_euclid(BUCKETS_PER_REGION),
+                bkey.1.div_euclid(BUCKETS_PER_REGION),
+            );
+            let entry = counts.entry(rkey).or_insert((0, 0));
+            entry.0 += bucket.vertices.len();
+            entry.1 += bucket.indices.len();
+        }
+        if counts.is_empty() {
+            return Vec::new();
+        }
+
+        let mut regions: HashMap<(i32, i32), PropRegionMesh> =
+            HashMap::with_capacity(counts.len());
+        for (&rkey, &(v_cap, i_cap)) in &counts {
+            regions.insert(
+                rkey,
+                PropRegionMesh {
+                    min: Vec3::splat(f32::INFINITY),
+                    max: Vec3::splat(f32::NEG_INFINITY),
+                    vertices: Vec::with_capacity(v_cap),
+                    indices: Vec::with_capacity(i_cap),
+                },
+            );
+        }
+
+        for (&bkey, bucket) in &self.flora_buckets {
+            if bucket.indices.is_empty() || bucket.vertices.is_empty() {
+                continue;
+            }
+            let rkey = (
+                bkey.0.div_euclid(BUCKETS_PER_REGION),
+                bkey.1.div_euclid(BUCKETS_PER_REGION),
+            );
+            if let Some(region) = regions.get_mut(&rkey) {
+                let base = region.vertices.len() as u32;
+                for v in &bucket.vertices {
+                    let p = Vec3::from_array(v.pos);
+                    region.min = region.min.min(p);
+                    region.max = region.max.max(p);
+                }
+                region.vertices.extend_from_slice(&bucket.vertices);
+                region
+                    .indices
+                    .extend(bucket.indices.iter().map(|&idx| base + idx));
+            }
+        }
+
+        counts
+            .keys()
+            .filter_map(|rkey| regions.remove(rkey))
+            .filter(|r| !r.indices.is_empty() && r.min.is_finite() && r.max.is_finite())
+            .collect()
+    }
+
     /// Rebuilds the 100% neighbor-culled, zero-Z-fighting, micro-AO mesh into per-bucket caches,
     /// packs `opaque_vertices`/`opaque_indices`, builds `colliders`, and packs ground flora buckets.
     pub fn rebuild_tree_geometry(&mut self) {
+        // Remove any disconnected floating 1-2 voxel leaf specks before indexing/meshing
+        self.prune_orphan_foliage();
+
         self.tree_cell_index.clear();
         self.tree_buckets.clear();
         self.colliders.clear();
@@ -867,6 +1010,37 @@ impl WoodlandPropMesh {
         (verts, idxs)
     }
 
+    /// Prunes any isolated floating foliage micro-voxels (0 orthogonal neighbors, iterated twice to
+    /// also clean tiny detached 2-voxel specks) so every canopy silhouette stays lush and cohesive.
+    fn prune_orphan_foliage(&mut self) {
+        for _ in 0..2 {
+            let orphans: Vec<IVec3> = self
+                .tree_voxels
+                .iter()
+                .filter_map(|(&g, &tv)| {
+                    if !tv.is_foliage {
+                        return None;
+                    }
+                    let neighbors = FACE_NORMALS
+                        .iter()
+                        .filter(|&&n| self.tree_voxels.contains_key(&(g + n)))
+                        .count();
+                    if neighbors == 0 {
+                        Some(g)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if orphans.is_empty() {
+                break;
+            }
+            for g in orphans {
+                self.tree_voxels.remove(&g);
+            }
+        }
+    }
+
     /// Inserts a micro-voxel; bark ALWAYS takes priority over leaves so twigs/trunks never break!
     #[inline]
     fn set_tree_voxel(&mut self, g: IVec3, tv: TreeVoxel) {
@@ -923,51 +1097,79 @@ impl WoodlandPropMesh {
         }
     }
 
+    /// Stamps a flattened horizontal botanical foliage pad (`ry = ~0.54 * rx`) with a slightly
+    /// flatter underside (keeping spreading boughs clearly visible below), a softly domed sunlit
+    /// upper crown, organic silhouette edge wobble, and subtle connected rim leaf tips.
     #[allow(clippy::too_many_arguments)]
-    fn stamp_canopy_cloud(
+    fn stamp_foliage_pad(
         &mut self,
         center: Vec3,
         rx: f32,
         ry: f32,
-        primary_tile: u8,
+        rz: f32,
+        sunlit_tile: u8,
+        mid_tile: u8,
         shadow_tile: u8,
         tendril_chance: f32,
         rng: &mut Rng,
     ) {
-        let g_min = world_to_tree_grid(center - Vec3::new(rx, ry, rx));
-        let g_max = world_to_tree_grid(center + Vec3::new(rx, ry, rx));
+        let g_min = world_to_tree_grid(center - Vec3::new(rx * 1.12, ry * 1.15, rz * 1.12));
+        let g_max = world_to_tree_grid(center + Vec3::new(rx * 1.12, ry * 1.18, rz * 1.12));
         let phase_x = rng.range(0.0, 100.0);
         let phase_z = rng.range(0.0, 100.0);
+        let inv_rx = 1.0 / rx.max(0.25);
+        let inv_rz = 1.0 / rz.max(0.25);
+        let inv_ry_up = 1.0 / (ry * 1.10).max(0.25);
+        let inv_ry_dn = 1.0 / (ry * 0.78).max(0.25);
 
         for gy in g_min.y..=g_max.y {
             for gz in g_min.z..=g_max.z {
                 for gx in g_min.x..=g_max.x {
                     let wp = (Vec3::new(gx as f32, gy as f32, gz as f32) + 0.5) * TREE_VOXEL_SIZE;
                     let d = wp - center;
-                    let nx = d.x / rx.max(0.25);
-                    let ny = d.y / ry.max(0.25);
-                    let nz = d.z / rx.max(0.25);
+                    let nx = d.x * inv_rx;
+                    let ny = if d.y >= 0.0 {
+                        d.y * inv_ry_up
+                    } else {
+                        d.y * inv_ry_dn
+                    };
+                    let nz = d.z * inv_rz;
                     let dist_sq = nx * nx + ny * ny + nz * nz;
 
-                    let wobble = ((gx as f32 * 0.65 + phase_x).sin()
-                        * (gz as f32 * 0.65 + phase_z).cos()
-                        + (gy as f32 * 0.85 + phase_x * 0.5).sin())
-                        * 0.17;
-                    if dist_sq + wobble > 0.94 {
+                    let wobble = ((gx as f32 * 0.62 + phase_x).sin()
+                        * (gz as f32 * 0.62 + phase_z).cos()
+                        + (gy as f32 * 0.90 + phase_x * 0.45).sin() * 0.65)
+                        * 0.16;
+                    if dist_sq + wobble > 0.93 {
                         continue;
                     }
+                    // Gentle feathery silhouette edges while keeping core pad cohesive
                     let cell_h = ((gx.wrapping_mul(73856093))
                         ^ (gy.wrapping_mul(19349663))
                         ^ (gz.wrapping_mul(83492791))) as u32;
-                    if dist_sq > 0.72 && (cell_h % 7 == 0) {
+                    if dist_sq > 0.76 && (cell_h % 8 == 0) {
                         continue;
                     }
 
-                    let tile = if d.y < -ry * 0.14 || (cell_h % 4 == 0) {
-                        shadow_tile
+                    // Sunlit upper crown, dappled mid-zone, shaded botanical underside
+                    let tile = if d.y < -ry * 0.16 {
+                        if cell_h % 5 == 0 {
+                            mid_tile
+                        } else {
+                            shadow_tile
+                        }
+                    } else if d.y > ry * 0.14 {
+                        if cell_h % 5 == 0 {
+                            mid_tile
+                        } else {
+                            sunlit_tile
+                        }
+                    } else if cell_h % 3 == 0 {
+                        mid_tile
                     } else {
-                        primary_tile
+                        sunlit_tile
                     };
+
                     self.set_tree_voxel(
                         IVec3::new(gx, gy, gz),
                         TreeVoxel {
@@ -976,12 +1178,13 @@ impl WoodlandPropMesh {
                         },
                     );
 
+                    // Delicate hanging leaf tips dropping cleanly from the connected outer rim
                     if d.y < -ry * 0.10
-                        && dist_sq > 0.35
-                        && dist_sq < 0.88
+                        && dist_sq > 0.42
+                        && dist_sq < 0.78
                         && rng.f32() < tendril_chance
                     {
-                        let drop = 1 + (rng.next_u32() % 3) as i32;
+                        let drop = 1 + (rng.next_u32() % 2) as i32;
                         for k in 1..=drop {
                             self.set_tree_voxel(
                                 IVec3::new(gx, gy - k, gz),
@@ -999,97 +1202,225 @@ impl WoodlandPropMesh {
 
     fn stamp_gnarled_oak(&mut self, base: Vec3, rng: &mut Rng) {
         let bark = tiles::BRANCH_BARK;
-        let trunk_h = rng.range(3.7, 4.9);
-        let lean = Vec3::new(rng.range(-0.4, 0.4), 0.0, rng.range(-0.4, 0.4));
+        let trunk_h = rng.range(4.2, 5.4);
+        let curve_ang = rng.range(0.0, std::f32::consts::TAU);
+        let curve_dir = Vec3::new(curve_ang.cos(), 0.0, curve_ang.sin());
+        let curve_perp = Vec3::new(-curve_ang.sin(), 0.0, curve_ang.cos());
+        let lean = curve_dir * rng.range(0.28, 0.56) + curve_perp * rng.range(-0.22, 0.22);
+        let s_amp = rng.range(0.20, 0.34);
 
-        for i in 0..4 {
-            let ang = (i as f32) * std::f32::consts::FRAC_PI_2 + rng.range(-0.25, 0.25);
+        // 5-6 sculpted buttress roots flaring organically out from a 0.72m ground flare collar
+        let root_count = 5 + (rng.next_u32() % 2) as usize;
+        let root_phase = rng.range(0.0, std::f32::consts::TAU);
+        for i in 0..root_count {
+            let ang = root_phase
+                + (i as f32) * (std::f32::consts::TAU / root_count as f32)
+                + rng.range(-0.22, 0.22);
             let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
-            self.stamp_branch_tube(
-                base + dir * 0.18 + Vec3::Y * 0.72,
-                base + dir * 0.92 + Vec3::Y * 0.10,
-                0.26,
-                0.15,
-                bark,
-            );
+            let reach = rng.range(1.08, 1.52);
+            let knee = base + dir * (reach * 0.48) + Vec3::Y * rng.range(0.38, 0.58);
+            let toe = base + dir * reach + Vec3::Y * 0.08;
+            self.stamp_branch_tube(base + dir * 0.22 + Vec3::Y * 1.10, knee, 0.32, 0.21, bark);
+            self.stamp_branch_tube(knee, toe, 0.21, 0.13, bark);
         }
 
-        let steps = 5;
-        let mut prev = base + Vec3::Y * 0.10;
+        // Smooth 0.72m buttress root flare tapering cleanly into the 0.42m lower trunk
+        self.stamp_branch_tube(base + Vec3::Y * 0.06, base + Vec3::Y * 0.42, 0.72, 0.56, bark);
+        self.stamp_branch_tube(base + Vec3::Y * 0.40, base + Vec3::Y * 0.92, 0.56, 0.42, bark);
+
+        // S-curved trunk tapering smoothly from 0.42m -> 0.25m into the primary crown fork
+        let steps = 7;
+        let mut prev = base + Vec3::Y * 0.88;
         for s in 1..=steps {
             let t = s as f32 / steps as f32;
-            let next = base
-                + Vec3::Y * (trunk_h * t)
-                + lean * (t * t)
-                + Vec3::new((t * 4.0).sin() * 0.14, 0.0, (t * 3.0).cos() * 0.14);
-            let r0 = 0.42 * (1.0 - 0.30 * ((s - 1) as f32 / steps as f32));
-            let r1 = 0.42 * (1.0 - 0.30 * t);
+            let t_prev = (s - 1) as f32 / steps as f32;
+            let y = 0.88 + (trunk_h - 0.88) * t;
+            let s_bend = curve_dir * (t * std::f32::consts::TAU * 0.82).sin() * s_amp
+                + curve_perp * (t * std::f32::consts::PI).sin() * (s_amp * 0.55);
+            let next = base + Vec3::Y * y + lean * (t * t) + s_bend;
+            let r0 = 0.42 + (0.25 - 0.42) * t_prev;
+            let r1 = 0.42 + (0.25 - 0.42) * t;
             self.stamp_branch_tube(prev, next, r0, r1, bark);
             prev = next;
         }
         let crown_base = prev;
 
-        let leaf_primary = if rng.f32() < 0.36 {
-            tiles::LEAF_AUTUMN
-        } else {
-            tiles::LEAF_LIME
-        };
+        let leaf_sun = tiles::LEAF_LIME;
+        let leaf_mid = tiles::LEAF_EMERALD;
         let leaf_shadow = tiles::LEAF_EMERALD;
 
+        // 5-6 crooked spreading primary & secondary boughs extending visibly under the canopy
         let bough_count = 5 + (rng.next_u32() % 2) as usize;
+        let bough_phase = rng.range(0.0, std::f32::consts::TAU);
         for b in 0..bough_count {
-            let ang = (b as f32) * (std::f32::consts::TAU / bough_count as f32)
-                + rng.range(-0.22, 0.22);
+            let ang = bough_phase
+                + (b as f32) * (std::f32::consts::TAU / bough_count as f32)
+                + rng.range(-0.24, 0.24);
             let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
-            let reach = rng.range(2.6, 4.0);
-            let rise = rng.range(1.8, 3.0);
+            let perp = Vec3::new(-ang.sin(), 0.0, ang.cos());
+            let reach = rng.range(2.95, 4.25);
+            let rise = rng.range(1.65, 2.75);
+            let start = crown_base + Vec3::Y * rng.range(-0.48, 0.16);
 
-            let mid = crown_base + dir * (reach * 0.52) + Vec3::Y * (rise * 0.42);
-            let tip = crown_base + dir * reach + Vec3::Y * rise;
-            self.stamp_branch_tube(crown_base - Vec3::Y * 0.22, mid, 0.25, 0.18, bark);
-            self.stamp_branch_tube(mid, tip, 0.18, 0.12, bark);
+            let elbow = start
+                + dir * (reach * 0.48)
+                + perp * rng.range(-0.42, 0.42)
+                + Vec3::Y * (rise * 0.42);
+            let tip = start + dir * reach + perp * rng.range(-0.28, 0.28) + Vec3::Y * rise;
+            self.stamp_branch_tube(start, elbow, 0.24, 0.17, bark);
+            self.stamp_branch_tube(elbow, tip, 0.17, 0.12, bark);
 
-            let fork_ang = ang + rng.range(0.45, 0.85);
-            let fork_tip = mid
-                + Vec3::new(fork_ang.cos(), 0.0, fork_ang.sin()) * rng.range(1.1, 1.8)
-                + Vec3::Y * rng.range(1.0, 1.7);
-            self.stamp_branch_tube(mid, fork_tip, 0.15, 0.11, bark);
+            // Outer crooked secondary bough curving laterally to open airy windows between pads
+            let fork_sign = if b % 2 == 0 { 1.0 } else { -1.0 };
+            let fork_ang = ang + fork_sign * rng.range(0.46, 0.80);
+            let fork_dir = Vec3::new(fork_ang.cos(), 0.0, fork_ang.sin());
+            let fork_tip = elbow
+                + fork_dir * rng.range(1.35, 2.05)
+                + Vec3::Y * rng.range(0.95, 1.55);
+            self.stamp_branch_tube(elbow, fork_tip, 0.15, 0.10, bark);
 
-            self.stamp_canopy_cloud(tip, 1.75, 1.15, leaf_primary, leaf_shadow, 0.08, rng);
-            self.stamp_canopy_cloud(fork_tip, 1.45, 1.00, leaf_primary, leaf_shadow, 0.06, rng);
+            // Ascending inner secondary twig lifting a staggered upper pad
+            let upper_ang = ang - fork_sign * rng.range(0.22, 0.50);
+            let upper_tip = elbow.lerp(tip, 0.42)
+                + Vec3::new(upper_ang.cos(), 0.0, upper_ang.sin()) * rng.range(0.85, 1.35)
+                + Vec3::Y * rng.range(1.25, 1.85);
+            self.stamp_branch_tube(elbow.lerp(tip, 0.35), upper_tip, 0.13, 0.10, bark);
+
+            // Flattened horizontal botanical foliage pads (ry = 0.54 * rx) elevated slightly above
+            // boughs so dark crooked limbs remain clearly visible from underneath!
+            let tip_rx = rng.range(1.65, 2.02);
+            let tip_rz = tip_rx * rng.range(0.86, 1.14);
+            self.stamp_foliage_pad(
+                tip + Vec3::Y * 0.36,
+                tip_rx,
+                tip_rx * 0.54,
+                tip_rz,
+                leaf_sun,
+                leaf_mid,
+                leaf_shadow,
+                0.05,
+                rng,
+            );
+
+            let fork_rx = rng.range(1.28, 1.62);
+            let fork_rz = fork_rx * rng.range(0.86, 1.14);
+            self.stamp_foliage_pad(
+                fork_tip + Vec3::Y * 0.34,
+                fork_rx,
+                fork_rx * 0.54,
+                fork_rz,
+                leaf_sun,
+                leaf_mid,
+                leaf_shadow,
+                0.04,
+                rng,
+            );
+
+            let upper_rx = rng.range(1.15, 1.46);
+            let upper_rz = upper_rx * rng.range(0.88, 1.12);
+            self.stamp_foliage_pad(
+                upper_tip + Vec3::Y * 0.30,
+                upper_rx,
+                upper_rx * 0.54,
+                upper_rz,
+                leaf_sun,
+                leaf_mid,
+                leaf_shadow,
+                0.03,
+                rng,
+            );
         }
 
-        self.stamp_canopy_cloud(
-            crown_base + Vec3::Y * 2.75,
-            2.45,
-            1.45,
-            leaf_primary,
+        // Central crooked leader rising cleanly to anchor two airy tiered crown pads
+        let leader_mid = crown_base
+            + curve_perp * rng.range(-0.35, 0.35)
+            + Vec3::Y * rng.range(1.35, 1.85);
+        let leader_top = leader_mid
+            + curve_dir * rng.range(-0.45, 0.45)
+            + Vec3::Y * rng.range(1.15, 1.60);
+        self.stamp_branch_tube(crown_base - Vec3::Y * 0.18, leader_mid, 0.21, 0.15, bark);
+        self.stamp_branch_tube(leader_mid, leader_top, 0.15, 0.11, bark);
+
+        let crown_rx = rng.range(2.05, 2.45);
+        self.stamp_foliage_pad(
+            leader_top + Vec3::Y * 0.18,
+            crown_rx,
+            crown_rx * 0.54,
+            crown_rx * rng.range(0.88, 1.12),
+            leaf_sun,
+            leaf_mid,
             leaf_shadow,
-            0.07,
+            0.04,
+            rng,
+        );
+
+        let crest_rx = rng.range(1.35, 1.68);
+        self.stamp_foliage_pad(
+            leader_top + curve_dir * rng.range(-0.45, 0.45) + Vec3::Y * 1.15,
+            crest_rx,
+            crest_rx * 0.54,
+            crest_rx * rng.range(0.88, 1.12),
+            leaf_sun,
+            leaf_mid,
+            leaf_shadow,
+            0.02,
             rng,
         );
     }
 
     fn stamp_slender_birch(&mut self, base: Vec3, rng: &mut Rng) {
         let bark = tiles::BIRCH_BARK;
-        let height = rng.range(11.5, 17.0);
-        let lean = Vec3::new(rng.range(-0.55, 0.55), 0.0, rng.range(-0.55, 0.55));
+        let height = rng.range(11.8, 17.0);
+        let lean = Vec3::new(rng.range(-0.62, 0.62), 0.0, rng.range(-0.62, 0.62));
+        let sway = Vec3::new(rng.range(-0.32, 0.32), 0.0, rng.range(-0.32, 0.32));
+        let twin_trunk = rng.f32() < 0.30;
+
         let tv_bark = TreeVoxel {
             tile: bark,
+            is_foliage: false,
+        };
+        let tv_root_foot = TreeVoxel {
+            tile: tiles::BRANCH_BARK,
             is_foliage: false,
         };
 
         let h_steps = (height / TREE_VOXEL_SIZE).round() as i32;
         let base_g = world_to_tree_grid(base);
+
+        // Subtle flared root buttresses anchoring the graceful white-bark birch cleanly into the turf
+        let root_offsets: [(IVec3, IVec3); 4] = [
+            (IVec3::new(-1, 0, 0), IVec3::new(-1, 1, 0)),
+            (IVec3::new(2, 0, 1), IVec3::new(2, 1, 1)),
+            (IVec3::new(0, 0, -1), IVec3::new(0, 1, -1)),
+            (IVec3::new(1, 0, 2), IVec3::new(1, 1, 2)),
+        ];
+        for (idx, &(foot, collar)) in root_offsets.iter().enumerate() {
+            if idx < 3 || rng.f32() < 0.72 {
+                self.set_tree_voxel(base_g + foot, tv_root_foot);
+                self.set_tree_voxel(base_g + collar, tv_bark);
+                let toe_dir = IVec3::new(foot.x.clamp(-1, 1), 0, foot.z.clamp(-1, 1));
+                if rng.f32() < 0.55 {
+                    self.set_tree_voxel(base_g + foot + toe_dir, tv_root_foot);
+                }
+            }
+        }
+
+        // Graceful gently curving primary birch trunk (curves smoothly above chest height)
+        let trunk_offset = |t: f32| -> Vec3 {
+            let curve = t * t;
+            lean * curve + sway * (t * std::f32::consts::PI).sin() * curve
+        };
+
         for dy in 0..=h_steps {
             let t = dy as f32 / h_steps.max(1) as f32;
-            let ox = ((lean.x * t * t) / TREE_VOXEL_SIZE).round() as i32;
-            let oz = ((lean.z * t * t) / TREE_VOXEL_SIZE).round() as i32;
+            let off = trunk_offset(t);
+            let ox = (off.x / TREE_VOXEL_SIZE).round() as i32;
+            let oz = (off.z / TREE_VOXEL_SIZE).round() as i32;
             let cx = base_g.x + ox;
             let cy = base_g.y + dy;
             let cz = base_g.z + oz;
 
-            if t < 0.78 {
+            if t < 0.74 {
                 for dz in 0..=1 {
                     for dx in 0..=1 {
                         self.set_tree_voxel(IVec3::new(cx + dx, cy, cz + dz), tv_bark);
@@ -1100,37 +1431,165 @@ impl WoodlandPropMesh {
             }
         }
 
-        let golden = rng.f32() < 0.65;
-        let leaf_main = if golden {
+        // Airy layered LEAF_LIME & LEAF_AUTUMN feathery crown palette
+        let golden = rng.f32() < 0.54;
+        let leaf_sun = if golden {
             tiles::LEAF_AUTUMN
         } else {
             tiles::LEAF_LIME
         };
-        let leaf_alt = if golden {
+        let leaf_mid = if golden {
+            tiles::LEAF_LIME
+        } else {
+            tiles::LEAF_AUTUMN
+        };
+        let leaf_shadow = if golden {
             tiles::LEAF_LIME
         } else {
             tiles::LEAF_EMERALD
         };
 
-        let branch_tiers = 6;
+        // Delicate rising twigs & airy layered feathery crown tufts
+        let branch_tiers = 9;
+        let twist_phase = rng.range(0.0, std::f32::consts::TAU);
         for i in 0..branch_tiers {
-            let t = 0.44 + (i as f32 / branch_tiers as f32) * 0.52;
-            let attach = base + Vec3::new(0.25, height * t, 0.25) + lean * (t * t);
-            let ang = (i as f32) * 2.399 + rng.range(-0.35, 0.35);
-            let reach = rng.range(1.2, 2.2) * (1.16 - 0.38 * (t - 0.44));
-            let tip = attach
-                + Vec3::new(ang.cos(), 0.0, ang.sin()) * reach
-                + Vec3::Y * rng.range(0.7, 1.4);
-            self.stamp_branch_tube(attach, tip, 0.12, 0.11, tiles::BRANCH_BARK);
-            self.stamp_canopy_cloud(tip, 1.45, 1.15, leaf_main, leaf_alt, 0.07, rng);
+            let t = 0.36 + (i as f32 / (branch_tiers - 1) as f32) * 0.58;
+            let attach = base + Vec3::new(0.25, height * t, 0.25) + trunk_offset(t);
+            let ang = twist_phase + (i as f32) * 2.39996 + rng.range(-0.24, 0.24);
+            let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+            let reach = rng.range(1.18, 2.20) * (1.14 - 0.52 * (t - 0.36));
+            let rise = rng.range(0.95, 1.65) * (1.06 - 0.28 * (t - 0.36));
+            let mid = attach + dir * (reach * 0.54) + Vec3::Y * (rise * 0.46);
+            let tip = attach + dir * reach + Vec3::Y * rise;
+
+            self.stamp_branch_tube(attach, mid, 0.12, 0.10, tiles::BRANCH_BARK);
+            self.stamp_branch_tube(mid, tip, 0.10, 0.09, tiles::BRANCH_BARK);
+
+            // Delicate upward side-twig for airy feathery silhouette
+            let sub_ang = ang + if i % 2 == 0 { 0.58 } else { -0.58 };
+            let sub_tip = mid
+                + Vec3::new(sub_ang.cos(), 0.0, sub_ang.sin()) * (reach * 0.45)
+                + Vec3::Y * rng.range(0.55, 0.95);
+            self.stamp_branch_tube(mid, sub_tip, 0.10, 0.09, tiles::BRANCH_BARK);
+
+            let tip_rx = rng.range(0.92, 1.32) * (1.08 - 0.22 * (t - 0.36));
+            self.stamp_foliage_pad(
+                tip + Vec3::Y * 0.18,
+                tip_rx,
+                tip_rx * 0.52,
+                tip_rx * rng.range(0.84, 1.16),
+                leaf_sun,
+                leaf_mid,
+                leaf_shadow,
+                0.05,
+                rng,
+            );
+
+            let sub_rx = rng.range(0.76, 1.04);
+            self.stamp_foliage_pad(
+                sub_tip + Vec3::Y * 0.16,
+                sub_rx,
+                sub_rx * 0.52,
+                sub_rx * rng.range(0.85, 1.15),
+                leaf_sun,
+                leaf_mid,
+                leaf_shadow,
+                0.03,
+                rng,
+            );
         }
 
-        let top = base + Vec3::new(0.25, height + 0.5, 0.25) + lean;
-        self.stamp_canopy_cloud(top, 1.85, 1.75, leaf_main, leaf_alt, 0.06, rng);
+        // Graceful airy birch summit crown
+        let top = base + Vec3::new(0.25, height + 0.35, 0.25) + trunk_offset(1.0);
+        let top_rx = rng.range(1.38, 1.68);
+        self.stamp_foliage_pad(
+            top,
+            top_rx,
+            top_rx * 0.56,
+            top_rx * rng.range(0.88, 1.12),
+            leaf_sun,
+            leaf_mid,
+            leaf_shadow,
+            0.04,
+            rng,
+        );
+        self.stamp_foliage_pad(
+            top + Vec3::Y * 0.92,
+            0.88,
+            0.54,
+            0.86,
+            leaf_sun,
+            leaf_mid,
+            leaf_shadow,
+            0.02,
+            rng,
+        );
+
+        // ~30% chance graceful twin-trunked companion white-bark birch rising from the same root base!
+        if twin_trunk {
+            let sister_ang = rng.range(0.0, std::f32::consts::TAU);
+            let sister_dir = Vec3::new(sister_ang.cos(), 0.0, sister_ang.sin());
+            let sister_h = height * rng.range(0.72, 0.86);
+            let sister_reach = rng.range(1.05, 1.65);
+
+            let s_steps = 8;
+            let mut s_prev = base + Vec3::new(0.25, 0.25, 0.25) + sister_dir * 0.22;
+            let sister_pos = |t: f32| -> Vec3 {
+                let arch = t.powf(0.78);
+                base + Vec3::new(0.25, 0.25 + sister_h * t, 0.25)
+                    + sister_dir * (0.22 + sister_reach * arch)
+                    + lean * (t * t * 0.35)
+            };
+            for s in 1..=s_steps {
+                let t0 = (s - 1) as f32 / s_steps as f32;
+                let t1 = s as f32 / s_steps as f32;
+                let s_next = sister_pos(t1);
+                let r0 = 0.23 + (0.11 - 0.23) * t0;
+                let r1 = 0.23 + (0.11 - 0.23) * t1;
+                self.stamp_branch_tube(s_prev, s_next, r0, r1, bark);
+                s_prev = s_next;
+            }
+
+            let sister_branches = 5;
+            for j in 0..sister_branches {
+                let t = 0.44 + (j as f32 / (sister_branches - 1) as f32) * 0.50;
+                let attach = sister_pos(t);
+                // Bias sister twigs gently outward away from the primary trunk
+                let ang = sister_ang + rng.range(-1.35, 1.35);
+                let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+                let reach = rng.range(1.05, 1.65) * (1.08 - 0.36 * (t - 0.44));
+                let tip = attach + dir * reach + Vec3::Y * rng.range(0.75, 1.25);
+                self.stamp_branch_tube(attach, tip, 0.10, 0.09, tiles::BRANCH_BARK);
+                let tuft_rx = rng.range(0.84, 1.18);
+                self.stamp_foliage_pad(
+                    tip + Vec3::Y * 0.16,
+                    tuft_rx,
+                    tuft_rx * 0.52,
+                    tuft_rx * rng.range(0.86, 1.14),
+                    leaf_sun,
+                    leaf_mid,
+                    leaf_shadow,
+                    0.04,
+                    rng,
+                );
+            }
+            let sister_top = sister_pos(1.0) + Vec3::Y * 0.28;
+            self.stamp_foliage_pad(
+                sister_top,
+                1.18,
+                0.66,
+                1.12,
+                leaf_sun,
+                leaf_mid,
+                leaf_shadow,
+                0.03,
+                rng,
+            );
+        }
     }
 
     fn stamp_woodland_pine(&mut self, base: Vec3, rng: &mut Rng) {
-        let height = rng.range(10.5, 14.8);
+        let height = rng.range(11.8, 16.0);
         let h_steps = (height / TREE_VOXEL_SIZE).round() as i32;
         let base_g = world_to_tree_grid(base);
         let tv_trunk = TreeVoxel {
@@ -1141,10 +1600,34 @@ impl WoodlandPropMesh {
             tile: tiles::PINE_NEEDLES,
             is_foliage: true,
         };
+        let tv_needle_tip = TreeVoxel {
+            tile: tiles::LEAF_EMERALD,
+            is_foliage: true,
+        };
 
+        // 4-5 sturdy conifer root buttresses flaring smoothly from lower trunk into the ground
+        let trunk_center = base + Vec3::new(0.25, 0.0, 0.25);
+        let root_count = 4 + (rng.next_u32() % 2) as usize;
+        let root_phase = rng.range(0.0, std::f32::consts::TAU);
+        for i in 0..root_count {
+            let ang = root_phase
+                + (i as f32) * (std::f32::consts::TAU / root_count as f32)
+                + rng.range(-0.22, 0.22);
+            let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+            let reach = rng.range(0.72, 1.04);
+            self.stamp_branch_tube(
+                trunk_center + dir * 0.14 + Vec3::Y * 0.92,
+                trunk_center + dir * reach + Vec3::Y * 0.08,
+                0.23,
+                0.13,
+                tiles::WOOD_SIDE,
+            );
+        }
+
+        // Tall straight conifer spire trunk tapering cleanly toward the leader tip
         for dy in 0..=h_steps {
             let t = dy as f32 / h_steps.max(1) as f32;
-            if t < 0.72 {
+            if t < 0.66 {
                 for dz in 0..=1 {
                     for dx in 0..=1 {
                         self.set_tree_voxel(
@@ -1158,35 +1641,94 @@ impl WoodlandPropMesh {
             }
         }
 
-        let tiers = 7;
-        for tier in 0..tiers {
-            let frac = tier as f32 / (tiers - 1) as f32;
-            let y_base = base.y + 3.0 + frac * (height - 3.4);
-            let tier_r = (1.0 - frac * 0.76) * rng.range(2.2, 2.8);
-            let spokes = 6;
-            let base_ang = tier as f32 * 0.65;
+        // Distinct asymmetric drooping whorl boughs separated by real vertical light gaps!
+        let whorl_start = 2.85;
+        let whorl_span = (height - 4.15).max(5.5);
+        let whorls = 6 + (rng.next_u32() % 2) as usize; // 6-7 crisp separated tiers
+        let whorl_phase = rng.range(0.0, std::f32::consts::TAU);
+        let max_radius = rng.range(2.55, 3.15);
+
+        for tier in 0..whorls {
+            let frac = tier as f32 / (whorls - 1) as f32;
+            // Slightly wider gaps on lower-mid trunk, tightening naturally near the spire
+            let y_tier = base.y + whorl_start + frac.powf(0.95) * whorl_span;
+            let tier_r = max_radius * (1.0 - frac * 0.72);
+            let spokes: usize = if frac < 0.45 {
+                5
+            } else if frac < 0.80 {
+                5
+            } else {
+                4
+            };
+            let base_ang = whorl_phase + (tier as f32) * 2.39996;
 
             for s in 0..spokes {
-                let ang = base_ang + (s as f32) * (std::f32::consts::TAU / spokes as f32);
+                // Occasional subtle wind-sculpted gap on mid-lower whorls for organic asymmetry
+                if tier > 0 && tier < whorls - 1 && spokes >= 5 && s == 4 && rng.f32() < 0.24 {
+                    continue;
+                }
+                let ang = base_ang
+                    + (s as f32) * (std::f32::consts::TAU / spokes as f32)
+                    + rng.range(-0.28, 0.28);
                 let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
-                let p0 = Vec3::new(base.x + 0.25, y_base + 0.35, base.z + 0.25);
-                let p1 = Vec3::new(base.x + 0.25, y_base - 0.30, base.z + 0.25) + dir * tier_r;
-                self.stamp_branch_tube(p0, p0.lerp(p1, 0.72), 0.12, 0.11, tiles::BRANCH_BARK);
+                let perp = Vec3::new(-ang.sin(), 0.0, ang.cos());
 
-                for k in 1..=5 {
-                    let kt = k as f32 / 5.0;
-                    let c = p0.lerp(p1, kt) + Vec3::Y * 0.20;
-                    let rad = (0.58 - 0.14 * frac) * (1.12 - 0.30 * kt);
-                    let g_min = world_to_tree_grid(c - Vec3::new(rad, rad * 0.62, rad));
-                    let g_max = world_to_tree_grid(c + Vec3::new(rad, rad * 0.62, rad));
+                let spoke_r = tier_r * rng.range(0.76, 1.24);
+                let y_attach = y_tier + rng.range(-0.20, 0.22);
+                let droop = (0.48 + 0.34 * (1.0 - frac)) * rng.range(0.75, 1.25);
+                let tip_lift = (0.16 + 0.14 * frac) * rng.range(0.80, 1.20);
+
+                let p0 = Vec3::new(base.x + 0.25, y_attach + 0.18, base.z + 0.25);
+                let p_sag = Vec3::new(base.x + 0.25, y_attach - droop, base.z + 0.25)
+                    + dir * (spoke_r * 0.64)
+                    + perp * rng.range(-0.18, 0.18);
+                let p_tip = Vec3::new(
+                    base.x + 0.25,
+                    y_attach - droop + tip_lift,
+                    base.z + 0.25,
+                ) + dir * spoke_r
+                    + perp * rng.range(-0.22, 0.22);
+
+                // Exposed dark conifer limb skeleton supporting each drooping bough
+                self.stamp_branch_tube(p0, p_sag, 0.13, 0.10, tiles::BRANCH_BARK);
+                self.stamp_branch_tube(p_sag, p_sag.lerp(p_tip, 0.65), 0.10, 0.09, tiles::BRANCH_BARK);
+
+                // Sculpted feathery needle sprays along the drooping bough (narrower vertically
+                // so clear vertical light windows open between whorls!)
+                let spray_steps = 5;
+                for k in 1..=spray_steps {
+                    let kt = k as f32 / spray_steps as f32;
+                    // Quadratic Bezier along p0 -> p_sag -> p_tip for organic drooping-and-upturned curve
+                    let omt = 1.0 - kt;
+                    let c = p0 * (omt * omt) + p_sag * (2.0 * omt * kt) + p_tip * (kt * kt)
+                        + Vec3::Y * 0.14;
+                    let rad_len = (0.56 - 0.16 * frac) * (1.10 - 0.36 * kt);
+                    let rad_w = rad_len * 0.78;
+                    let rad_y = (rad_len * 0.48).max(0.24);
+                    let bound = rad_len.max(rad_w);
+                    let g_min = world_to_tree_grid(c - Vec3::new(bound, rad_y, bound));
+                    let g_max = world_to_tree_grid(c + Vec3::new(bound, rad_y, bound));
+
                     for gy in g_min.y..=g_max.y {
                         for gz in g_min.z..=g_max.z {
                             for gx in g_min.x..=g_max.x {
                                 let wp = (Vec3::new(gx as f32, gy as f32, gz as f32) + 0.5)
                                     * TREE_VOXEL_SIZE;
-                                let d = (wp - c) / Vec3::new(rad, rad * 0.62, rad);
-                                if d.length_squared() <= 1.05 {
-                                    self.set_tree_voxel(IVec3::new(gx, gy, gz), tv_needle);
+                                let d = wp - c;
+                                let along = d.dot(dir) / rad_len.max(0.22);
+                                let across = d.dot(perp) / rad_w.max(0.22);
+                                let vert = d.y / rad_y;
+                                let dist_sq = along * along + across * across + vert * vert;
+                                if dist_sq <= 0.98 {
+                                    let cell_h = ((gx.wrapping_mul(73856093))
+                                        ^ (gy.wrapping_mul(19349663))
+                                        ^ (gz.wrapping_mul(83492791))) as u32;
+                                    let tv = if d.y > 0.04 && kt > 0.65 && (cell_h % 4 == 0) {
+                                        tv_needle_tip
+                                    } else {
+                                        tv_needle
+                                    };
+                                    self.set_tree_voxel(IVec3::new(gx, gy, gz), tv);
                                 }
                             }
                         }
@@ -1195,10 +1737,26 @@ impl WoodlandPropMesh {
             }
         }
 
-        let spire = world_to_tree_grid(Vec3::new(base.x + 0.25, base.y + height, base.z + 0.25));
-        for dy in 0..5 {
-            self.set_tree_voxel(spire + IVec3::new(0, dy, 0), tv_needle);
-            if dy < 2 {
+        // Crisp tapering conifer spire leader tip
+        let top_whorl_y = base.y + height - 0.95;
+        let spire_ang = whorl_phase + 1.1;
+        for s in 0..3 {
+            let ang = spire_ang + (s as f32) * (std::f32::consts::TAU / 3.0);
+            let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+            let tip = Vec3::new(base.x + 0.25, top_whorl_y + 0.15, base.z + 0.25) + dir * 0.72;
+            let mid = Vec3::new(base.x + 0.25, top_whorl_y, base.z + 0.25).lerp(tip, 0.55);
+            for pt in [mid, tip] {
+                let g = world_to_tree_grid(pt);
+                self.set_tree_voxel(g, tv_needle);
+                self.set_tree_voxel(g + IVec3::Y, tv_needle);
+            }
+        }
+
+        let spire = world_to_tree_grid(Vec3::new(base.x + 0.25, base.y + height - 0.25, base.z + 0.25));
+        for dy in 0..6 {
+            let tv = if dy >= 4 { tv_needle_tip } else { tv_needle };
+            self.set_tree_voxel(spire + IVec3::new(0, dy, 0), tv);
+            if dy < 3 {
                 for off in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
                     self.set_tree_voxel(spire + IVec3::new(0, dy, 0) + off, tv_needle);
                 }
@@ -1206,20 +1764,140 @@ impl WoodlandPropMesh {
         }
     }
 
+    /// Lush Golden-Autumn Maple: sweeping `BRANCH_BARK` limbs rising from flared roots and
+    /// crowned with warm vibrant `LEAF_AUTUMN` & `LEAF_LIME` flattened horizontal foliage pads.
     fn stamp_gnarled_snag(&mut self, base: Vec3, rng: &mut Rng) {
         let bark = tiles::BRANCH_BARK;
-        let h = rng.range(3.2, 4.6);
-        let top = base + Vec3::new(rng.range(-0.4, 0.4), h, rng.range(-0.4, 0.4));
-        self.stamp_branch_tube(base + Vec3::Y * 0.1, top, 0.28, 0.15, bark);
-        for i in 0..4 {
-            let ang = i as f32 * 1.57 + rng.range(-0.3, 0.3);
-            let start = base.lerp(top, rng.range(0.55, 0.95));
-            let mid = start + Vec3::new(ang.cos(), 0.75, ang.sin()) * rng.range(0.8, 1.4);
-            let tip =
-                mid + Vec3::new(ang.cos() * 0.6, 1.1, ang.sin() * 0.6) * rng.range(0.6, 1.1);
-            self.stamp_branch_tube(start, mid, 0.14, 0.11, bark);
-            self.stamp_branch_tube(mid, tip, 0.11, 0.10, bark);
+        let trunk_h = rng.range(3.6, 4.7);
+        let curve_ang = rng.range(0.0, std::f32::consts::TAU);
+        let curve_dir = Vec3::new(curve_ang.cos(), 0.0, curve_ang.sin());
+        let curve_perp = Vec3::new(-curve_ang.sin(), 0.0, curve_ang.cos());
+        let lean = curve_dir * rng.range(0.22, 0.45);
+
+        // 5 graceful sweeping roots anchoring the maple into the woodland floor
+        let root_count = 5;
+        let root_phase = rng.range(0.0, std::f32::consts::TAU);
+        for i in 0..root_count {
+            let ang = root_phase
+                + (i as f32) * (std::f32::consts::TAU / root_count as f32)
+                + rng.range(-0.24, 0.24);
+            let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+            let reach = rng.range(0.92, 1.32);
+            let knee = base + dir * (reach * 0.46) + Vec3::Y * rng.range(0.32, 0.48);
+            let toe = base + dir * reach + Vec3::Y * 0.08;
+            self.stamp_branch_tube(base + dir * 0.18 + Vec3::Y * 0.90, knee, 0.26, 0.18, bark);
+            self.stamp_branch_tube(knee, toe, 0.18, 0.12, bark);
         }
+
+        // Flared lower root collar transitioning into a graceful S-curved maple trunk
+        self.stamp_branch_tube(base + Vec3::Y * 0.06, base + Vec3::Y * 0.65, 0.56, 0.36, bark);
+        let steps = 6;
+        let mut prev = base + Vec3::Y * 0.60;
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let t_prev = (s - 1) as f32 / steps as f32;
+            let y = 0.60 + (trunk_h - 0.60) * t;
+            let s_bend = curve_dir * (t * std::f32::consts::PI * 1.4).sin() * 0.20
+                + curve_perp * (t * std::f32::consts::PI).sin() * 0.14;
+            let next = base + Vec3::Y * y + lean * (t * t) + s_bend;
+            let r0 = 0.36 + (0.22 - 0.36) * t_prev;
+            let r1 = 0.36 + (0.22 - 0.36) * t;
+            self.stamp_branch_tube(prev, next, r0, r1, bark);
+            prev = next;
+        }
+        let crown_base = prev;
+
+        // Warm golden-autumn maple foliage palette (vibrant amber-gold + sunlit lime highlights)
+        let leaf_sun = tiles::LEAF_AUTUMN;
+        let leaf_mid = tiles::LEAF_LIME;
+        let leaf_shadow = tiles::LEAF_AUTUMN;
+
+        // 5-6 sweeping maple boughs lifting warm horizontal autumn crown pads with airy light windows
+        let bough_count = 5 + (rng.next_u32() % 2) as usize;
+        let bough_phase = rng.range(0.0, std::f32::consts::TAU);
+        for b in 0..bough_count {
+            let ang = bough_phase
+                + (b as f32) * (std::f32::consts::TAU / bough_count as f32)
+                + rng.range(-0.24, 0.24);
+            let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+            let perp = Vec3::new(-ang.sin(), 0.0, ang.cos());
+            let reach = rng.range(2.45, 3.65);
+            let rise = rng.range(1.95, 3.05);
+            let start = crown_base + Vec3::Y * rng.range(-0.38, 0.16);
+
+            let mid = start
+                + dir * (reach * 0.50)
+                + perp * rng.range(-0.32, 0.32)
+                + Vec3::Y * (rise * 0.48);
+            let tip = start + dir * reach + Vec3::Y * rise;
+            self.stamp_branch_tube(start, mid, 0.20, 0.14, bark);
+            self.stamp_branch_tube(mid, tip, 0.14, 0.10, bark);
+
+            let fork_sign = if b % 2 == 0 { 1.0 } else { -1.0 };
+            let fork_ang = ang + fork_sign * rng.range(0.42, 0.76);
+            let fork_tip = mid
+                + Vec3::new(fork_ang.cos(), 0.0, fork_ang.sin()) * rng.range(1.15, 1.75)
+                + Vec3::Y * rng.range(1.05, 1.65);
+            self.stamp_branch_tube(mid, fork_tip, 0.13, 0.10, bark);
+
+            let tip_rx = rng.range(1.48, 1.88);
+            self.stamp_foliage_pad(
+                tip + Vec3::Y * 0.32,
+                tip_rx,
+                tip_rx * 0.54,
+                tip_rx * rng.range(0.86, 1.14),
+                leaf_sun,
+                leaf_mid,
+                leaf_shadow,
+                0.05,
+                rng,
+            );
+
+            let fork_rx = rng.range(1.18, 1.52);
+            self.stamp_foliage_pad(
+                fork_tip + Vec3::Y * 0.28,
+                fork_rx,
+                fork_rx * 0.54,
+                fork_rx * rng.range(0.86, 1.14),
+                leaf_sun,
+                leaf_mid,
+                tiles::LEAF_EMERALD,
+                0.04,
+                rng,
+            );
+        }
+
+        // Ascending central maple limb + warm layered sunlit autumn crown pads
+        let leader_top = crown_base
+            + curve_perp * rng.range(-0.30, 0.30)
+            + Vec3::Y * rng.range(2.25, 2.95);
+        self.stamp_branch_tube(crown_base - Vec3::Y * 0.15, leader_top, 0.18, 0.11, bark);
+
+        let crown_rx = rng.range(1.85, 2.25);
+        self.stamp_foliage_pad(
+            leader_top + Vec3::Y * 0.24,
+            crown_rx,
+            crown_rx * 0.54,
+            crown_rx * rng.range(0.88, 1.12),
+            leaf_sun,
+            leaf_mid,
+            leaf_shadow,
+            0.04,
+            rng,
+        );
+
+        let crest_rx = rng.range(1.22, 1.52);
+        self.stamp_foliage_pad(
+            leader_top + curve_dir * rng.range(-0.35, 0.35) + Vec3::Y * 1.12,
+            crest_rx,
+            crest_rx * 0.54,
+            crest_rx * rng.range(0.88, 1.12),
+            leaf_sun,
+            leaf_mid,
+            leaf_shadow,
+            0.02,
+            rng,
+        );
     }
 
     /// Adds a naturally jittered woodland ground flora plant (grass tuft, fern, bluebell, mushroom)
@@ -1438,6 +2116,19 @@ mod tests {
         assert!(!props.tree_voxels.is_empty());
         assert!(!props.opaque_indices.is_empty());
 
+        // Verify zero floating orphan leaf specks across all tree species
+        for (&g, &tv) in &props.tree_voxels {
+            if tv.is_foliage {
+                let connected = FACE_NORMALS
+                    .iter()
+                    .any(|&n| props.tree_voxels.contains_key(&(g + n)));
+                assert!(
+                    connected,
+                    "Found floating orphan foliage voxel at {g:?} after rebuild_tree_geometry"
+                );
+            }
+        }
+
         let mut world = VoxelWorld::new();
         world.sync_from_prop_mesh(&props);
 
@@ -1491,6 +2182,19 @@ mod tests {
             props.add_flora_exact(Vec3::new(25.5, 16.0, 25.5), FloraKind::WoodlandFern, 77);
         props.rebuild_tree_geometry();
 
+        // Verify zero floating orphan leaf specks across all tree species
+        for (&g, &tv) in &props.tree_voxels {
+            if tv.is_foliage {
+                let connected = FACE_NORMALS
+                    .iter()
+                    .any(|&n| props.tree_voxels.contains_key(&(g + n)));
+                assert!(
+                    connected,
+                    "Found floating orphan foliage voxel at {g:?} after rebuild_tree_geometry"
+                );
+            }
+        }
+
         let mut world = VoxelWorld::new();
         world.sync_from_prop_mesh(&props);
 
@@ -1538,5 +2242,176 @@ mod tests {
             after_fern.map_or(true, |h| h.flora_id != Some(target_fern.id)),
             "Broken fern should no longer be hit by raycast"
         );
+    }
+
+    #[test]
+    fn all_tree_species_have_lush_botanical_foliage_and_zero_orphans() {
+        for (idx, species) in [
+            TreeSpecies::GnarledOak,
+            TreeSpecies::SlenderBirch,
+            TreeSpecies::WoodlandPine,
+            TreeSpecies::GnarledSnag,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut props = WoodlandPropMesh::default();
+            props.add_tree(Vec3::new(0.0, 16.0, 0.0), species, 700 + idx as u64 * 97);
+            props.rebuild_tree_geometry();
+
+            let bark_count = props.tree_voxels.values().filter(|v| !v.is_foliage).count();
+            let leaf_count = props.tree_voxels.values().filter(|v| v.is_foliage).count();
+            assert!(
+                bark_count > 40,
+                "{species:?} should have sturdy sculpted bark/branches (got {bark_count})"
+            );
+            assert!(
+                leaf_count > 120,
+                "{species:?} must be lush and alive with rich foliage (got {leaf_count})"
+            );
+
+            if species == TreeSpecies::GnarledSnag {
+                let has_autumn = props
+                    .tree_voxels
+                    .values()
+                    .any(|v| v.is_foliage && v.tile == tiles::LEAF_AUTUMN);
+                let has_lime = props
+                    .tree_voxels
+                    .values()
+                    .any(|v| v.is_foliage && v.tile == tiles::LEAF_LIME);
+                assert!(
+                    has_autumn && has_lime,
+                    "GnarledSnag (Golden-Autumn Maple) should mix vibrant LEAF_AUTUMN & LEAF_LIME foliage"
+                );
+            }
+
+            // Zero disconnected floating orphan foliage voxels
+            for (&g, &tv) in &props.tree_voxels {
+                if tv.is_foliage {
+                    let connected = FACE_NORMALS
+                        .iter()
+                        .any(|&n| props.tree_voxels.contains_key(&(g + n)));
+                    assert!(
+                        connected,
+                        "{species:?} emitted floating orphan foliage voxel at {g:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_regions_cover_all_indices_with_tight_finite_aabbs() {
+        let mut props = WoodlandPropMesh::default();
+        let positions = [
+            Vec3::new(-44.0, 16.0, -40.0),
+            Vec3::new(-12.0, 16.0, 14.0),
+            Vec3::new(18.0, 16.0, -18.0),
+            Vec3::new(42.0, 16.0, 38.0),
+        ];
+        let species = [
+            TreeSpecies::GnarledOak,
+            TreeSpecies::SlenderBirch,
+            TreeSpecies::WoodlandPine,
+            TreeSpecies::GnarledSnag,
+        ];
+        for (i, (&pos, &sp)) in positions.iter().zip(species.iter()).enumerate() {
+            props.add_tree(pos, sp, 1001 + i as u64 * 53);
+            props.add_flora_exact(pos + Vec3::new(4.5, 0.0, 3.5), FloraKind::WoodlandFern, 200 + i as u64);
+            props.add_flora_exact(pos + Vec3::new(-3.5, 0.0, -2.5), FloraKind::BluebellCluster, 300 + i as u64);
+            props.add_flora_exact(pos + Vec3::new(2.0, 0.0, -4.0), FloraKind::GrassTuft, 400 + i as u64);
+            props.add_flora_exact(pos + Vec3::new(-2.0, 0.0, 4.0), FloraKind::ForestMushroom, 500 + i as u64);
+        }
+        props.rebuild_tree_geometry();
+
+        let validate_regions = |regions: &[PropRegionMesh], expected_idx_total: usize, expected_vert_total: usize, label: &str| {
+            assert!(
+                regions.len() >= 4,
+                "Expected >= 4 distinct 32x32m {label} regions across [-44..42], got {}",
+                regions.len()
+            );
+            let mut sum_idx = 0usize;
+            let mut sum_vert = 0usize;
+            for r in regions {
+                assert!(!r.vertices.is_empty() && !r.indices.is_empty());
+                assert!(r.min.is_finite() && r.max.is_finite(), "{label} AABB must be finite");
+                assert!(
+                    r.min.x <= r.max.x && r.min.y <= r.max.y && r.min.z <= r.max.z,
+                    "{label} AABB min <= max violated: {:?} vs {:?}",
+                    r.min,
+                    r.max
+                );
+
+                let mut tight_min = Vec3::splat(f32::INFINITY);
+                let mut tight_max = Vec3::splat(f32::NEG_INFINITY);
+                for v in &r.vertices {
+                    let p = Vec3::from_array(v.pos);
+                    assert!(p.is_finite());
+                    tight_min = tight_min.min(p);
+                    tight_max = tight_max.max(p);
+                }
+                assert!(
+                    (r.min - tight_min).length() < 1e-5 && (r.max - tight_max).length() < 1e-5,
+                    "{label} region AABB should tightly bound its vertices"
+                );
+                let vlen = r.vertices.len() as u32;
+                assert!(
+                    r.indices.iter().all(|&idx| idx < vlen),
+                    "{label} region contains out-of-bounds index"
+                );
+                sum_idx += r.indices.len();
+                sum_vert += r.vertices.len();
+            }
+            assert_eq!(sum_idx, expected_idx_total, "{label} region indices must cover all active indices");
+            assert_eq!(sum_vert, expected_vert_total, "{label} region vertices must cover all active vertices");
+        };
+
+        let opaque_regions = props.build_opaque_regions();
+        validate_regions(
+            &opaque_regions,
+            props.opaque_indices.len(),
+            props.opaque_vertices.len(),
+            "opaque",
+        );
+
+        let cutout_regions = props.build_cutout_regions();
+        validate_regions(
+            &cutout_regions,
+            props.cutout_indices.len(),
+            props.cutout_vertices.len(),
+            "cutout",
+        );
+
+        // Break one tree cell and one flora plant, then re-verify region coverage matches exact active indices
+        let any_tree_cell = *props.tree_cell_index.keys().next().expect("tree cell");
+        assert!(props.break_tree_cell(any_tree_cell));
+        let any_flora_id = *props.flora_instances.keys().next().expect("flora id");
+        assert!(props.break_flora(any_flora_id).is_some());
+
+        let opaque_after = props.build_opaque_regions();
+        let active_opaque: usize = opaque_after.iter().map(|r| r.indices.len()).sum();
+        assert_eq!(
+            active_opaque,
+            props.opaque_indices.len() - props.dead_opaque_indices,
+            "Opaque regions after break_tree_cell must match exact active indices"
+        );
+        for r in &opaque_after {
+            assert!(r.min.is_finite() && r.max.is_finite());
+            let vlen = r.vertices.len() as u32;
+            assert!(r.indices.iter().all(|&idx| idx < vlen));
+        }
+
+        let cutout_after = props.build_cutout_regions();
+        let active_cutout: usize = cutout_after.iter().map(|r| r.indices.len()).sum();
+        assert_eq!(
+            active_cutout,
+            props.cutout_indices.len() - props.dead_cutout_indices,
+            "Cutout regions after break_flora must match exact active indices"
+        );
+        for r in &cutout_after {
+            assert!(r.min.is_finite() && r.max.is_finite());
+            let vlen = r.vertices.len() as u32;
+            assert!(r.indices.iter().all(|&idx| idx < vlen));
+        }
     }
 }

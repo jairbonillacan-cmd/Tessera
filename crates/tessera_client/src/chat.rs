@@ -1,10 +1,15 @@
-use crate::brand::colors;
+use crate::ui_theme;
 use devand_core::config::GameSettings;
 use devand_physics::CameraMode;
 use devand_render::cloud_layer_at_pos;
 use devand_voxel::BlockId;
 use glam::{IVec3, Vec3};
 use tessera_sim::{TesseraSim, WORLD_MAX_Y, WORLD_MIN_Y};
+
+/// Seconds a message stays at full opacity while chat is closed before smoothly fading out.
+pub const CHAT_HOLD_SECS: f32 = 6.0;
+/// Seconds after which a closed-chat floating message has completely vanished (`6.0..9.0s` fade).
+pub const CHAT_EXPIRE_SECS: f32 = 9.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTone {
@@ -24,6 +29,7 @@ pub struct ChatMessage {
 
 pub const KNOWN_COMMANDS: &[&str] = &[
     "/help",
+    "/gamemode",
     "/tp",
     "/time",
     "/sun",
@@ -47,6 +53,10 @@ pub struct ChatState {
     pub messages: Vec<ChatMessage>,
     pub history: Vec<String>,
     pub history_cursor: Option<usize>,
+    /// Optional pending `/gamemode` toggle (`Some(true)` = Freeplay, `Some(false)` = Story)
+    /// consumed by the client loop to sync `WorldMeta::game_mode` and `InventoryState::is_story_mode`.
+    #[allow(dead_code)]
+    pub pending_gamemode_freeplay: Option<bool>,
 }
 
 impl Default for ChatState {
@@ -58,11 +68,14 @@ impl Default for ChatState {
             messages: Vec::new(),
             history: Vec::new(),
             history_cursor: None,
+            pending_gamemode_freeplay: None,
         };
-        s.push(
-            "Welcome to Tessera (Y: -512..=512). E = Inventory · F = Fly · T or / = Chat (/help)",
-            ChatTone::System,
-        );
+        // Short atmospheric greeting that fades out gracefully after ~5s so the HUD stays clean.
+        s.messages.push(ChatMessage {
+            text: "Welcome to Tessera · Press T or / for commands (/help)".to_string(),
+            tone: ChatTone::System,
+            age_secs: 4.0,
+        });
         s
     }
 }
@@ -135,6 +148,19 @@ impl ChatState {
             self.input = format!("{cmd} ");
         }
     }
+
+    /// Returns smooth eased alpha `[0.0, 1.0]` for a closed-chat floating message at `age_secs`.
+    #[inline]
+    pub fn floating_message_alpha(age_secs: f32) -> f32 {
+        if age_secs <= CHAT_HOLD_SECS {
+            1.0
+        } else if age_secs >= CHAT_EXPIRE_SECS {
+            0.0
+        } else {
+            let t = (CHAT_EXPIRE_SECS - age_secs) / (CHAT_EXPIRE_SECS - CHAT_HOLD_SECS);
+            t * t * (3.0 - 2.0 * t)
+        }
+    }
 }
 
 /// Executes a chat line or `/command`, returning `true` if `settings` changed and should be saved.
@@ -166,21 +192,75 @@ pub fn execute_chat_line(
 
     match cmd.as_str() {
         "/help" => {
-            chat.push("— Tessera Controls & Command Reference —", ChatTone::System);
+            chat.push("– Tessera Controls & Command Reference –", ChatTone::System);
             chat.push(
-                "Keys: F = Fly  |  E / I = Inventory  |  1–9 = Hotbar  |  C/F5 = Camera  |  F3 = HUD",
+                "Keys: Double-Space = Fly (Freeplay)  ·  E = Inventory  ·  1–9 = Hotbar  ·  V = Camera  ·  F3 = HUD",
                 ChatTone::System,
             );
-            chat.push("/tp <x> <y> <z>   Teleport (-512..=512, supports ~ relative)", ChatTone::System);
-            chat.push("/time <dawn|day|noon|sunset|dusk|night>   Set sky time", ChatTone::System);
+            chat.push(
+                "/gamemode <story|freeplay>   Switch between Story & Freeplay modes",
+                ChatTone::System,
+            );
+            chat.push(
+                "/tp <x> <y> <z>   Teleport (-512..=512, supports ~ relative)",
+                ChatTone::System,
+            );
+            chat.push(
+                "/time <dawn|day|noon|sunset|dusk|night>   Set sky time",
+                ChatTone::System,
+            );
             chat.push("/sun <elev> [azim]   Set exact sun angles", ChatTone::System);
-            chat.push("/daycycle <on|off> [speed]   Toggle day/night cycle", ChatTone::System);
-            chat.push("/fly [on|off]   Toggle flight mode (or press F)", ChatTone::System);
-            chat.push("/clouds <0..1> | /godrays <0..1.5> | /bloom <0..1.2>", ChatTone::System);
-            chat.push("/camera <fp|back|front|iso>   Switch camera view", ChatTone::System);
-            chat.push("/setblock <x> <y> <z> <block>   Place/remove block", ChatTone::System);
-            chat.push("/volume <0..100> [sfx] | /mute [on|off]   Audio volume & mute", ChatTone::System);
-            chat.push("/pos   Show exact XYZ & cloud deck status | /clear", ChatTone::System);
+            chat.push(
+                "/daycycle <on|off> [speed]   Toggle day/night cycle",
+                ChatTone::System,
+            );
+            chat.push("/fly [on|off]   Toggle flight mode", ChatTone::System);
+            chat.push(
+                "/clouds <0..1>  ·  /godrays <0..1.5>  ·  /bloom <0..1.2>",
+                ChatTone::System,
+            );
+            chat.push(
+                "/camera <fp|back|front|iso>   Switch camera view",
+                ChatTone::System,
+            );
+            chat.push(
+                "/setblock <x> <y> <z> <block>   Place/remove block",
+                ChatTone::System,
+            );
+            chat.push(
+                "/volume <0..100> [sfx]  ·  /mute [on|off]   Audio volume & mute",
+                ChatTone::System,
+            );
+            chat.push(
+                "/pos   Show exact XYZ & cloud deck status  ·  /clear",
+                ChatTone::System,
+            );
+        }
+        "/gamemode" => {
+            let Some(mode) = args.first().map(|s| s.to_lowercase()) else {
+                chat.push("Usage: /gamemode <story|freeplay>", ChatTone::Warning);
+                return false;
+            };
+            match mode.as_str() {
+                "story" | "survival" => {
+                    sim.player_mut().flying = false;
+                    chat.pending_gamemode_freeplay = Some(false);
+                    chat.push(
+                        "Game mode set to Story (survival rules, flight disabled).",
+                        ChatTone::Success,
+                    );
+                }
+                "freeplay" | "creative" => {
+                    chat.pending_gamemode_freeplay = Some(true);
+                    chat.push(
+                        "Game mode set to Freeplay (unlimited blocks, double-tap Space to fly).",
+                        ChatTone::Success,
+                    );
+                }
+                _ => {
+                    chat.push("Usage: /gamemode <story|freeplay>", ChatTone::Warning);
+                }
+            }
         }
         "/clear" => {
             chat.messages.clear();
@@ -207,13 +287,19 @@ pub fn execute_chat_line(
                 "Surface Woodland".to_string()
             };
             chat.push(
-                format!("Pos: ({:.2}, {:.2}, {:.2}) · Zone: {zone}", pos.x, pos.y, pos.z),
+                format!(
+                    "Pos: ({:.2}, {:.2}, {:.2}) · Zone: {zone}",
+                    pos.x, pos.y, pos.z
+                ),
                 ChatTone::Success,
             );
         }
         "/tp" => {
             if args.len() != 3 {
-                chat.push("Usage: /tp <x> <y> <z>  (example: /tp ~ 170 ~)", ChatTone::Warning);
+                chat.push(
+                    "Usage: /tp <x> <y> <z>  (example: /tp ~ 170 ~)",
+                    ChatTone::Warning,
+                );
                 return false;
             }
             let cur = sim.player().pos;
@@ -238,12 +324,18 @@ pub fn execute_chat_line(
                         ChatTone::Success,
                     );
                 }
-                _ => chat.push("Invalid coordinates. Use numbers or ~ / ~10.", ChatTone::Error),
+                _ => chat.push(
+                    "Invalid coordinates. Use numbers or ~ / ~10.",
+                    ChatTone::Error,
+                ),
             }
         }
         "/time" => {
             let Some(&preset) = args.first() else {
-                chat.push("Usage: /time <dawn|morning|day|noon|sunset|dusk|night>", ChatTone::Warning);
+                chat.push(
+                    "Usage: /time <dawn|morning|day|noon|sunset|dusk|night>",
+                    ChatTone::Warning,
+                );
                 return false;
             };
             let matched = match preset.to_lowercase().as_str() {
@@ -266,7 +358,10 @@ pub fn execute_chat_line(
                     ChatTone::Success,
                 );
             } else {
-                chat.push("Unknown time preset. Try: dawn, morning, day, noon, sunset, dusk, night.", ChatTone::Error);
+                chat.push(
+                    "Unknown time preset. Try: dawn, morning, day, noon, sunset, dusk, night.",
+                    ChatTone::Error,
+                );
             }
         }
         "/sun" => {
@@ -285,7 +380,10 @@ pub fn execute_chat_line(
                     ChatTone::Success,
                 );
             } else {
-                chat.push("Usage: /sun <elevation_deg> [azimuth_deg]", ChatTone::Warning);
+                chat.push(
+                    "Usage: /sun <elevation_deg> [azimuth_deg]",
+                    ChatTone::Warning,
+                );
             }
         }
         "/daycycle" => {
@@ -341,7 +439,10 @@ pub fn execute_chat_line(
                 settings.cloud_shadow_strength = v.clamp(0.0, 1.0);
                 settings_changed = true;
                 chat.push(
-                    format!("Cloud shadow strength set to {:.2}", settings.cloud_shadow_strength),
+                    format!(
+                        "Cloud shadow strength set to {:.2}",
+                        settings.cloud_shadow_strength
+                    ),
                     ChatTone::Success,
                 );
             } else {
@@ -353,7 +454,10 @@ pub fn execute_chat_line(
                 settings.god_rays_strength = v.clamp(0.0, 1.5);
                 settings_changed = true;
                 chat.push(
-                    format!("Volumetric God Rays set to {:.2}", settings.god_rays_strength),
+                    format!(
+                        "Volumetric God Rays set to {:.2}",
+                        settings.god_rays_strength
+                    ),
                     ChatTone::Success,
                 );
             } else {
@@ -382,7 +486,10 @@ pub fn execute_chat_line(
             };
             if let Some(m) = mode {
                 sim.player_mut().camera_mode = m;
-                chat.push(format!("Camera switched to {}", m.label()), ChatTone::Success);
+                chat.push(
+                    format!("Camera switched to {}", m.label()),
+                    ChatTone::Success,
+                );
             } else {
                 chat.push("Usage: /camera <fp|back|front|iso>", ChatTone::Warning);
             }
@@ -524,17 +631,32 @@ fn parse_coord(token: &str, base: f32) -> Option<f32> {
     }
 }
 
-/// Renders the Tessera v2 styled bottom-left Chat & Command Console.
+#[inline]
+fn tone_color(tone: ChatTone) -> egui::Color32 {
+    match tone {
+        ChatTone::Player => ui_theme::HUESO,
+        ChatTone::System => ui_theme::HUESO_DIM,
+        ChatTone::Success => ui_theme::PATINA,
+        ChatTone::Warning => ui_theme::BRONCE,
+        ChatTone::Error => ui_theme::BRASA,
+    }
+}
+
+/// Renders Tessera's minimalist auto-fading bottom-left Chat & Command Console:
+/// - **Closed (`chat.open == false`)**: 100% transparent floating messages with subtle `1px` drop
+///   shadow fading smoothly out between `6.0s` and `9.0s` (zero background box).
+/// - **Open (`chat.open == true`)**: Clean `6px`-rounded smoked-obsidian log + input bar (zero
+///   sci-fi bevel corners, zero noisy headers/dividers).
+///
 /// Returns `Some(submitted_line)` when the player presses Enter inside the input field.
 pub fn draw_chat_overlay(ctx: &egui::Context, chat: &mut ChatState) -> Option<String> {
     let mut submitted: Option<String> = None;
 
-    // Snapshot visible messages so `chat` can be mutated inside the egui closure cleanly.
     let visible: Vec<(String, ChatTone, f32)> = chat
         .messages
         .iter()
         .rev()
-        .filter(|m| chat.open || m.age_secs < 9.5)
+        .filter(|m| chat.open || m.age_secs < CHAT_EXPIRE_SECS)
         .take(if chat.open { 14 } else { 6 })
         .map(|m| (m.text.clone(), m.tone, m.age_secs))
         .collect::<Vec<_>>()
@@ -546,111 +668,262 @@ pub fn draw_chat_overlay(ctx: &egui::Context, chat: &mut ChatState) -> Option<St
         return None;
     }
 
+    if !chat.open {
+        // Weightless floating gameplay chat — ZERO dark slab or background box
+        egui::Area::new(egui::Id::new("tessera_chat_floating"))
+            .movable(false)
+            .interactable(false)
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(20.0, -116.0))
+            .show(ctx, |ui| {
+                let wrap_w = 460.0_f32;
+                ui.set_width(wrap_w);
+                ui.spacing_mut().item_spacing.y = 3.0;
+
+                for (text, tone, age_secs) in &visible {
+                    let fade = ChatState::floating_message_alpha(*age_secs);
+                    if fade <= 0.005 {
+                        continue;
+                    }
+                    let base = tone_color(*tone);
+                    let fg_col = ui_theme::with_alpha(base, (fade * 255.0).round() as u8);
+                    let shadow_col = egui::Color32::from_rgba_unmultiplied(
+                        8,
+                        12,
+                        14,
+                        (fade * 190.0).round() as u8,
+                    );
+                    let soft_shadow_col = egui::Color32::from_rgba_unmultiplied(
+                        8,
+                        12,
+                        14,
+                        (fade * 74.0).round() as u8,
+                    );
+
+                    let font = ui_theme::font_regular(13.0);
+                    let fg_galley = ui.painter().layout(text.clone(), font.clone(), fg_col, wrap_w);
+                    let sh_galley =
+                        ui.painter()
+                            .layout(text.clone(), font.clone(), shadow_col, wrap_w);
+                    let soft_galley =
+                        ui.painter()
+                            .layout(text.clone(), font, soft_shadow_col, wrap_w);
+
+                    let size = fg_galley.size();
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(size.x.min(wrap_w), size.y + 1.0),
+                        egui::Sense::hover(),
+                    );
+                    let pos = rect.min;
+                    ui.painter()
+                        .galley(pos + egui::vec2(0.0, 1.5), soft_galley, soft_shadow_col);
+                    ui.painter()
+                        .galley(pos + egui::vec2(1.0, 1.0), sh_galley, shadow_col);
+                    ui.painter().galley(pos, fg_galley, fg_col);
+                }
+            });
+        return None;
+    }
+
+    // Open minimalist smoked-obsidian chat log + input bar
+    let trimmed_input = chat.input.trim();
+    let autocomplete_matches: Vec<&'static str> =
+        if trimmed_input.starts_with('/') && !trimmed_input.contains(' ') {
+            KNOWN_COMMANDS
+                .iter()
+                .copied()
+                .filter(|cmd| cmd.starts_with(trimmed_input))
+                .take(6)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
     egui::Area::new(egui::Id::new("tessera_chat_console"))
         .movable(false)
-        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -118.0))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(18.0, -114.0))
         .show(ctx, |ui| {
-            ui.set_width(470.0);
+            let panel_w = 468.0_f32;
+            ui.set_width(panel_w);
 
-            if !visible.is_empty() {
-                let bg_alpha = if chat.open { 218 } else { 155 };
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(
-                        colors::BASALTO.r(),
-                        colors::BASALTO.g(),
-                        colors::BASALTO.b(),
-                        bg_alpha,
-                    ))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgba_unmultiplied(
-                            colors::PIZARRA_LIGHT.r(),
-                            colors::PIZARRA_LIGHT.g(),
-                            colors::PIZARRA_LIGHT.b(),
-                            if chat.open { 220 } else { 120 },
-                        ),
-                    ))
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+            // 1. Minimalist 6px-rounded smoked-obsidian log container
+            if !visible.is_empty() || !autocomplete_matches.is_empty() {
+                let log_bg_slot = ui.painter().add(egui::Shape::Noop);
+                let hist_resp = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.set_width(446.0);
-                        for (text, tone, age_secs) in &visible {
-                            let fade = if chat.open {
-                                1.0
-                            } else {
-                                ((9.5 - *age_secs) / 1.5).clamp(0.0, 1.0)
-                            };
-                            let base_col = match tone {
-                                ChatTone::Player => colors::HUESO,
-                                ChatTone::System => colors::HUESO_MUTED,
-                                ChatTone::Success => colors::PATINA,
-                                ChatTone::Warning => colors::BRONCE,
-                                ChatTone::Error => colors::BRASA,
-                            };
-                            let col = egui::Color32::from_rgba_unmultiplied(
-                                base_col.r(),
-                                base_col.g(),
-                                base_col.b(),
-                                (fade * 255.0) as u8,
+                        ui.set_width(panel_w - 28.0);
+
+                        if !visible.is_empty() {
+                            egui::ScrollArea::vertical()
+                                .id_salt("tessera_chat_log_scroll")
+                                .max_height(228.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    ui.set_width(panel_w - 34.0);
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    for (text, tone, _) in &visible {
+                                        let font = if text.starts_with('/') {
+                                            ui_theme::font_mono(12.0)
+                                        } else {
+                                            ui_theme::font_regular(13.0)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(text)
+                                                .font(font)
+                                                .color(tone_color(*tone)),
+                                        );
+                                    }
+                                });
+                        }
+
+                        // Compact slash-command autocomplete bar
+                        if !autocomplete_matches.is_empty() {
+                            if !visible.is_empty() {
+                                ui.add_space(6.0);
+                            }
+                            let (hint_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(panel_w - 28.0, 22.0),
+                                egui::Sense::hover(),
                             );
-                            ui.label(
-                                egui::RichText::new(text)
-                                    .size(12.5)
-                                    .monospace()
-                                    .color(col),
+                            let p = ui.painter();
+                            p.rect_filled(
+                                hint_rect,
+                                egui::CornerRadius::same(4),
+                                ui_theme::with_alpha(ui_theme::BASALTO_DEEP, 200),
+                            );
+                            let mut cursor_x = hint_rect.min.x + 8.0;
+                            let cy = hint_rect.center().y;
+                            for (i, cmd) in autocomplete_matches.iter().enumerate() {
+                                let col = if i == 0 {
+                                    ui_theme::PATINA
+                                } else {
+                                    ui_theme::HUESO_DIM
+                                };
+                                let g = p.layout_no_wrap(
+                                    (*cmd).to_string(),
+                                    ui_theme::font_mono(10.5),
+                                    col,
+                                );
+                                let gw = g.size().x;
+                                if cursor_x + gw > hint_rect.max.x - 40.0 {
+                                    break;
+                                }
+                                p.galley(
+                                    egui::pos2(cursor_x, cy - g.size().y * 0.5),
+                                    g,
+                                    col,
+                                );
+                                cursor_x += gw + 10.0;
+                            }
+                            p.text(
+                                egui::pos2(hint_rect.max.x - 8.0, cy),
+                                egui::Align2::RIGHT_CENTER,
+                                "TAB",
+                                ui_theme::font_mono(9.5),
+                                ui_theme::HUESO_DIM,
                             );
                         }
                     });
+
+                let lrect = hist_resp.response.rect;
+                ui.painter().set(
+                    log_bg_slot,
+                    egui::Shape::Vec(vec![
+                        egui::Shape::rect_filled(
+                            lrect.expand(3.0).translate(egui::vec2(0.0, 1.5)),
+                            egui::CornerRadius::same(7),
+                            ui_theme::with_alpha(ui_theme::BASALTO_DEEP, 28),
+                        ),
+                        egui::Shape::rect_filled(
+                            lrect,
+                            egui::CornerRadius::same(6),
+                            ui_theme::with_alpha(ui_theme::BASALTO, 218),
+                        ),
+                        egui::Shape::rect_stroke(
+                            lrect,
+                            egui::CornerRadius::same(6),
+                            egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                            ),
+                            egui::StrokeKind::Inside,
+                        ),
+                    ]),
+                );
+                ui.add_space(6.0);
             }
 
-            if chat.open {
-                ui.add_space(6.0);
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(
-                        colors::BASALTO_DEEP.r(),
-                        colors::BASALTO_DEEP.g(),
-                        colors::BASALTO_DEEP.b(),
-                        242,
-                    ))
-                    .stroke(egui::Stroke::new(1.5_f32, colors::PATINA))
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(450.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(">")
-                                    .monospace()
-                                    .strong()
-                                    .size(14.0)
-                                    .color(colors::PATINA),
-                            );
-                            let edit = egui::TextEdit::singleline(&mut chat.input)
-                                .desired_width(416.0)
-                                .font(egui::TextStyle::Monospace)
-                                .text_color(colors::HUESO)
-                                .frame(false)
-                                .hint_text("Type a message or /help (Tab completes, Up/Down history)...");
-                            let resp = ui.add(edit);
-                            if chat.focus_requested {
-                                resp.request_focus();
-                                chat.focus_requested = false;
-                            }
-                            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                                chat.history_prev();
-                            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                                chat.history_next();
-                            } else if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
-                                chat.autocomplete();
-                            }
-                            if resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                submitted = Some(chat.input.clone());
-                            }
-                        });
+            // 2. Clean 6px-rounded smoked-obsidian input bar
+            let input_bg_slot = ui.painter().add(egui::Shape::Noop);
+            let input_resp = egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(panel_w - 24.0);
+                    ui.horizontal(|ui| {
+                        let (chev_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+                        ui_theme::paint_chevron_right(
+                            ui.painter(),
+                            chev_rect.center(),
+                            8.5,
+                            ui_theme::PATINA,
+                        );
+                        ui.add_space(4.0);
+
+                        let is_cmd = chat.input.trim_start().starts_with('/');
+                        let edit = egui::TextEdit::singleline(&mut chat.input)
+                            .desired_width(panel_w - 54.0)
+                            .font(if is_cmd {
+                                ui_theme::font_mono(13.0)
+                            } else {
+                                ui_theme::font_regular(13.5)
+                            })
+                            .text_color(ui_theme::HUESO)
+                            .frame(false)
+                            .hint_text("Message or /help...");
+                        let resp = ui.add(edit);
+                        if chat.focus_requested {
+                            resp.request_focus();
+                            chat.focus_requested = false;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                            chat.history_prev();
+                        } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                            chat.history_next();
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                            chat.autocomplete();
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submitted = Some(chat.input.clone());
+                        }
                     });
-            }
+                });
+
+            let in_rect = input_resp.response.rect;
+            ui.painter().set(
+                input_bg_slot,
+                egui::Shape::Vec(vec![
+                    egui::Shape::rect_filled(
+                        in_rect.expand(2.5).translate(egui::vec2(0.0, 1.0)),
+                        egui::CornerRadius::same(7),
+                        ui_theme::with_alpha(ui_theme::BASALTO_DEEP, 36),
+                    ),
+                    egui::Shape::rect_filled(
+                        in_rect,
+                        egui::CornerRadius::same(6),
+                        ui_theme::with_alpha(ui_theme::BASALTO_DEEP, 236),
+                    ),
+                    egui::Shape::rect_stroke(
+                        in_rect,
+                        egui::CornerRadius::same(6),
+                        egui::Stroke::new(
+                            1.1_f32,
+                            ui_theme::with_alpha(ui_theme::PATINA, 160),
+                        ),
+                        egui::StrokeKind::Inside,
+                    ),
+                ]),
+            );
         });
 
     submitted
@@ -662,7 +935,7 @@ mod tests {
     use devand_core::world_meta::WorldMeta;
 
     #[test]
-    fn chat_commands_tp_time_and_cloud_shadow_work() {
+    fn chat_commands_tp_time_gamemode_and_cloud_shadow_work() {
         let tmp = std::env::temp_dir().join("tessera_chat_test_world");
         let _ = std::fs::remove_dir_all(&tmp);
         let meta = WorldMeta::default();
@@ -674,6 +947,13 @@ mod tests {
         execute_chat_line("/tp 0 170 0", &mut chat, &mut sim, &mut settings, 0.0);
         assert!((sim.player().pos.y - 170.0).abs() < 0.01);
 
+        // `/gamemode story` disables flight and queues Story switch
+        execute_chat_line("/gamemode story", &mut chat, &mut sim, &mut settings, 0.0);
+        assert!(!sim.player().flying);
+        assert_eq!(chat.pending_gamemode_freeplay, Some(false));
+        execute_chat_line("/gamemode freeplay", &mut chat, &mut sim, &mut settings, 0.0);
+        assert_eq!(chat.pending_gamemode_freeplay, Some(true));
+
         // Clamp against vertical world bounds `-512..512`
         execute_chat_line("/tp 0 9999 0", &mut chat, &mut sim, &mut settings, 0.0);
         assert!(sim.player().pos.y <= WORLD_MAX_Y as f32);
@@ -681,21 +961,81 @@ mod tests {
         assert!(sim.player().pos.y >= WORLD_MIN_Y as f32);
 
         // Time preset & cloud shadow tuning
-        assert!(execute_chat_line("/time sunset", &mut chat, &mut sim, &mut settings, 0.0));
+        assert!(execute_chat_line(
+            "/time sunset",
+            &mut chat,
+            &mut sim,
+            &mut settings,
+            0.0
+        ));
         assert!(settings.sun_elevation < 15.0);
-        assert!(execute_chat_line("/clouds 0.9", &mut chat, &mut sim, &mut settings, 0.0));
+        assert!(execute_chat_line(
+            "/clouds 0.9",
+            &mut chat,
+            &mut sim,
+            &mut settings,
+            0.0
+        ));
         assert!((settings.cloud_shadow_strength - 0.9).abs() < 0.001);
 
         // Audio volume & mute commands
-        assert!(execute_chat_line("/volume 45 70", &mut chat, &mut sim, &mut settings, 0.0));
+        assert!(execute_chat_line(
+            "/volume 45 70",
+            &mut chat,
+            &mut sim,
+            &mut settings,
+            0.0
+        ));
         assert!((settings.master_volume - 0.45).abs() < 0.001);
         assert!((settings.sfx_volume - 0.70).abs() < 0.001);
         assert!(!settings.audio_muted);
-        assert!(execute_chat_line("/mute", &mut chat, &mut sim, &mut settings, 0.0));
+        assert!(execute_chat_line(
+            "/mute",
+            &mut chat,
+            &mut sim,
+            &mut settings,
+            0.0
+        ));
         assert!(settings.audio_muted);
-        assert!(execute_chat_line("/mute off", &mut chat, &mut sim, &mut settings, 0.0));
+        assert!(execute_chat_line(
+            "/mute off",
+            &mut chat,
+            &mut sim,
+            &mut settings,
+            0.0
+        ));
         assert!(!settings.audio_muted);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn floating_chat_fades_cleanly_between_six_and_nine_seconds() {
+        assert_eq!(ChatState::floating_message_alpha(0.0), 1.0);
+        assert_eq!(ChatState::floating_message_alpha(6.0), 1.0);
+        let mid = ChatState::floating_message_alpha(7.5);
+        assert!((mid - 0.5).abs() < 0.01);
+        assert_eq!(ChatState::floating_message_alpha(9.0), 0.0);
+        assert_eq!(ChatState::floating_message_alpha(12.0), 0.0);
+
+        let mut chat = ChatState::default();
+        // Welcome message expires cleanly within 5.1s
+        chat.tick(5.1);
+        let ctx = egui::Context::default();
+        ui_theme::install_tessera_theme(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            let _ = draw_chat_overlay(ctx, &mut chat);
+        });
+        assert!(
+            out.shapes.is_empty(),
+            "Expired closed chat must emit zero HUD shapes"
+        );
     }
 }

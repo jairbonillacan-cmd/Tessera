@@ -1,38 +1,33 @@
-use crate::brand::colors;
+use crate::block_icons::BlockIconCache;
+use crate::ui_theme;
 use devand_voxel::{BlockId, ItemCategory, ALL_INVENTORY_ITEMS, DEFAULT_HOTBAR_9};
 
 /// Number of active slots on the player's hotbar (keys `1`–`9` + mouse wheel).
 pub const HOTBAR_SIZE: usize = 9;
 
-/// Inventory filter categories matching Tessera's block & item taxonomy.
+/// Minimalist 4-tab filter categories for Tessera's block & botanical catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InventoryCategory {
     All,
     Terrain,
-    Building,
+    Masonry,
     Nature,
-    Lighting,
-    Sculpted,
 }
 
 impl InventoryCategory {
     pub const ALL: &'static [Self] = &[
         Self::All,
         Self::Terrain,
-        Self::Building,
+        Self::Masonry,
         Self::Nature,
-        Self::Lighting,
-        Self::Sculpted,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Terrain => "Terrain",
-            Self::Building => "Building",
+            Self::Masonry => "Masonry",
             Self::Nature => "Nature",
-            Self::Lighting => "Lighting",
-            Self::Sculpted => "Sculpted",
         }
     }
 }
@@ -40,12 +35,13 @@ impl InventoryCategory {
 /// Action emitted by the Inventory overlay for the client to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InventoryAction {
+    #[allow(dead_code)]
     Close,
     SelectSlot(usize),
     Equipped { slot: usize, block: BlockId },
 }
 
-/// Default 9-slot hotbar layout spanning terrain, building, lighting, and sculpted architecture.
+/// Default 9-slot hotbar layout spanning terrain, masonry, lighting, and sculpted architecture.
 /// Preserves slot `4` = `BlockId::AMBER_LANTERN` for `--slot 4` captures.
 pub fn default_hotbar() -> [BlockId; HOTBAR_SIZE] {
     DEFAULT_HOTBAR_9
@@ -56,66 +52,57 @@ pub fn inventory_catalog() -> &'static [BlockId] {
     ALL_INVENTORY_ITEMS
 }
 
-/// Primary category for a block/item mapped directly from `devand_voxel::ItemCategory`.
+/// Primary category for a block/item mapped cleanly onto the 4 minimalist tabs.
 pub fn block_category(block: BlockId) -> InventoryCategory {
     match block.category() {
         ItemCategory::Terrain => InventoryCategory::Terrain,
-        ItemCategory::Building => InventoryCategory::Building,
-        ItemCategory::Nature => InventoryCategory::Nature,
-        ItemCategory::Lighting => InventoryCategory::Lighting,
-        ItemCategory::MicroVoxels => InventoryCategory::Sculpted,
+        ItemCategory::Building | ItemCategory::MicroVoxels => InventoryCategory::Masonry,
+        ItemCategory::Nature | ItemCategory::Lighting => InventoryCategory::Nature,
     }
 }
 
-/// Returns `true` if `block` belongs in `category` (including cross-tag support for sculpted composites & lighting).
+/// Returns `true` if `block` belongs in `category`.
 pub fn block_matches_category(block: BlockId, category: InventoryCategory) -> bool {
     match category {
         InventoryCategory::All => true,
-        InventoryCategory::Sculpted => block.is_composite() || block.def().subvoxel,
-        InventoryCategory::Lighting => block.def().light_radius > 0.0,
-        other => block_category(block) == other,
+        InventoryCategory::Terrain => block.category() == ItemCategory::Terrain,
+        InventoryCategory::Masonry => {
+            block.category() == ItemCategory::Building || block.is_composite()
+        }
+        InventoryCategory::Nature => {
+            block.category() == ItemCategory::Nature || block.def().light_radius > 0.0
+        }
     }
 }
 
-/// Concise atmospheric tooltip description for each catalog block/item.
+/// Concise atmospheric material note for each catalog block/item.
+#[allow(dead_code)]
 pub fn block_description(block: BlockId) -> &'static str {
     let def = block.def();
     match block {
         BlockId::GRASS => "Lush woodland turf crowned with sunlit meadow grass.",
-        BlockId::DIRT => "Rich dark forest loam dug from beneath the surface.",
-        BlockId::FOREST_PATH => "Trodden woodland trail dusted with fallen golden leaves.",
-        BlockId::STONE => "Dense carved stone masonry for walls, steps, and plinths.",
-        BlockId::MOSSY_STONE => "Weathered ruin ashlar softened with emerald woodland moss.",
-        BlockId::WOOD => "Sturdy timber log with natural bark grain and heartwood rings.",
+        BlockId::DIRT => "Warm woodland forest loam dug from beneath the meadow.",
+        BlockId::FOREST_PATH => "Packed sandy-ochre woodland trail accented with pebbles and leaves.",
+        BlockId::STONE => "Dressed pale limestone ashlar for walls, arches, and courtyards.",
+        BlockId::MOSSY_STONE => "Weathered ruin limestone softened with sunlit sage-emerald moss.",
+        BlockId::WOOD => "Sturdy honey-oak timber log with natural bark grain and heartwood rings.",
         BlockId::AMBER_LANTERN => {
-            "Warm HDR amber lantern casting 15.5 m real-time point light in hand and world."
+            "Wrought-iron lantern casting 15.5 m warm candle-amber point light."
         }
-        BlockId::BRANCH_CLUSTER => {
-            "Sculpted woodland timber branch with layered canopy leaves. Breaks as 1 whole unit."
-        }
-        BlockId::WATER => "Clear reflective water with animated ripples and aquatic buoyancy.",
-        BlockId::GRASS_TUFT => "Swaying woodland meadow tuft — harvest and plant anywhere.",
-        BlockId::FERN => "Lush shade-loving forest fern frond with instant zero-lag harvest.",
-        BlockId::BLUEBELL => "Vibrant cobalt bluebell blossom cluster brightening forest paths.",
-        BlockId::MUSHROOM => "Spotted red woodland mushroom cap thriving near mossy stone and roots.",
-        BlockId::CARVED_PILLAR => {
-            "Chunky carved stone pillar with stepped plinth and capital. Breaks as 1 whole unit."
-        }
-        BlockId::LANTERN_POST => {
-            "Sculpted stone lantern post casting 14.5 m warm HDR amber light. Breaks as 1 whole unit."
-        }
-        BlockId::TIMBER_BEAM => {
-            "Sturdy oak architectural crossbeam with corner brackets. Breaks as 1 whole unit."
-        }
-        BlockId::STONE_SLAB => {
-            "Solid half-height 0.5 m carved stone slab for smooth steps and ledges. Breaks as 1 whole unit."
-        }
-        BlockId::MOSSY_PLINTH => {
-            "Weathered tiered ruin plinth crowned with emerald moss. Breaks as 1 whole unit."
-        }
+        BlockId::BRANCH_CLUSTER => "Sculpted woodland oak branch with layered foliage canopy.",
+        BlockId::WATER => "Clear reflective aquamarine water with animated ripples and buoyancy.",
+        BlockId::GRASS_TUFT => "Swaying woodland meadow grass tuft – harvest and plant anywhere.",
+        BlockId::FERN => "Delicate arching woodland fern frond with instant zero-lag harvest.",
+        BlockId::BLUEBELL => "Periwinkle-sky nodding bluebell blossom cluster for forest clearings.",
+        BlockId::MUSHROOM => "Spotted terracotta woodland toadstool trio thriving by mossy roots.",
+        BlockId::CARVED_PILLAR => "Fluted carved stone column with stepped plinth and capital.",
+        BlockId::LANTERN_POST => "Sculpted stone lantern post casting 14.5 m warm amber light.",
+        BlockId::TIMBER_BEAM => "Sturdy oak architectural crossbeam with corner brackets.",
+        BlockId::STONE_SLAB => "Solid half-height 0.5 m carved limestone slab for steps and ledges.",
+        BlockId::MOSSY_PLINTH => "Weathered tiered ruin plinth crowned with emerald woodland moss.",
         _ => {
             if block.is_composite() {
-                "Sculpted architectural composite block. Breaks as 1 whole unit."
+                "Sculpted architectural composite block."
             } else if def.light_radius > 0.0 {
                 "Emissive light-casting block illuminating dark interiors."
             } else if block.is_flora() {
@@ -127,13 +114,16 @@ pub fn block_description(block: BlockId) -> &'static str {
     }
 }
 
-/// Persistent client inventory & 9-slot hotbar state.
+/// Persistent client inventory, 9-slot hotbar, and Story Mode survival stack counts.
 pub struct InventoryState {
     pub open: bool,
     pub category: InventoryCategory,
     pub search: String,
     pub search_focused: bool,
     pub hotbar: [BlockId; HOTBAR_SIZE],
+    pub is_story_mode: bool,
+    pub survival_counts: [u32; 32],
+    pub dragging_block: Option<BlockId>,
 }
 
 impl Default for InventoryState {
@@ -144,6 +134,9 @@ impl Default for InventoryState {
             search: String::new(),
             search_focused: false,
             hotbar: default_hotbar(),
+            is_story_mode: false,
+            survival_counts: [0; 32],
+            dragging_block: None,
         }
     }
 }
@@ -152,11 +145,13 @@ impl InventoryState {
     pub fn open(&mut self) {
         self.open = true;
         self.search_focused = false;
+        self.dragging_block = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.search_focused = false;
+        self.dragging_block = None;
     }
 
     #[inline]
@@ -164,10 +159,46 @@ impl InventoryState {
         self.hotbar[selected_slot.min(HOTBAR_SIZE - 1)]
     }
 
+    /// Returns the effective held block for `selected_slot`: yields `BlockId::AIR` whenever the
+    /// slot is empty or when Story Mode has `0` items left for that block, so the player displays
+    /// their real empty hand instead of holding a ghost block.
+    #[inline]
+    pub fn effective_held_block(&self, selected_slot: usize) -> BlockId {
+        let block = self.selected_block(selected_slot);
+        if block.is_air() || (self.is_story_mode && self.count_for(block) == 0) {
+            BlockId::AIR
+        } else {
+            block
+        }
+    }
+
     pub fn assign_slot(&mut self, slot: usize, block: BlockId) {
         if slot < HOTBAR_SIZE {
             self.hotbar[slot] = block;
         }
+    }
+
+    /// Returns the carried survival stack count for `block` (indexed by `block.0`).
+    #[inline]
+    pub fn count_for(&self, block: BlockId) -> u32 {
+        self.survival_counts
+            .get(block.0 as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Updates the carried survival stack count for `block`.
+    #[inline]
+    pub fn set_count(&mut self, block: BlockId, count: u32) {
+        if let Some(slot) = self.survival_counts.get_mut(block.0 as usize) {
+            *slot = count;
+        }
+    }
+
+    /// Returns `true` if the block can be equipped in the current game mode.
+    #[inline]
+    fn can_equip(&self, block: BlockId) -> bool {
+        !self.is_story_mode || self.count_for(block) > 0
     }
 
     pub fn filtered_items(&self) -> Vec<BlockId> {
@@ -194,503 +225,44 @@ impl InventoryState {
     }
 }
 
-/// Renders a crisp, Tessera v2 vector block/item icon inside `rect`.
-/// Shared between the 9-slot gameplay hotbar and Inventory catalog cards.
-pub fn draw_block_icon(painter: &egui::Painter, rect: egui::Rect, block: BlockId) {
-    let def = block.def();
-    let base = egui::Color32::from_rgb(def.hud_rgb[0], def.hud_rgb[1], def.hud_rgb[2]);
-    let lighten = |c: egui::Color32, add: u8| {
-        egui::Color32::from_rgb(
-            c.r().saturating_add(add),
-            c.g().saturating_add(add),
-            c.b().saturating_add(add),
-        )
-    };
-    let darken = |c: egui::Color32, sub: u8| {
-        egui::Color32::from_rgb(
-            c.r().saturating_sub(sub),
-            c.g().saturating_sub(sub),
-            c.b().saturating_sub(sub),
-        )
-    };
-
-    // Bespoke icons for the 5 bold sculpted architectural composite blocks
-    match block {
-        BlockId::CARVED_PILLAR => {
-            let w = rect.width();
-            let h = rect.height();
-            let stone_hi = lighten(base, 26);
-            let stone_lo = darken(base, 36);
-            // Wide capital & plinth base
-            let cap = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.10, rect.min.y + h * 0.04),
-                egui::pos2(rect.max.x - w * 0.10, rect.min.y + h * 0.24),
-            );
-            let base_plinth = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.08, rect.max.y - h * 0.22),
-                egui::pos2(rect.max.x - w * 0.08, rect.max.y - h * 0.02),
-            );
-            let shaft = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.24, rect.min.y + h * 0.24),
-                egui::pos2(rect.max.x - w * 0.24, rect.max.y - h * 0.22),
-            );
-            painter.rect_filled(shaft, 1.0, base);
-            painter.rect_filled(cap, 1.5, stone_hi);
-            painter.rect_filled(base_plinth, 1.5, darken(base, 14));
-            // Vertical flute groove lines on column shaft
-            for frac in [0.40f32, 0.60] {
-                let x = rect.min.x + w * frac;
-                painter.line_segment(
-                    [
-                        egui::pos2(x, shaft.min.y + 1.5),
-                        egui::pos2(x, shaft.max.y - 1.5),
-                    ],
-                    egui::Stroke::new(1.1_f32, stone_lo),
-                );
-            }
-            for part in [cap, shaft, base_plinth] {
-                painter.rect_stroke(
-                    part,
-                    1.0,
-                    egui::Stroke::new(1.0_f32, stone_lo),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            return;
-        }
-        BlockId::LANTERN_POST => {
-            let w = rect.width();
-            let h = rect.height();
-            let stone = egui::Color32::from_rgb(122, 130, 136);
-            let stone_hi = egui::Color32::from_rgb(154, 162, 168);
-            let stone_lo = egui::Color32::from_rgb(68, 74, 78);
-            // Stone roof cap, glowing amber chamber, vertical stone post & wide base
-            let roof = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.08, rect.min.y + h * 0.04),
-                egui::pos2(rect.max.x - w * 0.08, rect.min.y + h * 0.22),
-            );
-            let lantern = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.22, rect.min.y + h * 0.22),
-                egui::pos2(rect.max.x - w * 0.22, rect.min.y + h * 0.56),
-            );
-            let post = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.34, rect.min.y + h * 0.56),
-                egui::pos2(rect.max.x - w * 0.34, rect.max.y - h * 0.18),
-            );
-            let plinth = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.14, rect.max.y - h * 0.18),
-                egui::pos2(rect.max.x - w * 0.14, rect.max.y - h * 0.02),
-            );
-            painter.rect_filled(post, 1.0, stone);
-            painter.rect_filled(plinth, 1.5, darken(stone, 14));
-            painter.rect_filled(lantern, 1.5, egui::Color32::from_rgb(248, 168, 44));
-            painter.rect_filled(
-                lantern.shrink2(egui::vec2(w * 0.09, h * 0.06)),
-                1.0,
-                egui::Color32::from_rgb(255, 244, 190),
-            );
-            painter.rect_filled(roof, 1.5, stone_hi);
-            for part in [roof, lantern, post, plinth] {
-                painter.rect_stroke(
-                    part,
-                    1.0,
-                    egui::Stroke::new(1.0_f32, stone_lo),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            return;
-        }
-        BlockId::TIMBER_BEAM => {
-            let w = rect.width();
-            let h = rect.height();
-            let wood_hi = lighten(base, 28);
-            let wood_lo = darken(base, 36);
-            // Sturdy horizontal top crossbeam + dual corner corbel brackets
-            let beam = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.04, rect.min.y + h * 0.14),
-                egui::pos2(rect.max.x - w * 0.04, rect.min.y + h * 0.48),
-            );
-            let left_br = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.08, rect.min.y + h * 0.48),
-                egui::pos2(rect.min.x + w * 0.34, rect.max.y - h * 0.14),
-            );
-            let right_br = egui::Rect::from_min_max(
-                egui::pos2(rect.max.x - w * 0.34, rect.min.y + h * 0.48),
-                egui::pos2(rect.max.x - w * 0.08, rect.max.y - h * 0.14),
-            );
-            painter.rect_filled(left_br, 1.0, darken(base, 14));
-            painter.rect_filled(right_br, 1.0, darken(base, 14));
-            painter.rect_filled(beam, 1.5, base);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    beam.min,
-                    egui::pos2(beam.max.x, beam.min.y + beam.height() * 0.34),
-                ),
-                1.0,
-                wood_hi,
-            );
-            for part in [beam, left_br, right_br] {
-                painter.rect_stroke(
-                    part,
-                    1.0,
-                    egui::Stroke::new(1.0_f32, wood_lo),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            return;
-        }
-        BlockId::STONE_SLAB => {
-            let w = rect.width();
-            let h = rect.height();
-            let slab = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.04, rect.center().y),
-                egui::pos2(rect.max.x - w * 0.04, rect.max.y - h * 0.04),
-            );
-            painter.rect_filled(slab, 2.0, base);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    slab.min,
-                    egui::pos2(slab.max.x, slab.min.y + slab.height() * 0.32),
-                ),
-                1.5,
-                lighten(base, 28),
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(slab.center().x, slab.min.y + slab.height() * 0.34),
-                    egui::pos2(slab.center().x, slab.max.y - 1.0),
-                ],
-                egui::Stroke::new(1.1_f32, darken(base, 36)),
-            );
-            painter.rect_stroke(
-                slab,
-                2.0,
-                egui::Stroke::new(1.0_f32, darken(base, 44)),
-                egui::StrokeKind::Inside,
-            );
-            return;
-        }
-        BlockId::MOSSY_PLINTH => {
-            let w = rect.width();
-            let h = rect.height();
-            let stone = egui::Color32::from_rgb(112, 120, 122);
-            let moss = egui::Color32::from_rgb(76, 134, 68);
-            let stone_lo = darken(stone, 42);
-            let lower = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.04, rect.center().y + h * 0.02),
-                egui::pos2(rect.max.x - w * 0.04, rect.max.y - h * 0.04),
-            );
-            let upper = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.16, rect.min.y + h * 0.18),
-                egui::pos2(rect.max.x - w * 0.16, rect.center().y + h * 0.04),
-            );
-            let moss_cap = egui::Rect::from_min_max(
-                upper.min,
-                egui::pos2(upper.max.x, upper.min.y + upper.height() * 0.42),
-            );
-            painter.rect_filled(lower, 1.5, darken(stone, 12));
-            painter.rect_filled(upper, 1.5, stone);
-            painter.rect_filled(moss_cap, 1.5, moss);
-            for part in [lower, upper] {
-                painter.rect_stroke(
-                    part,
-                    1.5,
-                    egui::Stroke::new(1.0_f32, stone_lo),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            return;
-        }
-        _ => {}
-    }
-
-    if block == BlockId::AMBER_LANTERN || def.light_radius > 0.0 {
-        // Sculpted 3D-inspired lantern silhouette with iron frame & glowing HDR amber core
-        let w = rect.width();
-        let h = rect.height();
-        let cx = rect.center().x;
-        let iron = egui::Color32::from_rgb(44, 48, 50);
-        let iron_hi = egui::Color32::from_rgb(76, 82, 84);
-        // Hanging ring
-        painter.circle_stroke(
-            egui::pos2(cx, rect.min.y + h * 0.12),
-            w * 0.11,
-            egui::Stroke::new(1.5_f32, iron_hi),
-        );
-        // Top cap & base
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.16, rect.min.y + h * 0.19),
-                egui::pos2(rect.max.x - w * 0.16, rect.min.y + h * 0.31),
-            ),
-            1.5,
-            iron_hi,
-        );
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(rect.min.x + w * 0.14, rect.max.y - h * 0.16),
-                egui::pos2(rect.max.x - w * 0.14, rect.max.y),
-            ),
-            1.5,
-            iron,
-        );
-        // Glowing amber glass body
-        let body = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + w * 0.20, rect.min.y + h * 0.31),
-            egui::pos2(rect.max.x - w * 0.20, rect.max.y - h * 0.16),
-        );
-        painter.rect_filled(body, 2.0, base);
-        painter.rect_filled(
-            body.shrink2(egui::vec2(w * 0.11, h * 0.09)),
-            1.5,
-            egui::Color32::from_rgb(255, 242, 184),
-        );
-        // Iron side struts
-        painter.rect_stroke(
-            body,
-            2.0,
-            egui::Stroke::new(1.5_f32, iron),
-            egui::StrokeKind::Inside,
-        );
-        return;
-    }
-
-    if block.is_water() {
-        // Translucent shimmering water cube with wave crests
-        painter.rect_filled(rect, 2.5, egui::Color32::from_rgb(30, 112, 152));
-        let top_band = egui::Rect::from_min_max(
-            rect.min,
-            egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.32),
-        );
-        painter.rect_filled(top_band, 2.0, egui::Color32::from_rgb(76, 178, 208));
-        let w = rect.width();
-        let h = rect.height();
-        let ripple_col = egui::Color32::from_rgba_unmultiplied(215, 248, 255, 190);
-        painter.line_segment(
-            [
-                egui::pos2(rect.min.x + w * 0.16, rect.min.y + h * 0.48),
-                egui::pos2(rect.min.x + w * 0.56, rect.min.y + h * 0.48),
-            ],
-            egui::Stroke::new(1.6_f32, ripple_col),
-        );
-        painter.line_segment(
-            [
-                egui::pos2(rect.min.x + w * 0.38, rect.min.y + h * 0.70),
-                egui::pos2(rect.min.x + w * 0.84, rect.min.y + h * 0.70),
-            ],
-            egui::Stroke::new(1.6_f32, ripple_col),
-        );
-        painter.rect_stroke(
-            rect,
-            2.5,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(122, 214, 232)),
-            egui::StrokeKind::Inside,
-        );
-        return;
-    }
-
-    if block == BlockId::BRANCH_CLUSTER || def.subvoxel {
-        // Sculpted sub-voxel timber branch + emerald & autumn leaves
-        let w = rect.width();
-        let h = rect.height();
-        let bark = egui::Color32::from_rgb(120, 82, 48);
-        let stem = egui::Rect::from_min_max(
-            egui::pos2(rect.center().x - w * 0.11, rect.center().y - h * 0.08),
-            egui::pos2(rect.center().x + w * 0.11, rect.max.y),
-        );
-        painter.rect_filled(stem, 1.0, bark);
-        let leaf_main = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + w * 0.10, rect.min.y + h * 0.10),
-            egui::pos2(rect.max.x - w * 0.10, rect.center().y + h * 0.14),
-        );
-        painter.rect_filled(leaf_main, 3.0, base);
-        let leaf_hi = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + w * 0.22, rect.min.y + h * 0.02),
-            egui::pos2(rect.max.x - w * 0.24, rect.min.y + h * 0.36),
-        );
-        painter.rect_filled(leaf_hi, 2.5, lighten(base, 26));
-        let autumn_dot = egui::Rect::from_min_max(
-            egui::pos2(rect.max.x - w * 0.34, rect.min.y + h * 0.28),
-            egui::pos2(rect.max.x - w * 0.14, rect.min.y + h * 0.48),
-        );
-        painter.rect_filled(autumn_dot, 1.5, egui::Color32::from_rgb(198, 138, 56));
-        return;
-    }
-
-    if def.key.contains("mushroom") {
-        let w = rect.width();
-        let h = rect.height();
-        let stalk = egui::Rect::from_min_max(
-            egui::pos2(rect.center().x - w * 0.13, rect.center().y),
-            egui::pos2(rect.center().x + w * 0.13, rect.max.y - h * 0.04),
-        );
-        painter.rect_filled(stalk, 1.5, colors::HUESO);
-        let cap = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + w * 0.12, rect.min.y + h * 0.16),
-            egui::pos2(rect.max.x - w * 0.12, rect.center().y + h * 0.08),
-        );
-        painter.rect_filled(cap, 6.0, base);
-        painter.circle_filled(
-            egui::pos2(rect.center().x - w * 0.14, rect.min.y + h * 0.34),
-            w * 0.07,
-            colors::HUESO,
-        );
-        painter.circle_filled(
-            egui::pos2(rect.center().x + w * 0.15, rect.min.y + h * 0.38),
-            w * 0.06,
-            colors::HUESO,
-        );
-        return;
-    }
-
-    if def.key.contains("bluebell") || def.key.contains("fern") || def.key.contains("tuft") {
-        let w = rect.width();
-        let h = rect.height();
-        let stem_col = egui::Color32::from_rgb(66, 136, 68);
-        for dx in [-0.20f32, 0.0, 0.20] {
-            painter.line_segment(
-                [
-                    egui::pos2(rect.center().x, rect.max.y - h * 0.06),
-                    egui::pos2(rect.center().x + w * dx * 1.4, rect.min.y + h * 0.22),
-                ],
-                egui::Stroke::new(2.2_f32, stem_col),
-            );
-        }
-        if def.key.contains("bluebell") {
-            painter.circle_filled(
-                egui::pos2(rect.center().x + w * 0.18, rect.min.y + h * 0.26),
-                w * 0.13,
-                base,
-            );
-            painter.circle_filled(
-                egui::pos2(rect.center().x - w * 0.18, rect.min.y + h * 0.34),
-                w * 0.11,
-                lighten(base, 24),
-            );
-        }
-        return;
-    }
-
-    // Standard full voxel block with crafted face detail
-    match block {
-        BlockId::GRASS => {
-            let dirt = egui::Color32::from_rgb(112, 78, 52);
-            painter.rect_filled(rect, 2.0, dirt);
-            let turf = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.38),
-            );
-            painter.rect_filled(turf, 2.0, base);
-            let hi = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.16),
-            );
-            painter.rect_filled(hi, 1.5, lighten(base, 26));
-        }
-        BlockId::FOREST_PATH => {
-            let dirt = egui::Color32::from_rgb(104, 72, 48);
-            painter.rect_filled(rect, 2.0, dirt);
-            let cap = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.42),
-            );
-            painter.rect_filled(cap, 2.0, base);
-            let fleck = egui::Rect::from_min_size(
-                rect.min + egui::vec2(rect.width() * 0.22, rect.height() * 0.12),
-                egui::vec2(rect.width() * 0.18, rect.height() * 0.14),
-            );
-            painter.rect_filled(fleck, 1.0, egui::Color32::from_rgb(208, 152, 66));
-        }
-        BlockId::WOOD => {
-            painter.rect_filled(rect, 2.0, base);
-            let top = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.24),
-            );
-            painter.rect_filled(top, 1.5, lighten(base, 36));
-            let grain = darken(base, 28);
-            for frac in [0.28f32, 0.56, 0.78] {
-                let x = rect.min.x + rect.width() * frac;
-                painter.line_segment(
-                    [
-                        egui::pos2(x, rect.min.y + rect.height() * 0.26),
-                        egui::pos2(x, rect.max.y - 2.0),
-                    ],
-                    egui::Stroke::new(1.2_f32, grain),
-                );
-            }
-        }
-        BlockId::MOSSY_STONE => {
-            let stone = egui::Color32::from_rgb(112, 120, 124);
-            painter.rect_filled(rect, 2.0, stone);
-            let moss = egui::Color32::from_rgb(76, 130, 68);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    rect.min,
-                    egui::pos2(rect.min.x + rect.width() * 0.65, rect.min.y + rect.height() * 0.34),
-                ),
-                1.5,
-                moss,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.min.x + rect.width() * 0.45, rect.max.y - rect.height() * 0.36),
-                    rect.max,
-                ),
-                1.5,
-                darken(moss, 14),
-            );
-        }
-        _ => {
-            painter.rect_filled(rect, 2.0, base);
-            let top = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.max.x, rect.min.y + rect.height() * 0.24),
-            );
-            painter.rect_filled(top, 1.5, lighten(base, 24));
-            let bot = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x, rect.max.y - rect.height() * 0.20),
-                rect.max,
-            );
-            painter.rect_filled(bot, 1.0, darken(base, 22));
-        }
-    }
-
-    painter.rect_stroke(
-        rect,
-        2.0,
-        egui::Stroke::new(1.0_f32, darken(base, 44)),
-        egui::StrokeKind::Inside,
-    );
+/// Delegates directly to `BlockIconCache` so all hotbar & inventory surfaces draw crisp
+/// `64x64` 3D isometric PBR pixel-art block thumbnails.
+#[allow(dead_code)]
+#[inline]
+pub fn draw_block_icon(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    block: BlockId,
+    icon_cache: &mut BlockIconCache,
+) {
+    icon_cache.paint_icon(ui, rect, block, egui::Color32::WHITE);
 }
 
-/// Renders the full Tessera v2 Inventory modal (`E` / `I`).
+/// Renders Tessera's minimalist smoked-obsidian 9-column Inventory (`E` / `I`):
+/// - Clean 4-tab filter bar + compact `144 px` `Filter...` input
+/// - 9-column icon-only grid (`48×48` slots, `38×38` real 3D isometric `BlockIconCache` icons)
+/// - Single centered item name line
+/// - `1 px` hairline + 1:1 aligned 9-slot hotbar row
+///
 /// Only called during `ScreenState::Playing` when `inventory.open` is true.
 pub fn draw_inventory_overlay(
     ctx: &egui::Context,
     inventory: &mut InventoryState,
     selected_slot: usize,
+    icon_cache: &mut BlockIconCache,
 ) -> Vec<InventoryAction> {
     let mut actions = Vec::new();
     let active_slot = selected_slot.min(HOTBAR_SIZE - 1);
+    let screen = ctx.screen_rect();
 
-    // Subtle Basalto backdrop scrim
+    // Soft subtle vignette over the live world
     let bg_painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
-        egui::Id::new("inventory_scrim"),
+        egui::Id::new("inventory_vignette_backdrop"),
     ));
-    bg_painter.rect_filled(
-        ctx.screen_rect(),
-        0.0,
-        egui::Color32::from_rgba_unmultiplied(
-            colors::BASALTO_DEEP.r(),
-            colors::BASALTO_DEEP.g(),
-            colors::BASALTO_DEEP.b(),
-            174,
-        ),
-    );
+    ui_theme::paint_radial_vignette(&bg_painter, screen, 118);
 
-    // Detect digit keys 1..=9 for instant hover-assign (only when search field is NOT focused!)
+    // Digit keys 1..=9 for instant hover-assign (only when search field is NOT focused)
     let pressed_hotbar_digit: Option<usize> = if !inventory.search_focused {
         ctx.input(|i| {
             let keys = [
@@ -710,345 +282,241 @@ pub fn draw_inventory_overlay(
         None
     };
 
+    let pointer_released = ctx.input(|i| i.pointer.any_released());
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+
     let filtered = inventory.filtered_items();
+    let active_block = inventory.selected_block(active_slot);
+    let mut hovered_block: Option<BlockId> = None;
+
+    // 9 columns * 48px + 8 gaps * 6px = 480px inner width (+ 18px*2 padding = 516px total)
+    const COLS: usize = HOTBAR_SIZE;
+    const SLOT_SIZE: f32 = 48.0;
+    const SLOT_GAP: f32 = 6.0;
+    const ICON_SIZE_PX: f32 = 38.0;
+    const INNER_W: f32 = (COLS as f32) * SLOT_SIZE + ((COLS - 1) as f32) * SLOT_GAP;
 
     egui::Area::new(egui::Id::new("tessera_inventory_modal"))
         .order(egui::Order::Foreground)
         .movable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            let modal_w = (ctx.screen_rect().width() - 80.0).clamp(560.0, 740.0);
-            egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(
-                    colors::BASALTO.r(),
-                    colors::BASALTO.g(),
-                    colors::BASALTO.b(),
-                    248,
-                ))
-                .stroke(egui::Stroke::new(1.5_f32, colors::PIZARRA_LIGHT))
-                .corner_radius(6.0)
-                .inner_margin(18.0)
+            let modal_bg_slot = ui.painter().add(egui::Shape::Noop);
+
+            let modal_resp = egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(18, 16))
                 .show(ui, |ui| {
-                    ui.set_width(modal_w);
+                    ui.vertical(|ui| {
+                        ui.set_width(INNER_W);
+                        ui.set_max_width(INNER_W);
+                        ui.spacing_mut().item_spacing.y = 10.0;
 
-                    // 1. Header Row
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new("INVENTORY")
-                                    .size(20.0)
-                                    .strong()
-                                    .color(colors::HUESO),
-                            );
-                            ui.label(
-                                egui::RichText::new(
-                                    "CLICK ITEM TO EQUIP  ·  HOVER + PRESS 1–9 TO ASSIGN SLOT",
-                                )
-                                .size(10.5)
-                                .monospace()
-                                .color(colors::BRONCE),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let close_btn = egui::Button::new(
-                                egui::RichText::new("✕  Close [E / ESC]")
-                                    .size(12.0)
-                                    .monospace()
-                                    .color(colors::HUESO),
-                            )
-                            .fill(colors::PIZARRA)
-                            .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
-                            .corner_radius(4.0);
-                            if ui.add(close_btn).clicked() {
-                                actions.push(InventoryAction::Close);
-                            }
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // 2. Category Tabs & Live Search Input
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                        for &cat in InventoryCategory::ALL {
-                            let active = inventory.category == cat;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(cat.label())
-                                    .size(12.0)
-                                    .strong()
-                                    .color(if active { colors::BASALTO } else { colors::HUESO }),
-                            )
-                            .fill(if active { colors::PATINA } else { colors::PIZARRA })
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                if active {
-                                    colors::PATINA
-                                } else {
-                                    colors::PIZARRA_LIGHT
-                                },
-                            ))
-                            .corner_radius(4.0);
-                            if ui.add(btn).clicked() {
-                                inventory.category = cat;
-                            }
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    egui::Frame::NONE
-                        .fill(colors::BASALTO_DEEP)
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            if inventory.search_focused {
-                                colors::PATINA
-                            } else {
-                                colors::PIZARRA_LIGHT
-                            },
-                        ))
-                        .corner_radius(4.0)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("SEARCH")
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(colors::BRONCE),
-                                );
-                                ui.add_space(6.0);
-                                let edit = egui::TextEdit::singleline(&mut inventory.search)
-                                    .desired_width(modal_w - 140.0)
-                                    .font(egui::TextStyle::Monospace)
-                                    .text_color(colors::HUESO)
-                                    .frame(false)
-                                    .hint_text("Filter blocks, flora, lanterns, sculpted architecture...");
-                                let resp = ui.add(edit);
-                                inventory.search_focused = resp.has_focus();
-                                if !inventory.search.is_empty() {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("✕")
-                                                    .size(11.5)
-                                                    .color(colors::HUESO_MUTED),
-                                            )
-                                            .fill(colors::PIZARRA)
-                                            .corner_radius(3.0),
-                                        )
-                                        .clicked()
-                                    {
-                                        inventory.search.clear();
-                                    }
+                        // ----------------------------------------------------
+                        // 1. CLEAN TOP BAR: 4 Minimal Filter Tabs + 144px Search
+                        // ----------------------------------------------------
+                        ui.horizontal(|ui| {
+                            ui.set_width(INNER_W);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for &cat in InventoryCategory::ALL {
+                                let active = inventory.category == cat;
+                                if minimal_filter_tab(ui, cat.label(), active).clicked() {
+                                    inventory.category = cat;
                                 }
-                            });
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    const SEARCH_W: f32 = 144.0;
+                                    let search_bg_slot = ui.painter().add(egui::Shape::Noop);
+                                    let search_resp = egui::Frame::NONE
+                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.set_width(SEARCH_W - 16.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                let (mag_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(11.0, 12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                paint_search_icon(
+                                                    ui.painter(),
+                                                    mag_rect.center(),
+                                                    if inventory.search_focused {
+                                                        ui_theme::PATINA
+                                                    } else {
+                                                        ui_theme::HUESO_DIM
+                                                    },
+                                                );
+                                                let has_text = !inventory.search.is_empty();
+                                                let edit_w = if has_text { 92.0 } else { 108.0 };
+                                                let edit = egui::TextEdit::singleline(
+                                                    &mut inventory.search,
+                                                )
+                                                .desired_width(edit_w)
+                                                .font(ui_theme::font_regular(12.0))
+                                                .text_color(ui_theme::HUESO)
+                                                .frame(false)
+                                                .hint_text("Filter...");
+                                                let resp = ui.add(edit);
+                                                inventory.search_focused = resp.has_focus();
+
+                                                if has_text {
+                                                    let (clr_rect, clr_resp) =
+                                                        ui.allocate_exact_size(
+                                                            egui::vec2(12.0, 12.0),
+                                                            egui::Sense::click(),
+                                                        );
+                                                    if clr_resp.hovered() {
+                                                        ui.ctx().set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    }
+                                                    paint_clear_x(
+                                                        ui.painter(),
+                                                        clr_rect.center(),
+                                                        if clr_resp.hovered() {
+                                                            ui_theme::HUESO
+                                                        } else {
+                                                            ui_theme::HUESO_DIM
+                                                        },
+                                                    );
+                                                    if clr_resp.clicked() {
+                                                        inventory.search.clear();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    let srect = search_resp.response.rect;
+                                    let sborder = if inventory.search_focused {
+                                        ui_theme::with_alpha(ui_theme::PATINA, 165)
+                                    } else {
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                    };
+                                    ui.painter().set(
+                                        search_bg_slot,
+                                        egui::Shape::Vec(vec![
+                                            egui::Shape::rect_filled(
+                                                srect,
+                                                egui::CornerRadius::same(6),
+                                                ui_theme::with_alpha(ui_theme::BASALTO_DEEP, 210),
+                                            ),
+                                            egui::Shape::rect_stroke(
+                                                srect,
+                                                egui::CornerRadius::same(6),
+                                                egui::Stroke::new(1.0_f32, sborder),
+                                                egui::StrokeKind::Inside,
+                                            ),
+                                        ]),
+                                    );
+                                },
+                            );
                         });
 
-                    ui.add_space(12.0);
+                        // ----------------------------------------------------
+                        // 2. 9-COLUMN ICON-ONLY GRID (aligned 1:1 with hotbar)
+                        // ----------------------------------------------------
+                        let grid_min_h = SLOT_SIZE * 2.0 + SLOT_GAP;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(INNER_W, grid_min_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(INNER_W);
+                                ui.set_min_height(grid_min_h);
+                                ui.spacing_mut().item_spacing.y = SLOT_GAP;
 
-                    // 3. Item Catalog Grid
-                    let grid_h = 274.0;
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(
-                            colors::BASALTO_DEEP.r(),
-                            colors::BASALTO_DEEP.g(),
-                            colors::BASALTO_DEEP.b(),
-                            220,
-                        ))
-                        .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA))
-                        .corner_radius(4.0)
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.set_min_height(grid_h);
-                            if filtered.is_empty() {
-                                ui.vertical_centered(|ui| {
-                                    ui.add_space(86.0);
-                                    ui.label(
-                                        egui::RichText::new("No blocks match your current filter.")
-                                            .size(13.5)
-                                            .color(colors::HUESO_MUTED),
-                                    );
-                                    ui.add_space(8.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Reset Filter")
-                                                    .color(colors::BASALTO)
-                                                    .strong(),
-                                            )
-                                            .fill(colors::PATINA)
-                                            .corner_radius(4.0),
-                                        )
-                                        .clicked()
-                                    {
-                                        inventory.category = InventoryCategory::All;
-                                        inventory.search.clear();
-                                    }
-                                });
-                            } else {
-                                let cols = ((modal_w - 40.0) / 132.0).floor().max(4.0) as usize;
-                                let card_w = ((modal_w - 28.0) - (cols as f32 - 1.0) * 8.0)
-                                    / cols as f32;
-                                let card_h = 104.0;
+                                if filtered.is_empty() {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(38.0);
+                                        ui.label(
+                                            egui::RichText::new("No matching blocks")
+                                                .font(ui_theme::font_regular(12.5))
+                                                .color(ui_theme::HUESO_DIM),
+                                        );
+                                    });
+                                } else {
+                                    for row in filtered.chunks(COLS) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = SLOT_GAP;
+                                            for &block in row {
+                                                let available = inventory.can_equip(block);
+                                                let count = inventory.count_for(block);
+                                                let is_active =
+                                                    inventory.hotbar[active_slot] == block;
 
-                                egui::ScrollArea::vertical()
-                                    .max_height(grid_h)
-                                    .show(ui, |ui| {
-                                        for row in filtered.chunks(cols) {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                for &block in row {
-                                                    let equipped_slot = inventory
-                                                        .hotbar
-                                                        .iter()
-                                                        .position(|&b| b == block);
-                                                    let is_active_block =
-                                                        inventory.hotbar[active_slot] == block;
-                                                    let (rect, resp) = ui.allocate_exact_size(
-                                                        egui::vec2(card_w, card_h),
-                                                        egui::Sense::click(),
-                                                    );
-                                                    let hovered = resp.hovered();
-                                                    let p = ui.painter();
-
-                                                    let fill = if hovered {
-                                                        colors::PIZARRA_LIGHT
-                                                    } else if is_active_block {
-                                                        colors::PIZARRA
-                                                    } else {
-                                                        colors::BASALTO
-                                                    };
-                                                    let stroke_col = if hovered || is_active_block {
-                                                        colors::PATINA
-                                                    } else {
-                                                        colors::PIZARRA
-                                                    };
-                                                    p.rect_filled(rect, 4.0, fill);
-                                                    p.rect_stroke(
-                                                        rect,
-                                                        4.0,
-                                                        egui::Stroke::new(
-                                                            if hovered || is_active_block {
-                                                                1.5_f32
-                                                            } else {
-                                                                1.0_f32
-                                                            },
-                                                            stroke_col,
-                                                        ),
-                                                        egui::StrokeKind::Inside,
-                                                    );
-
-                                                    // Top-left hotbar badge if already equipped
-                                                    if let Some(slot_idx) = equipped_slot {
-                                                        let badge = egui::Rect::from_min_size(
-                                                            rect.min + egui::vec2(6.0, 5.0),
-                                                            egui::vec2(22.0, 15.0),
-                                                        );
-                                                        p.rect_filled(badge, 2.5, colors::PATINA);
-                                                        p.text(
-                                                            badge.center(),
-                                                            egui::Align2::CENTER_CENTER,
-                                                            format!("#{}", slot_idx + 1),
-                                                            egui::FontId::monospace(9.5),
-                                                            colors::BASALTO,
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    egui::vec2(SLOT_SIZE, SLOT_SIZE),
+                                                    egui::Sense::click_and_drag(),
+                                                );
+                                                let hovered = resp.hovered();
+                                                if hovered {
+                                                    hovered_block = Some(block);
+                                                    if available {
+                                                        ui.ctx().set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
                                                         );
                                                     }
+                                                }
 
-                                                    // Top-right special property tag
-                                                    let def = block.def();
-                                                    let badge_tag = if def.light_radius > 0.0 {
-                                                        Some("LIGHT")
-                                                    } else if block.is_composite() {
-                                                        Some("SCULPT")
-                                                    } else if def.subvoxel {
-                                                        Some("SUB")
-                                                    } else {
-                                                        None
-                                                    };
-                                                    if let Some(tag) = badge_tag {
-                                                        p.text(
-                                                            egui::pos2(
-                                                                rect.max.x - 6.0,
-                                                                rect.min.y + 6.0,
-                                                            ),
-                                                            egui::Align2::RIGHT_TOP,
-                                                            tag,
-                                                            egui::FontId::monospace(9.0),
-                                                            colors::BRONCE,
-                                                        );
+                                                let p = ui.painter();
+                                                let fill = if hovered && available {
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 18,
+                                                    )
+                                                } else if is_active {
+                                                    ui_theme::with_alpha(ui_theme::PIZARRA, 210)
+                                                } else {
+                                                    ui_theme::with_alpha(
+                                                        ui_theme::BASALTO_DEEP,
+                                                        186,
+                                                    )
+                                                };
+                                                let border = if is_active {
+                                                    ui_theme::with_alpha(ui_theme::PATINA, 200)
+                                                } else if hovered && available {
+                                                    ui_theme::with_alpha(ui_theme::HUESO, 120)
+                                                } else {
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 16,
+                                                    )
+                                                };
+
+                                                p.rect_filled(
+                                                    rect,
+                                                    egui::CornerRadius::same(5),
+                                                    fill,
+                                                );
+                                                p.rect_stroke(
+                                                    rect,
+                                                    egui::CornerRadius::same(5),
+                                                    egui::Stroke::new(
+                                                        if is_active { 1.25_f32 } else { 1.0_f32 },
+                                                        border,
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+
+                                                let tint = if available {
+                                                    egui::Color32::WHITE
+                                                } else {
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 90,
+                                                    )
+                                                };
+                                                let icon_rect = egui::Rect::from_center_size(
+                                                    rect.center(),
+                                                    egui::vec2(ICON_SIZE_PX, ICON_SIZE_PX),
+                                                );
+                                                icon_cache.paint_icon(ui, icon_rect, block, tint);
+
+                                                if inventory.is_story_mode && count > 0 {
+                                                    paint_stack_count(p, rect, count);
+                                                }
+
+                                                if available {
+                                                    if resp.drag_started() {
+                                                        inventory.dragging_block = Some(block);
                                                     }
-
-                                                    // Block visual icon
-                                                    let icon_rect = egui::Rect::from_center_size(
-                                                        egui::pos2(
-                                                            rect.center().x,
-                                                            rect.min.y + 42.0,
-                                                        ),
-                                                        egui::vec2(38.0, 38.0),
-                                                    );
-                                                    draw_block_icon(p, icon_rect, block);
-
-                                                    // Item display name & category subtitle
-                                                    p.text(
-                                                        egui::pos2(
-                                                            rect.center().x,
-                                                            rect.max.y - 24.0,
-                                                        ),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        short_label(def.display_name, 16),
-                                                        egui::FontId::proportional(11.5),
-                                                        colors::HUESO,
-                                                    );
-                                                    p.text(
-                                                        egui::pos2(
-                                                            rect.center().x,
-                                                            rect.max.y - 10.0,
-                                                        ),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        block_category(block).label(),
-                                                        egui::FontId::monospace(9.5),
-                                                        colors::HUESO_MUTED,
-                                                    );
-
-                                                    // Rich hover tooltip
-                                                    resp.clone().on_hover_ui(|ui| {
-                                                        ui.set_max_width(250.0);
-                                                        ui.label(
-                                                            egui::RichText::new(def.display_name)
-                                                                .size(13.5)
-                                                                .strong()
-                                                                .color(colors::HUESO),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{}  ·  {}",
-                                                                def.key,
-                                                                block_category(block).label()
-                                                            ))
-                                                            .size(10.5)
-                                                            .monospace()
-                                                            .color(colors::BRONCE),
-                                                        );
-                                                        ui.add_space(3.0);
-                                                        ui.label(
-                                                            egui::RichText::new(block_description(
-                                                                block,
-                                                            ))
-                                                            .size(11.5)
-                                                            .color(colors::HUESO_MUTED),
-                                                        );
-                                                        ui.add_space(4.0);
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "Click → Equip to Slot {}  |  Keys 1–9 → Direct Assign",
-                                                                active_slot + 1
-                                                            ))
-                                                            .size(10.5)
-                                                            .monospace()
-                                                            .color(colors::PATINA),
-                                                        );
-                                                    });
-
-                                                    // Click equips into active hotbar slot
                                                     if resp.clicked() {
                                                         inventory.assign_slot(active_slot, block);
                                                         actions.push(InventoryAction::Equipped {
@@ -1070,124 +538,323 @@ pub fn draw_inventory_overlay(
                                                         }
                                                     }
                                                 }
-                                            });
-                                            ui.add_space(8.0);
-                                        }
-                                    });
-                            }
-                        });
-
-                    ui.add_space(12.0);
-
-                    // 4. Interactive 9-Slot Hotbar Assignment Dock
-                    let active_block = inventory.selected_block(active_slot);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("HOTBAR SLOTS (1–9)")
-                                .size(11.0)
-                                .monospace()
-                                .strong()
-                                .color(colors::BRONCE),
+                                            }
+                                        });
+                                    }
+                                }
+                            },
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Active Slot #{}: {}",
-                                    active_slot + 1,
-                                    active_block.def().display_name
-                                ))
-                                .size(11.5)
-                                .monospace()
-                                .color(colors::PATINA),
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
 
-                    ui.horizontal(|ui| {
-                        let slot_gap = 6.0;
-                        let slot_size = ((modal_w - slot_gap * (HOTBAR_SIZE as f32 - 1.0))
-                            / HOTBAR_SIZE as f32)
-                            .clamp(46.0, 62.0);
-                        ui.spacing_mut().item_spacing.x = slot_gap;
-                        for i in 0..HOTBAR_SIZE {
-                            let block = inventory.hotbar[i];
-                            let is_sel = i == active_slot;
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(slot_size, slot_size),
-                                egui::Sense::click(),
-                            );
-                            let p = ui.painter();
-                            p.rect_filled(
-                                rect,
-                                4.0,
-                                if is_sel {
-                                    colors::PIZARRA
-                                } else if resp.hovered() {
-                                    colors::PIZARRA_LIGHT
+                        // ----------------------------------------------------
+                        // 3. MINIMAL 1-LINE CENTERED ITEM NAME (zero pills/lore)
+                        // ----------------------------------------------------
+                        let mut hotbar_hovered: Option<BlockId> = None;
+
+                        // Reserve single-line label slot; filled after hotbar hover check too?
+                        // Draw right below grid using grid hover or active slot!
+                        let label_slot = ui.painter().add(egui::Shape::Noop);
+                        let (name_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(INNER_W, 18.0),
+                            egui::Sense::hover(),
+                        );
+
+                        // ----------------------------------------------------
+                        // 4. 1px HAIRLINE + ALIGNED 9-SLOT HOTBAR ROW
+                        // ----------------------------------------------------
+                        let (rule_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(INNER_W, 1.0), egui::Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(rule_rect.min.x, rule_rect.center().y),
+                                egui::pos2(rule_rect.max.x, rule_rect.center().y),
+                            ],
+                            egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgba_unmultiplied(241, 233, 214, 22),
+                            ),
+                        );
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = SLOT_GAP;
+                            for i in 0..HOTBAR_SIZE {
+                                let block = inventory.hotbar[i];
+                                let is_empty = block.is_air();
+                                let is_sel = i == active_slot;
+                                let available = !is_empty && inventory.can_equip(block);
+                                let count = if is_empty { 0 } else { inventory.count_for(block) };
+
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(SLOT_SIZE, SLOT_SIZE),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let drop_hover = inventory.dragging_block.is_some()
+                                    && pointer_pos.is_some_and(|pt| rect.contains(pt));
+                                if hovered {
+                                    if !is_empty {
+                                        hotbar_hovered = Some(block);
+                                    }
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+
+                                let p = ui.painter();
+                                let fill = if drop_hover {
+                                    ui_theme::with_alpha(ui_theme::PATINA, 40)
+                                } else if is_sel {
+                                    ui_theme::with_alpha(ui_theme::PIZARRA, 225)
+                                } else if hovered {
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16)
                                 } else {
-                                    colors::BASALTO_DEEP
-                                },
-                            );
-                            p.rect_stroke(
-                                rect,
-                                4.0,
-                                egui::Stroke::new(
-                                    if is_sel { 2.0_f32 } else { 1.0_f32 },
-                                    if is_sel {
-                                        colors::PATINA
-                                    } else if resp.hovered() {
-                                        colors::BRONCE
+                                    ui_theme::with_alpha(ui_theme::BASALTO_DEEP, 200)
+                                };
+                                let border = if is_sel || drop_hover {
+                                    ui_theme::PATINA
+                                } else if hovered {
+                                    ui_theme::with_alpha(ui_theme::HUESO, 120)
+                                } else {
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                                };
+
+                                p.rect_filled(rect, egui::CornerRadius::same(5), fill);
+                                p.rect_stroke(
+                                    rect,
+                                    egui::CornerRadius::same(5),
+                                    egui::Stroke::new(
+                                        if is_sel || drop_hover { 1.4_f32 } else { 1.0_f32 },
+                                        border,
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                if !is_empty {
+                                    let tint = if available {
+                                        egui::Color32::WHITE
                                     } else {
-                                        colors::PIZARRA_LIGHT
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 90)
+                                    };
+                                    let icon_rect = egui::Rect::from_center_size(
+                                        rect.center() + egui::vec2(0.0, 1.0),
+                                        egui::vec2(ICON_SIZE_PX, ICON_SIZE_PX),
+                                    );
+                                    icon_cache.paint_icon(ui, icon_rect, block, tint);
+                                }
+
+                                // Crisp tiny dim corner digit (1..9)
+                                p.text(
+                                    rect.left_top() + egui::vec2(4.0, 2.5),
+                                    egui::Align2::LEFT_TOP,
+                                    format!("{}", i + 1),
+                                    ui_theme::font_mono(9.0),
+                                    if is_sel {
+                                        ui_theme::PATINA
+                                    } else {
+                                        ui_theme::with_alpha(ui_theme::HUESO_DIM, 155)
                                     },
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
+                                );
 
-                            let icon_rect = rect.shrink(11.0);
-                            draw_block_icon(p, icon_rect, block);
+                                if inventory.is_story_mode && !is_empty && count > 0 {
+                                    paint_stack_count(p, rect, count);
+                                }
 
-                            p.text(
-                                rect.left_top() + egui::vec2(5.0, 3.0),
-                                egui::Align2::LEFT_TOP,
-                                format!("{}", i + 1),
-                                egui::FontId::monospace(10.0),
-                                if is_sel {
-                                    colors::PATINA
-                                } else {
-                                    colors::HUESO_MUTED
-                                },
-                            );
-
-                            let tooltip_name = block.def().display_name;
-                            if resp
-                                .on_hover_text(format!(
-                                    "Slot {}: {} (click to target slot)",
-                                    i + 1,
-                                    tooltip_name
-                                ))
-                                .clicked()
-                            {
-                                actions.push(InventoryAction::SelectSlot(i));
+                                if drop_hover && pointer_released {
+                                    if let Some(drag_blk) = inventory.dragging_block.take() {
+                                        if inventory.can_equip(drag_blk) {
+                                            inventory.assign_slot(i, drag_blk);
+                                            actions.push(InventoryAction::Equipped {
+                                                slot: i,
+                                                block: drag_blk,
+                                            });
+                                        }
+                                    }
+                                } else if resp.secondary_clicked() {
+                                    inventory.assign_slot(i, BlockId::AIR);
+                                    actions.push(InventoryAction::Equipped {
+                                        slot: i,
+                                        block: BlockId::AIR,
+                                    });
+                                } else if resp.clicked() {
+                                    actions.push(InventoryAction::SelectSlot(i));
+                                }
                             }
+                        });
+
+                        // Paint minimal centered 1-line block name into the reserved slot (omit for AIR)
+                        let display_block = hovered_block.or(hotbar_hovered).unwrap_or(active_block);
+                        if !display_block.is_air() {
+                            let name_galley = ui.painter().layout_no_wrap(
+                                display_block.def().display_name.to_string(),
+                                ui_theme::font_regular(13.0),
+                                ui_theme::HUESO,
+                            );
+                            let gpos = egui::pos2(
+                                name_rect.center().x - name_galley.size().x * 0.5,
+                                name_rect.center().y - name_galley.size().y * 0.5,
+                            );
+                            ui.painter().set(
+                                label_slot,
+                                egui::Shape::galley(gpos, name_galley, ui_theme::HUESO),
+                            );
                         }
                     });
                 });
+
+            // Paint understated smoked-obsidian 6px rounded panel behind contents (zero sci-fi slop!)
+            let mrect = modal_resp.response.rect;
+            let radius = egui::CornerRadius::same(6);
+            let mut mshapes = Vec::with_capacity(5);
+            for &(expand, alpha) in &[(8.0_f32, 16_u8), (3.0_f32, 36_u8)] {
+                mshapes.push(egui::Shape::rect_filled(
+                    mrect.expand(expand).translate(egui::vec2(0.0, expand * 0.35)),
+                    egui::CornerRadius::same((6.0 + expand * 0.4).round() as u8),
+                    ui_theme::with_alpha(ui_theme::BASALTO_DEEP, alpha),
+                ));
+            }
+            mshapes.push(egui::Shape::rect_filled(
+                mrect,
+                radius,
+                ui_theme::with_alpha(ui_theme::BASALTO, 236),
+            ));
+            mshapes.push(egui::Shape::line_segment(
+                [
+                    egui::pos2(mrect.min.x + 6.0, mrect.min.y + 1.0),
+                    egui::pos2(mrect.max.x - 6.0, mrect.min.y + 1.0),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+            ));
+            mshapes.push(egui::Shape::rect_stroke(
+                mrect,
+                radius,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                egui::StrokeKind::Inside,
+            ));
+            ui.painter().set(modal_bg_slot, egui::Shape::Vec(mshapes));
+
+            // Floating 3D block icon while dragging from catalog -> hotbar
+            if let Some(drag_blk) = inventory.dragging_block {
+                if pointer_released {
+                    inventory.dragging_block = None;
+                } else if let Some(pos) = pointer_pos {
+                    let ghost = egui::Rect::from_center_size(pos, egui::vec2(44.0, 44.0));
+                    let top_painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::new("inventory_drag_ghost"),
+                    ));
+                    let tex_id = icon_cache.icon_for(ctx, drag_blk);
+                    top_painter.image(
+                        tex_id,
+                        ghost,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                    );
+                }
+            }
         });
 
     actions
 }
 
-fn short_label(name: &str, max_chars: usize) -> String {
-    let count = name.chars().count();
-    if count <= max_chars {
-        name.to_string()
+/// Understated 6px-rounded minimalist filter tab pill (transparent at rest, soft smoked slate active).
+fn minimal_filter_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let font = if active {
+        ui_theme::font_semibold(12.0)
     } else {
-        let mut s: String = name.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('…');
-        s
+        ui_theme::font_regular(12.0)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), ui_theme::HUESO);
+    let desired = egui::vec2((galley.size().x + 18.0).max(42.0), 26.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if active {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+        } else if resp.hovered() {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 9)
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        if fill != egui::Color32::TRANSPARENT {
+            p.rect_filled(rect, egui::CornerRadius::same(6), fill);
+        }
+        if active {
+            p.rect_stroke(
+                rect,
+                egui::CornerRadius::same(6),
+                egui::Stroke::new(1.0_f32, ui_theme::with_alpha(ui_theme::PATINA, 120)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let col = if active {
+            ui_theme::HUESO
+        } else if resp.hovered() {
+            ui_theme::lerp_color(ui_theme::HUESO_DIM, ui_theme::HUESO, 0.7)
+        } else {
+            ui_theme::HUESO_DIM
+        };
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font,
+            col,
+        );
+    }
+
+    resp
+}
+
+/// Crisp tiny bottom-right stack count with 1px dark drop shadow for Story Mode survival stacks.
+fn paint_stack_count(painter: &egui::Painter, slot_rect: egui::Rect, count: u32) {
+    let text = if count > 999 {
+        "999+".to_string()
+    } else {
+        count.to_string()
+    };
+    let pos = slot_rect.right_bottom() - egui::vec2(3.5, 2.5);
+    let font = ui_theme::font_mono(9.5);
+    painter.text(
+        pos + egui::vec2(1.0, 1.0),
+        egui::Align2::RIGHT_BOTTOM,
+        &text,
+        font.clone(),
+        egui::Color32::from_rgba_unmultiplied(8, 12, 14, 215),
+    );
+    painter.text(
+        pos,
+        egui::Align2::RIGHT_BOTTOM,
+        &text,
+        font,
+        ui_theme::HUESO,
+    );
+}
+
+/// Pure-vector magnifying glass glyph (strict glyph hygiene — zero tofu risk).
+fn paint_search_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let lens = center + egui::vec2(-1.2, -1.2);
+    painter.circle_stroke(lens, 3.4, egui::Stroke::new(1.2_f32, color));
+    painter.line_segment(
+        [lens + egui::vec2(2.4, 2.4), lens + egui::vec2(5.0, 5.0)],
+        egui::Stroke::new(1.3_f32, color),
+    );
+}
+
+/// Pure-vector clear `x` glyph (strict glyph hygiene — zero tofu risk).
+fn paint_clear_x(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let r = 3.0_f32;
+    let stroke = egui::Stroke::new(1.3_f32, color);
+    painter.line_segment(
+        [center + egui::vec2(-r, -r), center + egui::vec2(r, r)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + egui::vec2(r, -r), center + egui::vec2(-r, r)],
+        stroke,
+    );
 }
 
 #[cfg(test)]
@@ -1205,29 +872,42 @@ mod tests {
     }
 
     #[test]
-    fn catalog_filtering_and_search_work() {
+    fn catalog_filtering_search_and_story_mode_counts_work() {
         let mut inv = InventoryState::default();
         assert_eq!(inventory_catalog().len(), 18);
         assert!(inventory_catalog().iter().all(|b| !b.is_micro_voxel()));
         assert_eq!(inv.filtered_items().len(), inventory_catalog().len());
 
-        inv.category = InventoryCategory::Lighting;
-        let lights = inv.filtered_items();
-        assert!(lights.contains(&BlockId::AMBER_LANTERN));
-        assert!(lights.contains(&BlockId::LANTERN_POST));
-        assert!(!lights.contains(&BlockId::GRASS));
+        // Every catalog block belongs to at least one specific category tab
+        for &b in inventory_catalog() {
+            assert!(
+                [
+                    InventoryCategory::Terrain,
+                    InventoryCategory::Masonry,
+                    InventoryCategory::Nature,
+                ]
+                .iter()
+                .any(|&cat| block_matches_category(b, cat)),
+                "Block {:?} matched no specific category tab",
+                b
+            );
+        }
 
-        inv.category = InventoryCategory::Sculpted;
-        let sculpted = inv.filtered_items();
-        for c in [
+        inv.category = InventoryCategory::Masonry;
+        let masonry = inv.filtered_items();
+        for b in [
+            BlockId::STONE,
+            BlockId::MOSSY_STONE,
+            BlockId::WOOD,
             BlockId::CARVED_PILLAR,
             BlockId::LANTERN_POST,
             BlockId::TIMBER_BEAM,
             BlockId::STONE_SLAB,
             BlockId::MOSSY_PLINTH,
         ] {
-            assert!(sculpted.contains(&c));
+            assert!(masonry.contains(&b));
         }
+        assert!(!masonry.contains(&BlockId::GRASS));
 
         inv.category = InventoryCategory::Nature;
         let nature = inv.filtered_items();
@@ -1237,6 +917,8 @@ mod tests {
             BlockId::BLUEBELL,
             BlockId::MUSHROOM,
             BlockId::BRANCH_CLUSTER,
+            BlockId::AMBER_LANTERN,
+            BlockId::LANTERN_POST,
         ] {
             assert!(nature.contains(&f));
         }
@@ -1250,5 +932,76 @@ mod tests {
         inv.search.clear();
         inv.assign_slot(7, BlockId::AMBER_LANTERN);
         assert_eq!(inv.selected_block(7), BlockId::AMBER_LANTERN);
+
+        // Story Mode survival stack count API + effective_held_block empty-hand rules
+        assert_eq!(inv.count_for(BlockId::STONE), 0);
+        inv.assign_slot(2, BlockId::STONE);
+        assert_eq!(inv.effective_held_block(2), BlockId::STONE);
+        inv.is_story_mode = true;
+        assert!(!inv.can_equip(BlockId::STONE));
+        assert_eq!(
+            inv.effective_held_block(2),
+            BlockId::AIR,
+            "Zero-count slot in Story mode must resolve to AIR (empty hand)"
+        );
+        inv.set_count(BlockId::STONE, 12);
+        assert_eq!(inv.count_for(BlockId::STONE), 12);
+        assert!(inv.can_equip(BlockId::STONE));
+        assert_eq!(inv.effective_held_block(2), BlockId::STONE);
+
+        // Cleared slot (BlockId::AIR) resolves to AIR in both Story and Freeplay
+        inv.assign_slot(2, BlockId::AIR);
+        assert_eq!(inv.effective_held_block(2), BlockId::AIR);
+        inv.is_story_mode = false;
+        assert_eq!(inv.effective_held_block(2), BlockId::AIR);
+    }
+
+    #[test]
+    fn inventory_modal_renders_compact_minimalist_grid_within_560px() {
+        let ctx = egui::Context::default();
+        ui_theme::install_tessera_theme(&ctx);
+        let mut inv = InventoryState::default();
+        inv.open();
+        let mut icon_cache = BlockIconCache::new();
+
+        let make_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out1 = ctx.run(make_input(), |ctx| {
+            let actions = draw_inventory_overlay(ctx, &mut inv, 4, &mut icon_cache);
+            assert!(actions.is_empty());
+        });
+        assert!(
+            !out1.textures_delta.set.is_empty(),
+            "Expected 3D isometric BlockIconCache textures to be uploaded"
+        );
+        let mut modal_rect = egui::Rect::NOTHING;
+        let out2 = ctx.run(make_input(), |ctx| {
+            let actions = draw_inventory_overlay(ctx, &mut inv, 4, &mut icon_cache);
+            assert!(actions.is_empty());
+            if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::new("tessera_inventory_modal"))) {
+                modal_rect = r;
+            }
+        });
+        assert!(!out2.shapes.is_empty(), "Expected minimalist inventory shapes");
+        assert!(
+            modal_rect.width() > 480.0 && modal_rect.width() <= 560.0,
+            "Minimalist inventory width {:.1} must stay compact (<= 560.0)",
+            modal_rect.width()
+        );
+        assert!(
+            modal_rect.height() > 210.0 && modal_rect.height() <= 360.0,
+            "Minimalist inventory height {:.1} must stay compact (<= 360.0)",
+            modal_rect.height()
+        );
+        assert!(
+            modal_rect.min.x >= 320.0 && modal_rect.max.x <= 960.0,
+            "Minimalist inventory {:?} must stay cleanly centered inside 1280px screen",
+            modal_rect
+        );
     }
 }

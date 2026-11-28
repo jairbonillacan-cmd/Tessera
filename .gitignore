@@ -10,3 +10,5 @@
 *.tmp
 .DS_Store
 Thumbs.db
+*.lnk
+/Launch Tessera.exe

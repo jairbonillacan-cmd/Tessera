@@ -57,3 +57,15 @@ void fsShadow(VSOutput inp) {
         }
     }
 }
+
+// Real-time 3rd-Person / Isometric Explorer depth-only shadow vertex entry point
+// Matches `AvatarVertex` (location 0 = world-space `pos` at offset 0, stride = sizeof(AvatarVertex))
+struct AvatarShadowVSInput {
+    [[vk::location(0)]] float3 pos : POSITION;
+};
+
+[shader("vertex")]
+float4 vsAvatarShadow(AvatarShadowVSInput input) : SV_Position {
+    float4x4 lvp = (pc.chunkOrigin.w < 0.5) ? uFrame.lightViewProjNear : uFrame.lightViewProjFar;
+    return mul(lvp, float4(input.pos, 1.0));
+}

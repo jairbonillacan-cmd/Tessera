@@ -28,10 +28,10 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
 
     float3 col = evalPhysicalSkyHDR(dir, sunDir);
 
-    // Blazing HDR Solar Disk & Atmospheric Corona (triggers silky Dual-Kawase HDR Bloom!)
+    // Crisp Natural HDR Solar Disk & Subtle Optical Corona
     float sunDot = dot(dir, sunDir);
     float daylight = smoothstep(-0.08, 0.08, sunDir.y);
-    float3 sunTrans = evalSunTransmittance(sunDir.y);
+    float3 sunColor = evalNaturalSunColor(sunDir.y);
 
     float cloudTier = uFrame.qualityParams.z;
     float cloudOccl = 1.0;
@@ -47,18 +47,21 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         );
     }
 
-    float sunCore = smoothstep(0.9991, 0.99965, sunDot) * daylight;
-    float sunCorona = pow(max(sunDot, 0.0), 420.0) * 3.8 * daylight * (0.35 + 0.65 * cloudOccl);
-    float sunHalo = pow(max(sunDot, 0.0), 32.0) * 0.55 * daylight * (0.45 + 0.55 * cloudOccl);
-    col += sunTrans * float3(22.0, 17.5, 11.5) * sunCore;
-    col += sunTrans * float3(2.8, 1.9, 1.05) * (sunCorona + sunHalo);
+    float sunCore = smoothstep(0.99918, 0.99970, sunDot) * daylight;
+    float sunCorona = pow(max(sunDot, 0.0), 520.0) * 2.25 * daylight * (0.35 + 0.65 * cloudOccl);
+    float sunAureole = pow(max(sunDot, 0.0), 76.0) * 0.42 * daylight * (0.42 + 0.58 * cloudOccl);
+    float sunHalo = pow(max(sunDot, 0.0), 18.0) * 0.16 * daylight * (0.48 + 0.52 * cloudOccl);
+    col += sunColor * float3(11.8, 10.9, 9.5) * sunCore;
+    col += sunColor * float3(1.68, 1.48, 1.16) * (sunCorona + sunAureole + sunHalo);
 
-    // Pale silver-blue Moon disk when sun drops below horizon
+    // Pale silver-blue Moon disk & gentle night halo when sun drops below horizon
     float3 moonDir = normalize(-sunDir);
     float night = smoothstep(0.04, -0.14, sunDir.y);
+    float duskStars = smoothstep(0.09, -0.10, sunDir.y);
     float moonDot = dot(dir, moonDir);
-    float moonDisk = smoothstep(0.9992, 0.99955, moonDot) * night;
-    col += float3(2.4, 2.8, 3.6) * moonDisk;
+    float moonDisk = smoothstep(0.9992, 0.99956, moonDot) * night;
+    float moonRim = pow(max(moonDot, 0.0), 64.0) * 0.22 * night;
+    col += float3(2.1, 2.45, 3.1) * moonDisk + float3(0.45, 0.62, 0.92) * moonRim;
 
     // Delicate wispy high-altitude cirrus streaks (freezes 100% on pause; hidden when Clouds = Off!)
     if (dir.y > 0.03 && cloudTier >= 0.5) {
@@ -68,18 +71,38 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         float streak2 = fbm2D(float2(skyUV.x * 1.15 + 11.3, skyUV.y * 4.2));
         float cirrus = smoothstep(0.54, 0.84, streak1 * 0.72 + streak2 * 0.28)
                      * smoothstep(0.03, 0.26, dir.y) * daylight;
-        float3 cirrusCol = lerp(float3(1.15, 1.20, 1.28), sunTrans * float3(1.9, 1.1, 0.65), 1.0 - smoothstep(0.05, 0.42, sunDir.y));
-        col = lerp(col, cirrusCol, cirrus * 0.38);
+        float sunsetWarm = 1.0 - smoothstep(0.06, 0.22, sunDir.y);
+        float3 cirrusCol = lerp(float3(0.98, 1.02, 1.08), sunColor * float3(1.25, 0.86, 0.56), sunsetWarm);
+        col = lerp(col, cirrusCol, cirrus * 0.30);
     }
 
-    // Crisp multi-brightness twinkling stars at twilight & night
-    if (night > 0.01 && dir.y > 0.05) {
-        float2 starCell = floor(dir.xz / (dir.y + 0.35) * 165.0);
-        float starVal = hash21(starCell);
-        if (starVal > 0.9942) {
-            float twinkle = 0.55 + 0.45 * sin(t * 3.2 + starVal * 720.0);
-            float3 starTint = lerp(float3(0.85, 0.92, 1.0), float3(1.0, 0.88, 0.72), frac(starVal * 97.0));
-            col += starTint * night * twinkle * 2.6;
+    // Crisp multi-magnitude starry dusk & night sky (primary constellations + fine starfield!)
+    if (duskStars > 0.01 && dir.y > 0.04) {
+        float elevMask = smoothstep(0.04, 0.28, dir.y);
+        float2 skyProj = dir.xz / (dir.y + 0.34);
+
+        // Layer A: Bright primary constellation stars (visible early at dusk!)
+        float2 cellA = floor(skyProj * 145.0);
+        float2 localA = frac(skyProj * 145.0) - 0.5;
+        float hA = hash21(cellA);
+        if (hA > 0.9928) {
+            float2 jitter = (float2(frac(hA * 173.1), frac(hA * 319.7)) - 0.5) * 0.52;
+            float starDist = length(localA - jitter);
+            float pointDot = smoothstep(0.26, 0.04, starDist);
+            float twinkle = 0.62 + 0.38 * sin(t * 2.8 + hA * 720.0);
+            float3 starTint = lerp(float3(0.80, 0.90, 1.05), float3(1.05, 0.88, 0.68), frac(hA * 97.0));
+            col += starTint * duskStars * elevMask * pointDot * twinkle * 3.1;
+        }
+
+        // Layer B: Crisp faint background starfield (emerges deeper into night!)
+        if (night > 0.05) {
+            float2 cellB = floor(skyProj * 290.0 + float2(31.7, 17.3));
+            float hB = hash21(cellB);
+            if (hB > 0.9935) {
+                float twinkleB = 0.68 + 0.32 * sin(t * 3.9 + hB * 940.0);
+                float3 faintTint = lerp(float3(0.76, 0.86, 1.0), float3(1.0, 0.92, 0.82), frac(hB * 53.0));
+                col += faintTint * night * elevMask * twinkleB * 1.15;
+            }
         }
     }
 

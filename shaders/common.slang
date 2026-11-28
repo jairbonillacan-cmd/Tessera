@@ -102,7 +102,7 @@ float fbm2D(float2 p) {
 }
 
 // =========================================================================
-// 3-Layer Altitude-Smart 3D Cloud Density, Differential Shadows & Inside-Cloud Mist
+// 3-Layer 5-Tier Altitude-Smart 3D Cloud Density, Shadows & Inside-Cloud Mist
 // Synchronized 1:1 with `crates/devand_render/src/clouds.rs::CLOUD_LAYERS`!
 // - Layer 0: y = 112..126 (Low Fair-Weather Cumulus, ~34% shadow)
 // - Layer 1: y = 212..246 (Mid Towering Cumulus, ~74% shadow)
@@ -110,9 +110,16 @@ float fbm2D(float2 p) {
 // =========================================================================
 float evalCloudLayerDensity2D(float2 cloudXZ, float freq, float2 seedOff, float lo, float hi) {
     float2 p = cloudXZ * freq + seedOff;
-    float n1 = valueNoise2D(p);
-    float n2 = valueNoise2D(p * 2.25 + float2(19.3, 41.7));
-    float d = n1 * 0.68 + n2 * 0.32;
+    float warpX = (valueNoise2D(p * 0.52 + float2(3.1, 7.4)) - 0.5) * 0.62;
+    float warpZ = (valueNoise2D(p * 0.52 + float2(17.2, -5.8)) - 0.5) * 0.62;
+    float2 q = p + float2(warpX, warpZ);
+
+    float o1 = valueNoise2D(q);
+    float o2 = valueNoise2D(q * 1.85 + float2(19.3, 41.7));
+    float o3 = valueNoise2D(q * 3.10 + float2(53.7, 11.9));
+    float b2 = min(abs(o2 * 2.0 - 1.0) * 1.35, 1.0);
+    float b3 = min(abs(o3 * 2.0 - 1.0) * 1.35, 1.0);
+    float d = o1 * 0.62 + (o2 * 0.68 + b2 * 0.32) * 0.27 + (o3 * 0.65 + b3 * 0.35) * 0.11;
     return smoothstep(lo, hi, d);
 }
 
@@ -190,36 +197,36 @@ float evalCloudDensity3DTiered(float3 worldPos, float time, float cloudTier) {
     }
     float density = 0.0;
 
-    // Layer 0: y = 112..126 (Low Fair-Weather Cumulus)
+    // Layer 0: y = 112..126 (Low Fair-Weather Cumulus, 5 sculpted tiers)
     if (worldPos.y >= 110.5 && worldPos.y <= 127.8) {
         float2 xz = worldPos.xz - float2(1.45, 0.44) * time;
         float d2 = evalCloudLayerDensity2D(xz, 0.0135, float2(0.0, 0.0), 0.54, 0.72);
         if (d2 > 0.05) {
-            float topH = lerp(4.5, 14.0, d2);
+            float topH = lerp(2.8, 14.0, d2);
             float yRel = worldPos.y - 112.0;
             float vMask = smoothstep(-1.2, 1.5, yRel) * (1.0 - smoothstep(topH - 2.0, topH + 1.4, yRel));
             density = max(density, d2 * vMask * 0.85);
         }
     }
 
-    // Layer 1: y = 212..246 (Mid Towering Cumulus)
+    // Layer 1: y = 212..246 (Mid Towering Cumulus, 5 sculpted tiers)
     if (cloudTier >= 1.5 && worldPos.y >= 210.0 && worldPos.y <= 248.5) {
         float2 xz = worldPos.xz - float2(2.25, 0.72) * time;
         float d2 = evalCloudLayerDensity2D(xz, 0.0080, float2(73.1, 117.4), 0.50, 0.68);
         if (d2 > 0.05) {
-            float topH = lerp(11.0, 34.0, d2);
+            float topH = lerp(6.5, 34.0, d2);
             float yRel = worldPos.y - 212.0;
             float vMask = smoothstep(-1.8, 2.5, yRel) * (1.0 - smoothstep(topH - 3.2, topH + 2.0, yRel));
             density = max(density, d2 * vMask * 1.00);
         }
     }
 
-    // Layer 2: y = 360..378 (High Stratospheric Altocumulus)
+    // Layer 2: y = 360..378 (High Stratospheric Altocumulus, 5 sculpted tiers)
     if (cloudTier >= 2.5 && worldPos.y >= 358.5 && worldPos.y <= 380.0) {
         float2 xz = worldPos.xz - float2(3.60, 1.12) * time;
         float d2 = evalCloudLayerDensity2D(xz, 0.0052, float2(191.7, 43.2), 0.52, 0.71);
         if (d2 > 0.05) {
-            float topH = lerp(6.0, 18.0, d2);
+            float topH = lerp(3.6, 18.0, d2);
             float yRel = worldPos.y - 360.0;
             float vMask = smoothstep(-1.4, 2.0, yRel) * (1.0 - smoothstep(topH - 2.4, topH + 1.6, yRel));
             density = max(density, d2 * vMask * 0.78);
@@ -239,75 +246,101 @@ float evalCloudDensity3D(float3 worldPos, float time) {
 
 // =========================================================================
 // Physically-Based Rayleigh + Mie + Ozone Atmospheric Scattering (Linear HDR!)
+// Tuned for calm, crisp natural Nordic/woodland daylight (neutral warm-white
+// sun above ~15 deg, reserving deep golden-amber strictly for true sunrise/sunset!)
 // =========================================================================
 float3 evalSunTransmittance(float sunY) {
     float elev = max(sunY, -0.05);
-    float airMass = 1.0 / (max(elev, 0.015) + 0.12 * pow(max(elev * 57.2958 + 3.8, 0.1), -1.253));
-    float3 betaR = float3(0.058, 0.135, 0.331);
-    float3 betaO = float3(0.034, 0.038, 0.004);
-    float3 betaM = float3(0.042, 0.042, 0.042);
-    return exp(-(betaR + betaO * 0.65 + betaM) * airMass * 0.62);
+    float airMass = 1.0 / (max(elev, 0.025) + 0.15 * pow(max(elev * 57.2958 + 3.8, 0.1), -1.253));
+    float3 betaR = float3(0.050, 0.115, 0.275);
+    float3 betaO = float3(0.024, 0.028, 0.004);
+    float3 betaM = float3(0.030, 0.030, 0.030);
+    return exp(-(betaR + betaO * 0.55 + betaM) * airMass * 0.44);
+}
+
+// Natural daylight white-balance:
+// - Normal daytime (sunY > 0.22, ~13°+): clean, bright natural warm-white (1.00, 0.96, 0.89)
+// - True golden hour / sunset (sunY < 0.20): smooth transition into authentic golden-amber
+float3 evalNaturalSunColor(float sunY) {
+    float3 dayNeutral = float3(1.00, 0.96, 0.89);
+    float3 sunsetGold = float3(1.08, 0.72, 0.38);
+    float3 duskEmber  = float3(1.02, 0.44, 0.20);
+    float sunsetBlend = 1.0 - smoothstep(0.05, 0.21, sunY);
+    float duskBlend   = 1.0 - smoothstep(-0.02, 0.09, sunY);
+    return lerp(lerp(dayNeutral, sunsetGold, sunsetBlend), duskEmber, duskBlend * 0.65);
 }
 
 float3 evalPhysicalSkyHDR(float3 dir, float3 sunDir) {
     float3 d = normalize(dir);
     float up = max(d.y, 0.0);
     float sunDot = dot(d, sunDir);
-    float daylight = smoothstep(-0.14, 0.10, sunDir.y);
-    float twilight = smoothstep(-0.18, 0.03, sunDir.y) * (1.0 - smoothstep(0.08, 0.32, sunDir.y));
-    float goldenHour = smoothstep(-0.04, 0.08, sunDir.y) * (1.0 - smoothstep(0.18, 0.45, sunDir.y));
+    float daylight   = smoothstep(-0.12, 0.12, sunDir.y);
+    // Strictly reserve sunset/twilight warm wash for true low sun (< 11 deg)!
+    float twilight   = smoothstep(-0.14, 0.02, sunDir.y) * (1.0 - smoothstep(0.05, 0.16, sunDir.y));
+    float goldenHour = smoothstep(-0.02, 0.06, sunDir.y) * (1.0 - smoothstep(0.10, 0.20, sunDir.y));
 
-    float viewOptical = 1.0 / (up + 0.14);
-    float horizonPow = pow(1.0 - up, 3.6);
+    float viewOptical = 1.0 / (up + 0.18);
+    float horizonPow = pow(1.0 - up, 4.2);
 
-    float3 sunTrans = evalSunTransmittance(sunDir.y);
-    float3 zenithDay = float3(0.045, 0.24, 0.86) * (0.68 + 0.32 * clamp(sunDir.y * 1.8, 0.0, 1.0));
-    float3 horizonDay = lerp(float3(0.34, 0.66, 0.98), float3(1.05, 0.62, 0.26), twilight * 0.65);
+    float3 sunColor = evalNaturalSunColor(sunDir.y);
+    float highSun = clamp(sunDir.y * 1.5, 0.0, 1.0);
+    // Rich cerulean zenith fading through airy azure mid-sky into luminous Rayleigh/Mie horizon haze!
+    // ZERO muddy grey/beige or pastel-pink wash during midday!
+    float3 zenithDay  = float3(0.080, 0.285, 0.860) * (0.82 + 0.18 * highSun);
+    float3 midSkyDay  = float3(0.220, 0.530, 0.940) * (0.86 + 0.14 * highSun);
+    float3 horizonDay = lerp(float3(0.61, 0.82, 0.99), float3(0.98, 0.62, 0.32), twilight * 0.68 + goldenHour * 0.24);
 
-    float3 zenithNight = float3(0.008, 0.018, 0.062);
-    float3 horizonNight = float3(0.020, 0.036, 0.098);
+    float3 zenithNight  = float3(0.006, 0.015, 0.048);
+    float3 midSkyNight  = float3(0.011, 0.024, 0.068);
+    float3 horizonNight = float3(0.018, 0.035, 0.090);
 
-    float3 zenith = lerp(zenithNight, zenithDay, daylight);
+    float3 zenith  = lerp(zenithNight, zenithDay, daylight);
+    float3 midSky  = lerp(midSkyNight, midSkyDay, daylight);
     float3 horizon = lerp(horizonNight, horizonDay, daylight);
-    float3 rayleigh = lerp(zenith, horizon, pow(1.0 - up, 4.0));
+    float midBand = pow(1.0 - up, 1.65);
+    float horBand = pow(1.0 - up, 4.10);
+    float3 rayleigh = lerp(lerp(zenith, midSky, midBand), horizon, horBand);
 
-    float sunAzimGlow = pow(max(sunDot, 0.0), 3.5) * horizonPow;
-    rayleigh += float3(1.45, 0.88, 0.28) * (goldenHour * 0.85 + twilight * 0.65) * sunAzimGlow;
-    rayleigh += float3(1.15, 0.46, 0.18) * twilight * 0.22 * horizonPow;
+    // Subtle horizon glow ONLY during genuine sunrise/sunset (zero midday pink/peach wash!)
+    float sunAzimGlow = pow(max(sunDot, 0.0), 4.0) * horizonPow;
+    rayleigh += float3(1.08, 0.68, 0.30) * (goldenHour * 0.58 + twilight * 0.54) * sunAzimGlow;
+    rayleigh += float3(0.86, 0.42, 0.20) * twilight * 0.18 * horizonPow;
 
-    float g = 0.83;
+    // Dual-scale Rayleigh/Mie solar aureole (crisp forward scatter + gentle optical glow!)
+    float g = 0.84;
     float g2 = g * g;
-    float miePhase = (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * sunDot, 0.025), 1.5));
-    float3 mieColor = lerp(float3(1.05, 0.95, 0.78), float3(1.55, 0.96, 0.32), max(goldenHour, twilight));
-    float3 mie = mieColor * sunTrans * (miePhase * 0.34 + pow(max(sunDot, 0.0), 9.0) * 0.26) * daylight;
+    float miePhase = (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * sunDot, 0.026), 1.5));
+    float aureoleWide = pow(max(sunDot, 0.0), 8.0) * 0.11 + pow(max(sunDot, 0.0), 32.0) * 0.14;
+    float3 mieColor = lerp(float3(0.99, 0.99, 0.97), float3(1.20, 0.78, 0.38), max(goldenHour, twilight));
+    float3 mie = mieColor * sunColor * (miePhase * 0.19 + aureoleWide) * daylight;
 
     float3 moonDir = normalize(-sunDir);
     float night = smoothstep(0.06, -0.14, sunDir.y);
     float moonDot = max(dot(d, moonDir), 0.0);
-    float3 moonGlow = float3(0.22, 0.34, 0.58) * (pow(moonDot, 16.0) * 0.25 + pow(moonDot, 220.0) * 1.4) * night;
+    float3 moonGlow = float3(0.18, 0.30, 0.52) * (pow(moonDot, 14.0) * 0.22 + pow(moonDot, 180.0) * 1.15) * night;
 
-    float3 sky = rayleigh * (0.85 + 0.15 * min(viewOptical * 0.25, 1.5)) + mie + moonGlow;
+    float3 sky = rayleigh * (0.91 + 0.09 * min(viewOptical * 0.24, 1.35)) + mie + moonGlow;
 
     if (d.y < 0.0) {
         float down = clamp(-d.y * 2.4, 0.0, 1.0);
-        float3 groundHazeDay = lerp(float3(0.30, 0.44, 0.54), float3(0.55, 0.44, 0.34), twilight * 0.55);
-        float3 groundHazeNight = float3(0.010, 0.016, 0.036);
+        float3 groundHazeDay = lerp(float3(0.42, 0.58, 0.74), float3(0.50, 0.40, 0.32), twilight * 0.50);
+        float3 groundHazeNight = float3(0.010, 0.015, 0.032);
         float3 groundHaze = lerp(groundHazeNight, groundHazeDay, daylight);
-        sky = lerp(horizon * 0.94, groundHaze, pow(down, 0.68));
+        sky = lerp(horizon * 0.95, groundHaze, pow(down, 0.68));
     }
     return max(sky, float3(0.0, 0.0, 0.0));
 }
 
-// Sunlit aerial perspective horizon color for distant woodland chunks (blends smoothly into physical sky!)
+// Clean pale sky-blue aerial perspective haze for distant woodland hills (warm glow only at sunset!)
 float3 evalAerialHazeHDR(float3 viewDir, float3 sunDir) {
     float3 d = normalize(viewDir);
     float3 skyCol = evalPhysicalSkyHDR(d, sunDir);
-    float daylight = smoothstep(-0.12, 0.14, sunDir.y);
-    float twilight = 1.0 - smoothstep(0.04, 0.40, sunDir.y);
-    float3 sunTrans = evalSunTransmittance(sunDir.y);
-    float sunInscatter = pow(saturate(dot(d, sunDir)), 3.2) * (1.0 - saturate(abs(d.y) * 1.8));
-    float3 warmGlow = lerp(float3(1.18, 1.02, 0.78), float3(1.68, 0.94, 0.42), twilight) * sunTrans;
-    return skyCol + warmGlow * sunInscatter * 0.32 * daylight;
+    float daylight = smoothstep(-0.10, 0.14, sunDir.y);
+    float sunsetWarm = 1.0 - smoothstep(0.05, 0.20, sunDir.y);
+    float3 sunColor = evalNaturalSunColor(sunDir.y);
+    float sunInscatter = pow(saturate(dot(d, sunDir)), 4.0) * (1.0 - saturate(abs(d.y) * 1.9));
+    float3 scatterTint = lerp(float3(0.86, 0.94, 1.02), float3(1.18, 0.76, 0.42), sunsetWarm) * sunColor;
+    return skyCol + scatterTint * sunInscatter * lerp(0.08, 0.22, sunsetWarm) * daylight;
 }
 
 // =========================================================================
@@ -498,18 +531,21 @@ float evalUnderwaterCaustics(float3 worldPos, float3 sunDir, float time) {
     // Project caustic sheet obliquely along refracted sunlight direction
     float2 proj = worldPos.xz - sunDir.xz * (worldPos.y / max(sunDir.y, 0.35));
 
-    // Dual-layer animated interference caustic filaments (crisp dancing web!)
-    float2 p1 = proj * 1.45 + float2(time * 0.42, -time * 0.31);
-    float2 p2 = proj * 2.15 + float2(-time * 0.36, time * 0.48) + float2(7.3, 19.1);
-    float n1 = valueNoise2D(p1 + float2(sin(p1.y * 1.4 + time * 0.8), cos(p1.x * 1.4 - time * 0.7)) * 0.35);
-    float n2 = valueNoise2D(p2 + float2(cos(p2.y * 1.6 - time * 0.9), sin(p2.x * 1.5 + time * 0.6)) * 0.35);
+    // Dual-layer animated interference caustic web (sharp sunlit filaments + fine cross-ripple!)
+    float2 p1 = proj * 1.38 + float2(time * 0.42, -time * 0.30);
+    float2 p2 = float2(proj.x * 0.82 - proj.y * 0.57, proj.x * 0.57 + proj.y * 0.82) * 2.25
+              + float2(-time * 0.38, time * 0.49) + float2(7.3, 19.1);
+    float2 w1 = float2(sin(p1.y * 1.6 + time * 0.95), cos(p1.x * 1.5 - time * 0.82)) * 0.36;
+    float2 w2 = float2(cos(p2.y * 1.8 - time * 1.05), sin(p2.x * 1.7 + time * 0.74)) * 0.34;
+    float n1 = valueNoise2D(p1 + w1);
+    float n2 = valueNoise2D(p2 + w2);
 
-    // Ridge folding creates razor-bright caustic web lines!
+    // Ridge folding produces razor-crisp dancing caustic filaments & luminous node intersections!
     float r1 = 1.0 - abs(n1 * 2.0 - 1.0);
     float r2 = 1.0 - abs(n2 * 2.0 - 1.0);
-    float web = pow(saturate(r1 * r2 * 1.38), 2.8);
-    float shimmer = pow(saturate((r1 + r2) * 0.5), 4.0) * 0.45;
-    return saturate(web * 1.65 + shimmer);
+    float primaryWeb = pow(saturate(r1 * r2 * 1.46), 3.1);
+    float secondaryWeb = pow(saturate(max(r1, r2) * 0.65 + min(r1, r2) * 0.35), 4.6) * 0.48;
+    return saturate(primaryWeb * 1.85 + secondaryWeb);
 }
 
 float3 applyUnderwaterFog(

@@ -14,6 +14,43 @@ impl Default for WorldKind {
     }
 }
 
+/// Play mode persisted per world (`Story` survival rules vs `Freeplay` creative sandbox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GameMode {
+    Story,
+    #[default]
+    Freeplay,
+}
+
+impl GameMode {
+    pub const ALL: &'static [Self] = &[Self::Story, Self::Freeplay];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Story => "Story",
+            Self::Freeplay => "Freeplay",
+        }
+    }
+
+    #[inline]
+    pub fn is_story(self) -> bool {
+        self == Self::Story
+    }
+
+    #[inline]
+    pub fn is_freeplay(self) -> bool {
+        self == Self::Freeplay
+    }
+}
+
+fn default_health() -> f32 {
+    20.0
+}
+
+fn default_air() -> f32 {
+    10.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorldMeta {
@@ -21,6 +58,14 @@ pub struct WorldMeta {
     pub name: String,
     pub seed: u64,
     pub kind: WorldKind,
+    #[serde(default)]
+    pub game_mode: GameMode,
+    #[serde(default = "default_health")]
+    pub player_health: f32,
+    #[serde(default = "default_air")]
+    pub player_air: f32,
+    #[serde(default)]
+    pub survival_counts: Vec<(String, u32)>,
     pub created_unix: u64,
     pub last_played_unix: u64,
     pub player_pos: [f32; 3],
@@ -37,6 +82,10 @@ impl Default for WorldMeta {
             name: "Flat Playground".to_string(),
             seed: 20261127,
             kind: WorldKind::FlatPlayground,
+            game_mode: GameMode::Freeplay,
+            player_health: default_health(),
+            player_air: default_air(),
+            survival_counts: Vec::new(),
             created_unix: now,
             last_played_unix: now,
             player_pos: [0.5, 18.0, 10.5],
@@ -113,6 +162,15 @@ pub fn ensure_default_world(worlds_dir: &Path) -> std::io::Result<WorldMeta> {
 }
 
 pub fn create_world(worlds_dir: &Path, name: &str, seed: u64) -> std::io::Result<WorldMeta> {
+    create_world_with_mode(worlds_dir, name, seed, GameMode::Freeplay)
+}
+
+pub fn create_world_with_mode(
+    worlds_dir: &Path,
+    name: &str,
+    seed: u64,
+    game_mode: GameMode,
+) -> std::io::Result<WorldMeta> {
     std::fs::create_dir_all(worlds_dir)?;
     let base_id = sanitize_world_id(name);
     let mut id = base_id.clone();
@@ -132,6 +190,10 @@ pub fn create_world(worlds_dir: &Path, name: &str, seed: u64) -> std::io::Result
         },
         seed,
         kind: WorldKind::FlatPlayground,
+        game_mode,
+        player_health: default_health(),
+        player_air: default_air(),
+        survival_counts: Vec::new(),
         created_unix: now,
         last_played_unix: now,
         player_pos: [0.5, 18.0, 10.5],
@@ -162,6 +224,9 @@ pub fn reset_world_chunks(worlds_dir: &Path, id: &str) -> std::io::Result<()> {
             meta.player_pos = [0.5, 18.0, 10.5];
             meta.player_yaw = -std::f32::consts::FRAC_PI_2;
             meta.player_pitch = -0.12;
+            meta.player_health = default_health();
+            meta.player_air = default_air();
+            meta.survival_counts.clear();
             meta.last_played_unix = unix_now();
             save_world_meta(worlds_dir, &meta)?;
         }
@@ -175,4 +240,69 @@ pub fn delete_world(worlds_dir: &Path, id: &str) -> std::io::Result<()> {
         std::fs::remove_dir_all(dir)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_mode_ron_roundtrip_and_legacy_world_meta_compat() {
+        assert_eq!(GameMode::ALL, &[GameMode::Story, GameMode::Freeplay]);
+        assert_eq!(GameMode::Story.label(), "Story");
+        assert_eq!(GameMode::Freeplay.label(), "Freeplay");
+        assert!(GameMode::Story.is_story() && !GameMode::Story.is_freeplay());
+        assert!(GameMode::Freeplay.is_freeplay() && !GameMode::Freeplay.is_story());
+        assert_eq!(GameMode::default(), GameMode::Freeplay);
+
+        // Legacy world.ron without game_mode / survival fields must load cleanly with defaults
+        let legacy_ron = r#"(
+            id: "legacy-valley",
+            name: "Legacy Valley",
+            seed: 12345,
+            kind: FlatPlayground,
+            created_unix: 1700000000,
+            last_played_unix: 1700000100,
+            player_pos: (1.0, 17.0, 2.0),
+            player_yaw: 0.0,
+            player_pitch: 0.0,
+            engine_version: "0.8.0-alpha",
+        )"#;
+        let parsed: WorldMeta = ron::from_str(legacy_ron).expect("legacy world.ron should parse");
+        assert_eq!(parsed.id, "legacy-valley");
+        assert_eq!(parsed.game_mode, GameMode::Freeplay);
+        assert!((parsed.player_health - 20.0).abs() < 1e-6);
+        assert!((parsed.player_air - 10.0).abs() < 1e-6);
+        assert!(parsed.survival_counts.is_empty());
+
+        // Story mode WorldMeta roundtrip preserves health, air, and survival_counts
+        let mut story = WorldMeta::default();
+        story.id = "story-realm".to_string();
+        story.name = "Story Realm".to_string();
+        story.game_mode = GameMode::Story;
+        story.player_health = 14.5;
+        story.player_air = 6.25;
+        story.survival_counts = vec![("wood".to_string(), 12), ("stone".to_string(), 48)];
+
+        let raw = ron::to_string(&story).expect("WorldMeta should serialize");
+        let rt: WorldMeta = ron::from_str(&raw).expect("WorldMeta should deserialize");
+        assert_eq!(rt.game_mode, GameMode::Story);
+        assert!((rt.player_health - 14.5).abs() < 1e-6);
+        assert!((rt.player_air - 6.25).abs() < 1e-6);
+        assert_eq!(rt.survival_counts, story.survival_counts);
+
+        // create_world_with_mode persists Story mode to disk cleanly
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tessera_world_meta_test_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let created = create_world_with_mode(&tmp_dir, "Survival Test", 77, GameMode::Story)
+            .expect("create_world_with_mode should succeed");
+        assert_eq!(created.game_mode, GameMode::Story);
+        let listed = list_worlds(&tmp_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].game_mode, GameMode::Story);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

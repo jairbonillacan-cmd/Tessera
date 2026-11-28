@@ -5,6 +5,7 @@ use crate::micro::{
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 
 /// Default flat terrain surface altitude (`y < 16` is underground; unloaded underground chunks
@@ -366,15 +367,47 @@ pub const FACE_NORMALS: [IVec3; 6] = [
     IVec3::new(0, 0, -1),
 ];
 
-/// Padded 34x34x34 local 3D skylight field (`0..=15`) computed via airtight overhead column occlusion
-/// + 3D BFS flood-fill propagation. Unloaded underground chunks (`y < 16`) strictly occlude sky!
-struct LocalSkyField {
-    vals: Vec<u8>,
+/// Read-only view into the thread-local padded 34x34x34 3D skylight field (`0..=15`) computed via
+/// airtight overhead column occlusion + 3D BFS flood-fill propagation. Unloaded underground chunks
+/// (`y < 16`) strictly occlude sky!
+struct LocalSkyField<'a> {
+    vals: &'a [u8],
 }
 
 const PAD_DIM: usize = CHUNK_SIZE + 2;
+const PAD_VOL: usize = PAD_DIM * PAD_DIM * PAD_DIM;
 
-impl LocalSkyField {
+/// Thread-local reusable scratch buffers for zero-allocation Rayon chunk meshing.
+/// Allocated once per Rayon worker thread and reused across every `mesh_chunk` invocation.
+struct MesherScratch {
+    sky_vals: Vec<u8>,
+    sky_opaque: Vec<bool>,
+    sky_queue: VecDeque<(usize, usize, usize)>,
+    opaque_x: Vec<u32>,
+    mask: Vec<Option<FaceKey>>,
+    subvoxel_positions: Vec<(usize, usize, usize, BlockId)>,
+    water_positions: Vec<(usize, usize, usize)>,
+}
+
+impl MesherScratch {
+    fn new() -> Self {
+        Self {
+            sky_vals: vec![0u8; PAD_VOL],
+            sky_opaque: vec![false; PAD_VOL],
+            sky_queue: VecDeque::with_capacity(2048),
+            opaque_x: vec![0u32; CHUNK_SIZE * CHUNK_SIZE],
+            mask: vec![None; CHUNK_SIZE * CHUNK_SIZE],
+            subvoxel_positions: Vec::with_capacity(64),
+            water_positions: Vec::with_capacity(128),
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<MesherScratch> = RefCell::new(MesherScratch::new());
+}
+
+impl<'a> LocalSkyField<'a> {
     #[inline]
     fn idx(px: usize, py: usize, pz: usize) -> usize {
         px + PAD_DIM * (pz + PAD_DIM * py)
@@ -388,10 +421,16 @@ impl LocalSkyField {
         self.vals[Self::idx(px, py, pz)]
     }
 
-    fn compute<S: BlockSampler>(origin: IVec3, nb: &ChunkNeighborhood<'_, S>) -> Self {
-        let mut vals = vec![0u8; PAD_DIM * PAD_DIM * PAD_DIM];
-        let mut opaque = vec![false; PAD_DIM * PAD_DIM * PAD_DIM];
-        let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::with_capacity(2048);
+    fn compute_into<S: BlockSampler>(
+        vals: &'a mut [u8],
+        opaque: &mut [bool],
+        queue: &mut VecDeque<(usize, usize, usize)>,
+        origin: IVec3,
+        nb: &ChunkNeighborhood<'_, S>,
+    ) -> Self {
+        vals.fill(0);
+        opaque.fill(false);
+        queue.clear();
 
         let cs = CHUNK_SIZE as i32;
         let top_check_y = origin.y + cs + 1;
@@ -531,7 +570,11 @@ impl LocalSkyField {
             }
         }
 
-        // Step 2: 3D BFS sky-light diffusion into doorways, arches, and dug cave shafts (-2 per step)
+        // Step 2: Silky directional 3D BFS sky-light diffusion into overhangs, arches, and cave mouths:
+        // - Near open-air light (above-ground y >= 16, cur >= 11, horizontal/downward): smooth -1/block falloff
+        //   so light spilling under the pavilion roof, stone bridge arch, and pillars looks natural & silky!
+        // - Deeper interiors (cur <= 10), upward ceiling bounces (dy > 0), and underground caves (y < 16):
+        //   crisp -2/block attenuation so enclosed sanctuaries & deep caves stay richly moody & dark!
         let dirs: [(isize, isize, isize); 6] = [
             (1, 0, 0),
             (-1, 0, 0),
@@ -542,10 +585,9 @@ impl LocalSkyField {
         ];
         while let Some((x, y, z)) = queue.pop_front() {
             let cur = vals[Self::idx(x, y, z)];
-            if cur <= 2 {
+            if cur <= 1 {
                 continue;
             }
-            let next_val = cur.saturating_sub(2);
             for (dx, dy, dz) in dirs {
                 let nx = x as isize + dx;
                 let ny = y as isize + dy;
@@ -561,7 +603,17 @@ impl LocalSkyField {
                 }
                 let (ux, uy, uz) = (nx as usize, ny as usize, nz as usize);
                 let ni = Self::idx(ux, uy, uz);
-                if !opaque[ni] && vals[ni] < next_val {
+                if opaque[ni] {
+                    continue;
+                }
+                let n_wy = origin.y + ny as i32 - 1;
+                let step_cost = if n_wy >= FLAT_TERRAIN_SURFACE_Y && cur >= 11 && dy <= 0 {
+                    1u8
+                } else {
+                    2u8
+                };
+                let next_val = cur.saturating_sub(step_cost);
+                if next_val > 0 && vals[ni] < next_val {
                     vals[ni] = next_val;
                     queue.push_back((ux, uy, uz));
                 }
@@ -590,171 +642,177 @@ pub fn mesh_chunk<S: BlockSampler>(chunk: &Chunk, sampler: &S) -> ChunkMesh {
 
     let origin = chunk.world_origin();
     let nb = ChunkNeighborhood::new(chunk, sampler);
-    let sky_field = LocalSkyField::compute(origin, &nb);
 
-    if !chunk.storage.is_empty() {
-        let mut opaque_x = [[0u32; CHUNK_SIZE]; CHUNK_SIZE];
-        let mut subvoxel_positions: Vec<(usize, usize, usize, BlockId)> = Vec::new();
-        let mut water_positions: Vec<(usize, usize, usize)> = Vec::new();
+    SCRATCH.with(|cell| {
+        let mut scratch_guard = cell.borrow_mut();
+        let scratch = &mut *scratch_guard;
 
-        for y in 0..CHUNK_SIZE {
-            for z in 0..CHUNK_SIZE {
-                let mut row_mask = 0u32;
-                for x in 0..CHUNK_SIZE {
-                    let b = chunk.get(x, y, z);
-                    if b.is_air() {
+        let sky_field = LocalSkyField::compute_into(
+            &mut scratch.sky_vals,
+            &mut scratch.sky_opaque,
+            &mut scratch.sky_queue,
+            origin,
+            &nb,
+        );
+
+        if !chunk.storage.is_empty() {
+            let opaque_x = &mut scratch.opaque_x;
+            let mask = &mut scratch.mask;
+            let subvoxel_positions = &mut scratch.subvoxel_positions;
+            let water_positions = &mut scratch.water_positions;
+            subvoxel_positions.clear();
+            water_positions.clear();
+
+            for y in 0..CHUNK_SIZE {
+                let row_base = y * CHUNK_SIZE;
+                for z in 0..CHUNK_SIZE {
+                    let mut row_mask = 0u32;
+                    for x in 0..CHUNK_SIZE {
+                        let b = chunk.get(x, y, z);
+                        if b.is_air() {
+                            continue;
+                        }
+                        let def = b.def();
+                        if def.light_radius > 0.0 {
+                            // Position LANTERN_POST light cleanly at its elevated glowing amber chamber (+0.625m Y)
+                            let y_off = if b == BlockId::LANTERN_POST {
+                                0.625
+                            } else {
+                                0.5
+                            };
+                            mesh.emitters.push(EmitterLight {
+                                world_pos: (origin + IVec3::new(x as i32, y as i32, z as i32))
+                                    .as_vec3()
+                                    + Vec3::new(0.5, y_off, 0.5),
+                                color: Vec3::from_array(def.emission),
+                                radius: def.light_radius,
+                            });
+                        }
+                        if b.is_water() {
+                            water_positions.push((x, y, z));
+                        } else if def.subvoxel {
+                            subvoxel_positions.push((x, y, z, b));
+                        } else if def.opaque {
+                            row_mask |= 1u32 << x;
+                        }
+                    }
+                    opaque_x[row_base + z] = row_mask;
+                }
+            }
+
+            // Step 2: Binary-culled 2D Greedy Meshing across all 6 faces with Smooth 4-Corner AO + 4-Corner Skylight!
+            mask.fill(None);
+
+            for face in 0..6usize {
+                for slice in 0..CHUNK_SIZE {
+                    let mut any_face = false;
+
+                    for v in 0..CHUNK_SIZE {
+                        for u in 0..CHUNK_SIZE {
+                            let (x, y, z) = slice_to_xyz(face, slice, u, v);
+                            if (opaque_x[y * CHUNK_SIZE + z] & (1u32 << x)) == 0 {
+                                continue;
+                            }
+                            let wp = origin + IVec3::new(x as i32, y as i32, z as i32);
+                            let n_wp = wp + FACE_NORMALS[face];
+                            if nb.get_block(n_wp).is_opaque_full_cube() {
+                                continue;
+                            }
+
+                            let b = chunk.get(x, y, z);
+                            let def = b.def();
+                            let (ao, sky) = compute_face_ao_and_sky(
+                                &nb,
+                                &sky_field,
+                                IVec3::new(x as i32, y as i32, z as i32),
+                                wp,
+                                face,
+                            );
+                            mask[u + v * CHUNK_SIZE] = Some(FaceKey {
+                                tile: b.tile_for_face(face),
+                                ao,
+                                sky,
+                                rough_u8: (def.roughness.clamp(0.0, 1.0) * 255.0) as u8,
+                                emissive: def.light_radius > 0.0,
+                            });
+                            any_face = true;
+                        }
+                    }
+
+                    if !any_face {
                         continue;
                     }
-                    let def = b.def();
-                    if def.light_radius > 0.0 {
-                        // Position LANTERN_POST light cleanly at its elevated glowing amber chamber (+0.625m Y)
-                        let y_off = if b == BlockId::LANTERN_POST {
-                            0.625
-                        } else {
-                            0.5
-                        };
-                        mesh.emitters.push(EmitterLight {
-                            world_pos: (origin + IVec3::new(x as i32, y as i32, z as i32))
-                                .as_vec3()
-                                + Vec3::new(0.5, y_off, 0.5),
-                            color: Vec3::from_array(def.emission),
-                            radius: def.light_radius,
-                        });
-                    }
-                    if b.is_water() {
-                        water_positions.push((x, y, z));
-                    } else if def.subvoxel {
-                        subvoxel_positions.push((x, y, z, b));
-                    } else if def.opaque {
-                        row_mask |= 1u32 << x;
-                    }
-                }
-                opaque_x[y][z] = row_mask;
-            }
-        }
 
-        // Step 2: Binary-culled 2D Greedy Meshing across all 6 faces with Smooth 4-Corner AO + 4-Corner Skylight!
-        let mut mask: [Option<FaceKey>; CHUNK_SIZE * CHUNK_SIZE] = [None; CHUNK_SIZE * CHUNK_SIZE];
+                    let mut v = 0;
+                    while v < CHUNK_SIZE {
+                        let mut u = 0;
+                        while u < CHUNK_SIZE {
+                            let Some(key) = mask[u + v * CHUNK_SIZE] else {
+                                u += 1;
+                                continue;
+                            };
 
-        for face in 0..6usize {
-            for slice in 0..CHUNK_SIZE {
-                mask.fill(None);
-                let mut any_face = false;
+                            let mut w = 1;
+                            while u + w < CHUNK_SIZE && mask[(u + w) + v * CHUNK_SIZE] == Some(key)
+                            {
+                                w += 1;
+                            }
 
-                for v in 0..CHUNK_SIZE {
-                    for u in 0..CHUNK_SIZE {
-                        let (x, y, z) = slice_to_xyz(face, slice, u, v);
-                        if (opaque_x[y][z] & (1u32 << x)) == 0 {
-                            continue;
-                        }
-                        let wp = origin + IVec3::new(x as i32, y as i32, z as i32);
-                        let n_wp = wp + FACE_NORMALS[face];
-                        if nb.get_block(n_wp).is_opaque_full_cube() {
-                            continue;
-                        }
+                            let mut h = 1;
+                            'grow_h: while v + h < CHUNK_SIZE {
+                                for k in 0..w {
+                                    if mask[(u + k) + (v + h) * CHUNK_SIZE] != Some(key) {
+                                        break 'grow_h;
+                                    }
+                                }
+                                h += 1;
+                            }
 
-                        let b = chunk.get(x, y, z);
-                        let def = b.def();
-                        let (ao, sky) = compute_face_ao_and_sky(
-                            &nb,
-                            &sky_field,
-                            IVec3::new(x as i32, y as i32, z as i32),
-                            wp,
-                            face,
-                        );
-                        mask[u + v * CHUNK_SIZE] = Some(FaceKey {
-                            tile: b.tile_for_face(face),
-                            ao,
-                            sky,
-                            rough_u8: (def.roughness.clamp(0.0, 1.0) * 255.0) as u8,
-                            emissive: def.light_radius > 0.0,
-                        });
-                        any_face = true;
-                    }
-                }
-
-                if !any_face {
-                    continue;
-                }
-
-                let mut v = 0;
-                while v < CHUNK_SIZE {
-                    let mut u = 0;
-                    while u < CHUNK_SIZE {
-                        let Some(key) = mask[u + v * CHUNK_SIZE] else {
-                            u += 1;
-                            continue;
-                        };
-
-                        let mut w = 1;
-                        while u + w < CHUNK_SIZE && mask[(u + w) + v * CHUNK_SIZE] == Some(key) {
-                            w += 1;
-                        }
-
-                        let mut h = 1;
-                        'grow_h: while v + h < CHUNK_SIZE {
-                            for k in 0..w {
-                                if mask[(u + k) + (v + h) * CHUNK_SIZE] != Some(key) {
-                                    break 'grow_h;
+                            for dv in 0..h {
+                                for du in 0..w {
+                                    mask[(u + du) + (v + dv) * CHUNK_SIZE] = None;
                                 }
                             }
-                            h += 1;
-                        }
 
-                        for dv in 0..h {
-                            for du in 0..w {
-                                mask[(u + du) + (v + dv) * CHUNK_SIZE] = None;
-                            }
+                            emit_greedy_quad(&mut mesh, face, slice, u, v, w, h, key);
+                            u += w;
                         }
-
-                        emit_greedy_quad(&mut mesh, face, slice, u, v, w, h, key);
-                        u += w;
+                        v += 1;
                     }
-                    v += 1;
+                    debug_assert!(mask.iter().all(|m| m.is_none()));
                 }
             }
-        }
 
-        // Step 3: Mesh sculpted architectural composite blocks & branch clusters (0.25m-0.5m craft, culled & zero Z-fighting!)
-        for (bx, by, bz, block_id) in subvoxel_positions {
-            let wp = origin + IVec3::new(bx as i32, by as i32, bz as i32);
-            let Some(grid) = SubVoxelGrid::for_block(block_id, wp) else {
-                continue;
-            };
-            let sky = sky_field.get_local(bx as i32, by as i32, bz as i32);
-            let roughness = block_id.def().roughness;
-            mesh_subvoxel_block(
-                &mut mesh,
-                wp,
-                Vec3::new(bx as f32, by as f32, bz as f32),
-                &grid,
-                &nb,
-                roughness,
-                sky,
-            );
-        }
+            // Step 3: Mesh sculpted architectural composite blocks & branch clusters (0.25m-0.5m craft, culled & zero Z-fighting!)
+            for &(bx, by, bz, block_id) in subvoxel_positions.iter() {
+                let wp = origin + IVec3::new(bx as i32, by as i32, bz as i32);
+                let Some(grid) = SubVoxelGrid::for_block(block_id, wp) else {
+                    continue;
+                };
+                let sky = sky_field.get_local(bx as i32, by as i32, bz as i32);
+                let roughness = block_id.def().roughness;
+                mesh_subvoxel_block(
+                    &mut mesh,
+                    wp,
+                    Vec3::new(bx as f32, by as f32, bz as f32),
+                    &grid,
+                    &nb,
+                    roughness,
+                    sky,
+                );
+            }
 
-        // Step 4: Mesh exposed water surfaces (slightly recessed at +0.86m so pond banks frame water cleanly!)
-        for (wx, wy, wz) in water_positions {
-            let wp = origin + IVec3::new(wx as i32, wy as i32, wz as i32);
-            let above = nb.get_block(wp + IVec3::Y);
-            if !above.is_water() && !above.is_opaque_full_cube() {
-                let sky = sky_field.get_local(wx as i32, wy as i32 + 1, wz as i32);
-                let x0 = wx as f32;
-                let z0 = wz as f32;
-                let y_top = wy as f32 + 0.86;
+            // Step 4: Mesh exposed volumetric water surfaces (recessed +0.86m top + exposed side curtains & bottom!)
+            let emit_water_quad = |mesh: &mut ChunkMesh,
+                                   corners: [[f32; 3]; 4],
+                                   uvs: [[f32; 2]; 4],
+                                   normal_idx: u8,
+                                   sky: u8| {
                 let base = mesh.water_vertices.len() as u32;
                 let tile = crate::block::tiles::WATER;
-                let corners = [
-                    [x0, y_top, z0],
-                    [x0 + 1.0, y_top, z0],
-                    [x0 + 1.0, y_top, z0 + 1.0],
-                    [x0, y_top, z0 + 1.0],
-                ];
-                let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
                 for i in 0..4 {
                     mesh.water_vertices.push(VoxelVertex::with_all(
-                        corners[i], uvs[i], 2, tile, 3, 0.05, false, false, false, sky,
+                        corners[i], uvs[i], normal_idx, tile, 3, 0.05, false, false, false, sky,
                     ));
                 }
                 mesh.water_indices.extend_from_slice(&[
@@ -771,17 +829,133 @@ pub fn mesh_chunk<S: BlockSampler>(chunk: &Chunk, sampler: &S) -> ChunkMesh {
                     base + 2,
                     base + 3,
                 ]);
+            };
+
+            for &(wx, wy, wz) in water_positions.iter() {
+                let wp = origin + IVec3::new(wx as i32, wy as i32, wz as i32);
+                let above = nb.get_block(wp + IVec3::Y);
+                let x0 = wx as f32;
+                let x1 = x0 + 1.0;
+                let y0 = wy as f32;
+                let z0 = wz as f32;
+                let z1 = z0 + 1.0;
+                let y_top = if above.is_water() { y0 + 1.0 } else { y0 + 0.86 };
+                let v_h = y_top - y0;
+
+                // Top +Y surface (normal_idx = 2) at wy + 0.86 when exposed above
+                if !above.is_water() && !above.is_opaque_full_cube() {
+                    let sky = sky_field.get_local(wx as i32, wy as i32 + 1, wz as i32);
+                    emit_water_quad(
+                        &mut mesh,
+                        [
+                            [x0, y_top, z0],
+                            [x1, y_top, z0],
+                            [x1, y_top, z1],
+                            [x0, y_top, z1],
+                        ],
+                        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                        2,
+                        sky,
+                    );
+                }
+
+                // Bottom -Y face (normal_idx = 3) when exposed below
+                let below = nb.get_block(wp - IVec3::Y);
+                if !below.is_water() && !below.is_opaque_full_cube() {
+                    let sky = sky_field.get_local(wx as i32, wy as i32 - 1, wz as i32);
+                    emit_water_quad(
+                        &mut mesh,
+                        [
+                            [x0, y0, z0],
+                            [x1, y0, z0],
+                            [x1, y0, z1],
+                            [x0, y0, z1],
+                        ],
+                        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                        3,
+                        sky,
+                    );
+                }
+
+                // Vertical side curtains (+X: 0, -X: 1, +Z: 4, -Z: 5) when adjacent to non-water non-opaque blocks
+                let nb_px = nb.get_block(wp + IVec3::X);
+                if !nb_px.is_water() && !nb_px.is_opaque_full_cube() {
+                    let sky = sky_field.get_local(wx as i32 + 1, wy as i32, wz as i32);
+                    emit_water_quad(
+                        &mut mesh,
+                        [
+                            [x1, y0, z0],
+                            [x1, y0, z1],
+                            [x1, y_top, z1],
+                            [x1, y_top, z0],
+                        ],
+                        [[0.0, v_h], [1.0, v_h], [1.0, 0.0], [0.0, 0.0]],
+                        0,
+                        sky,
+                    );
+                }
+
+                let nb_nx = nb.get_block(wp - IVec3::X);
+                if !nb_nx.is_water() && !nb_nx.is_opaque_full_cube() {
+                    let sky = sky_field.get_local(wx as i32 - 1, wy as i32, wz as i32);
+                    emit_water_quad(
+                        &mut mesh,
+                        [
+                            [x0, y0, z0],
+                            [x0, y0, z1],
+                            [x0, y_top, z1],
+                            [x0, y_top, z0],
+                        ],
+                        [[0.0, v_h], [1.0, v_h], [1.0, 0.0], [0.0, 0.0]],
+                        1,
+                        sky,
+                    );
+                }
+
+                let nb_pz = nb.get_block(wp + IVec3::Z);
+                if !nb_pz.is_water() && !nb_pz.is_opaque_full_cube() {
+                    let sky = sky_field.get_local(wx as i32, wy as i32, wz as i32 + 1);
+                    emit_water_quad(
+                        &mut mesh,
+                        [
+                            [x0, y0, z1],
+                            [x1, y0, z1],
+                            [x1, y_top, z1],
+                            [x0, y_top, z1],
+                        ],
+                        [[0.0, v_h], [1.0, v_h], [1.0, 0.0], [0.0, 0.0]],
+                        4,
+                        sky,
+                    );
+                }
+
+                let nb_nz = nb.get_block(wp - IVec3::Z);
+                if !nb_nz.is_water() && !nb_nz.is_opaque_full_cube() {
+                    let sky = sky_field.get_local(wx as i32, wy as i32, wz as i32 - 1);
+                    emit_water_quad(
+                        &mut mesh,
+                        [
+                            [x0, y0, z0],
+                            [x1, y0, z0],
+                            [x1, y_top, z0],
+                            [x0, y_top, z0],
+                        ],
+                        [[1.0, v_h], [0.0, v_h], [0.0, 0.0], [1.0, 0.0]],
+                        5,
+                        sky,
+                    );
+                }
             }
         }
-    }
 
-    // Step 5: Mesh any legacy sparse 0.125m micro-voxels if loaded from an older save file
-    if has_micro {
-        sampler.for_each_micro_block_in_chunk(chunk.coord, &mut |wp, grid| {
-            let local_block = wp - origin;
-            mesh_micro_voxel_block(&mut mesh, wp, local_block, grid, sampler, &sky_field);
-        });
-    }
+        // Step 5: Mesh any legacy sparse 0.125m micro-voxels if loaded from an older save file
+        if has_micro {
+            sampler.for_each_micro_block_in_chunk(chunk.coord, &mut |wp, grid| {
+                let local_block = wp - origin;
+                mesh_micro_voxel_block(&mut mesh, wp, local_block, grid, sampler, &sky_field);
+            });
+        }
+    });
 
     mesh
 }
@@ -862,7 +1036,7 @@ fn mesh_micro_voxel_block<S: BlockSampler>(
     local_block: IVec3,
     grid: &MicroBlockGrid,
     sampler: &S,
-    sky_field: &LocalSkyField,
+    sky_field: &LocalSkyField<'_>,
 ) {
     let base = local_block.as_vec3();
     let s = MICRO_CELL_SIZE;
@@ -1006,7 +1180,7 @@ fn slice_to_xyz(face: usize, slice: usize, u: usize, v: usize) -> (usize, usize,
 /// Computes smooth 4-corner Voxel AO (0..=3) AND smooth 4-corner 3D Skylight (0..=15).
 fn compute_face_ao_and_sky<S: BlockSampler>(
     nb: &ChunkNeighborhood<'_, S>,
-    sky_field: &LocalSkyField,
+    sky_field: &LocalSkyField<'_>,
     local_p: IVec3,
     wp: IVec3,
     face: usize,
@@ -1360,5 +1534,138 @@ fn mesh_subvoxel_block<S: BlockSampler>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::VoxelWorld;
+
+    #[test]
+    fn thread_local_scratch_produces_deterministic_zero_leak_meshes() {
+        let mut world = VoxelWorld::new();
+        // Chunk A: rich mix of solid blocks, water, and sculpted architectural composites
+        for x in 0..8 {
+            for z in 0..8 {
+                world.set_block(IVec3::new(x, 15, z), BlockId::GRASS, false);
+                if (2..6).contains(&x) && (2..6).contains(&z) {
+                    world.set_block(IVec3::new(x, 15, z), BlockId::WATER, false);
+                    world.set_block(IVec3::new(x, 14, z), BlockId::STONE, false);
+                }
+            }
+        }
+        world.set_block(IVec3::new(1, 16, 1), BlockId::CARVED_PILLAR, false);
+        world.set_block(IVec3::new(6, 16, 6), BlockId::LANTERN_POST, false);
+        world.set_block(IVec3::new(3, 16, 1), BlockId::STONE_SLAB, false);
+
+        // Chunk B: a completely different distant chunk to dirty all thread-local scratch buffers
+        for x in 32..40 {
+            for z in 32..40 {
+                world.set_block(IVec3::new(x, 10, z), BlockId::STONE, false);
+                world.set_block(IVec3::new(x, 11, z), BlockId::WATER, false);
+            }
+        }
+        world.set_block(IVec3::new(35, 12, 35), BlockId::TIMBER_BEAM, false);
+
+        let chunk_a = world.get_chunk(IVec3::ZERO).expect("chunk A").clone();
+        let chunk_b = world
+            .get_chunk(IVec3::new(1, 0, 1))
+            .expect("chunk B")
+            .clone();
+
+        let mesh_a1 = mesh_chunk(&chunk_a, &world);
+        let mesh_b = mesh_chunk(&chunk_b, &world);
+        let mesh_a2 = mesh_chunk(&chunk_a, &world);
+
+        assert!(!mesh_a1.vertices.is_empty());
+        assert!(!mesh_a1.water_vertices.is_empty());
+        assert!(!mesh_a1.emitters.is_empty());
+        assert!(!mesh_b.vertices.is_empty());
+
+        // Re-meshing Chunk A after Chunk B reused the exact same thread-local scratch must be bit-identical
+        assert_eq!(mesh_a1.vertices.len(), mesh_a2.vertices.len());
+        assert_eq!(mesh_a1.indices, mesh_a2.indices);
+        assert_eq!(mesh_a1.water_indices, mesh_a2.water_indices);
+        assert_eq!(mesh_a1.emitters.len(), mesh_a2.emitters.len());
+        for (v1, v2) in mesh_a1.vertices.iter().zip(mesh_a2.vertices.iter()) {
+            assert_eq!(v1.pos, v2.pos);
+            assert_eq!(v1.uv, v2.uv);
+            assert_eq!(v1.packed_meta, v2.packed_meta);
+        }
+        for (w1, w2) in mesh_a1
+            .water_vertices
+            .iter()
+            .zip(mesh_a2.water_vertices.iter())
+        {
+            assert_eq!(w1.pos, w2.pos);
+            assert_eq!(w1.uv, w2.uv);
+            assert_eq!(w1.packed_meta, w2.packed_meta);
+        }
+    }
+
+    #[test]
+    fn water_mesher_emits_volumetric_side_and_bottom_faces_with_proper_culling() {
+        // Case 1: Floating isolated water block emits all 6 faces (24 verts, 72 double-sided indices)
+        let mut world = VoxelWorld::new();
+        world.set_block(IVec3::new(4, 20, 4), BlockId::WATER, false);
+        let chunk = world.get_chunk(IVec3::ZERO).expect("chunk").clone();
+        let mesh = mesh_chunk(&chunk, &world);
+
+        assert_eq!(mesh.water_vertices.len(), 24);
+        assert_eq!(mesh.water_indices.len(), 72);
+
+        let mut seen_normals = [0usize; 6];
+        for v in &mesh.water_vertices {
+            let n_idx = (v.packed_meta & 0x7) as usize;
+            let tile = ((v.packed_meta >> 3) & 0xFF) as u8;
+            let sky = ((v.packed_meta >> 24) & 0xF) as u8;
+            assert_eq!(tile, crate::block::tiles::WATER);
+            assert_eq!(sky, 15, "Open-sky isolated water block must have sky=15");
+            seen_normals[n_idx] += 1;
+            assert!(
+                v.pos[1] >= 20.0 - 1e-4 && v.pos[1] <= 20.86 + 1e-4,
+                "Exposed water block Y should span [20.0, 20.86], got {}",
+                v.pos[1]
+            );
+        }
+        assert_eq!(seen_normals, [4, 4, 4, 4, 4, 4]);
+
+        // Case 2: 2-high water column on solid stone floor + stone wall on +X of lower cell
+        let mut world2 = VoxelWorld::new();
+        world2.set_block(IVec3::new(8, 19, 8), BlockId::STONE, false);
+        world2.set_block(IVec3::new(9, 20, 8), BlockId::STONE, false);
+        world2.set_block(IVec3::new(8, 20, 8), BlockId::WATER, false);
+        world2.set_block(IVec3::new(8, 21, 8), BlockId::WATER, false);
+        let chunk2 = world2.get_chunk(IVec3::ZERO).expect("chunk2").clone();
+        let mesh2 = mesh_chunk(&chunk2, &world2);
+
+        // Lower water cell: -X, +Z, -Z (3 faces, reaching full y=21.0; +Y water, -Y stone, +X stone culled)
+        // Upper water cell: +Y, +X, -X, +Z, -Z (5 faces, reaching y=21.86; -Y water culled)
+        assert_eq!(mesh2.water_vertices.len(), 8 * 4);
+        assert_eq!(mesh2.water_indices.len(), 8 * 12);
+
+        // Verify lower side walls seal flush to y = 21.0 where water sits above
+        let lower_side_max_y = mesh2
+            .water_vertices
+            .iter()
+            .filter(|v| v.pos[1] <= 21.01)
+            .map(|v| v.pos[1])
+            .fold(0.0f32, f32::max);
+        assert!(
+            (lower_side_max_y - 21.0).abs() < 1e-4,
+            "Submerged water side walls must reach y_top = wy + 1.0 (got {lower_side_max_y})"
+        );
+
+        // Verify upper water surface stays recessed at wy + 0.86 = 21.86
+        let upper_max_y = mesh2
+            .water_vertices
+            .iter()
+            .map(|v| v.pos[1])
+            .fold(0.0f32, f32::max);
+        assert!(
+            (upper_max_y - 21.86).abs() < 1e-4,
+            "Top water surface must stay at wy + 0.86 (got {upper_max_y})"
+        );
     }
 }

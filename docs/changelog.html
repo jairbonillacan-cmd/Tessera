@@ -1133,6 +1133,13 @@
           <span>TESSERA / BITÁCORA DE CAMPO / CHANGELOG</span>
         </div>
         <nav class="topbar-nav" aria-label="Navegación rápida">
+          <a href="#v0-9-2-alpha">v0.9.2-alpha</a>
+          <a href="#v0-9-1-alpha">v0.9.1-alpha</a>
+          <a href="#v0-9-0-alpha">v0.9.0-alpha</a>
+          <a href="#v0-8-0-alpha">v0.8.0-alpha</a>
+          <a href="#v0-7-0-alpha">v0.7.0-alpha</a>
+          <a href="#v0-6-0-alpha">v0.6.0-alpha</a>
+          <a href="#v0-5-0-alpha">v0.5.0-alpha</a>
           <a href="#v0-4-1-alpha">v0.4.1-alpha</a>
           <a href="#v0-4-0-alpha">v0.4.0-alpha</a>
           <a href="#v0-3-0-alpha">v0.3.0-alpha</a>
@@ -1161,9 +1168,9 @@
           </svg>
           <p class="hero-subtitle">
             Registro técnico y editorial de cada hito de <strong>Tessera</strong> sobre
-            <span lang="en">Devand Engine</span>: motor gráfico Vulkan 1.3/1.4 HDR portable entre Windows y
-            <strong>macOS Apple Silicon (M1–M4 / MoltenVK)</strong>, presets de calidad, atlas PBR 32×32, audio Foley
-            orgánico e identidad visual oficial v2.
+            <span lang="en">Devand Engine</span>: propiedades físicas y dureza por datos en 26 bloques, micro-fragmentos
+            <code>4×4×4</code> de <code>5–7.8 cm</code>, colisiones estrictas anti-solapamiento, agua turquesa legible en
+            todos los ángulos y 10 ADRs en <code>docs/adr/</code>.
           </p>
         </div>
 
@@ -1172,19 +1179,19 @@
           <dl class="telemetry-list">
             <div class="telemetry-item">
               <dt>Versión actual</dt>
-              <dd class="is-patina">v0.4.1-alpha</dd>
+              <dd class="is-patina">v0.9.2-alpha</dd>
             </div>
             <div class="telemetry-item">
-              <dt>Plataformas</dt>
-              <dd>Win64 · macOS M1+</dd>
+              <dt>Fragmentos</dt>
+              <dd>4×4×4 · 1536 chips</dd>
             </div>
             <div class="telemetry-item">
-              <dt>Motor</dt>
-              <dd>Vulkan 1.4 / MoltenVK</dd>
+              <dt>Física &amp; Agua</dt>
+              <dd>26 Bloques · α 0.48–0.92</dd>
             </div>
             <div class="telemetry-item">
-              <dt>Mundo</dt>
-              <dd class="is-bronce">Y -512..=512 · 20 ch</dd>
+              <dt>Arquitectura</dt>
+              <dd class="is-bronce">10 ADRs · Win/macOS</dd>
             </div>
           </dl>
         </aside>
@@ -1206,7 +1213,7 @@
               id="changelog-search"
               class="search-input"
               type="search"
-              placeholder="Buscar macOS, MoltenVK, Retina, cuevas, presets, pilares..."
+              placeholder="Buscar dureza, MaterialClass, 4×4×4, colisiones, agua 0.48, ADR-0010..."
               aria-describedby="filter-status"
             >
             <button
@@ -1246,7 +1253,14 @@
             Mostrando todas las versiones y cambios.
           </p>
           <ul class="version-jump-list" role="list" aria-label="Saltar a una versión">
-            <li><a class="version-jump-link is-active-release" href="#v0-4-1-alpha">v0.4.1-alpha</a></li>
+            <li><a class="version-jump-link is-active-release" href="#v0-9-2-alpha">v0.9.2-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-9-1-alpha">v0.9.1-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-9-0-alpha">v0.9.0-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-8-0-alpha">v0.8.0-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-7-0-alpha">v0.7.0-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-6-0-alpha">v0.6.0-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-5-0-alpha">v0.5.0-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-4-1-alpha">v0.4.1-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-4-0-alpha">v0.4.0-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-3-0-alpha">v0.3.0-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-2-0-alpha">v0.2.0-alpha</a></li>
@@ -1258,14 +1272,830 @@
       </search>
 
       <div class="timeline" id="timeline">
-        <!-- ==================== v0.4.1-alpha ==================== -->
-        <article class="release-card is-featured" id="v0-4-1-alpha" data-version="v0.4.1-alpha">
+        <!-- ==================== v0.9.2-alpha ==================== -->
+        <article class="release-card is-featured" id="v0-9-2-alpha" data-version="v0.9.2-alpha">
           <span class="release-node" aria-hidden="true"></span>
           <header class="release-head">
             <div>
               <div class="release-badges">
-                <span class="version-badge is-patina">v0.4.1-alpha</span>
+                <span class="version-badge is-patina">v0.9.2-alpha</span>
                 <span class="status-pill is-live">En integración actual</span>
+                <span class="status-pill">Dureza de Bloques, Micro-Fragmentos 4×4×4, Colisiones &amp; Agua</span>
+              </div>
+              <h2 class="release-title">Propiedades Físicas por Datos, Micro-Fragmentos 4×4×4, Colisiones Estrictas y Agua Legible</h2>
+              <p class="release-summary">
+                Propiedades físicas y dureza diferenciada en los 26 bloques (<code>MaterialClass</code> / <code>BlockDef</code>),
+                micro-fragmentos <code>4×4×4</code> de <code>5.0–7.8 cm</code> (<code>MAX_ACTIVE_CHIPS = 1536</code>) con
+                descomposición real por celda en compuestos esculpidos, colisiones estrictas anti-solapamiento (margen
+                <code>2 mm</code> y bloqueo de <em>uncrouch</em> bajo losas), agua turquesa-cerúleo visible en ángulos picados
+                (<code>alpha 0.48..=0.92</code>) y <code>ADR-0010</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>Rama de integración activa</span>
+              <span>26 Bloques · 4×4×4 · Agua · ADR-0010</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Propiedades y dureza por datos en los 26 bloques (<code>MaterialClass</code> y <code>BlockDef</code>):</span>
+                    añadidos <code>material</code> (<code>Air</code>, <code>Turf</code>, <code>Soil</code>, <code>Wood</code>,
+                    <code>Stone</code>, <code>Masonry</code>, <code>Foliage</code>, <code>Flora</code>, <code>Lantern</code>,
+                    <code>Fluid</code>), <code>hardness_secs</code>, <code>density</code>, <code>friction</code>,
+                    <code>restitution</code>, <code>shatter_res</code>, <code>breakable</code> y <code>replaceable</code> con
+                    tiempos reales en <code>Story</code> (<code>1.0×</code>: flora <code>0.06–0.12 s</code>, tierra
+                    <code>0.34 s</code>, pasto <code>0.40 s</code>, madera <code>0.65 s</code>, losa <code>0.85 s</code>, piedra
+                    <code>1.12 s</code>, pilar <code>1.24 s</code>, poste de linterna <code>1.30 s</code>) y <code>0.32×</code>
+                    ágil en <code>Freeplay</code>.
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Emisión de caras laterales e inferiores de agua (<code>devand_voxel::mesher</code>):</span>
+                    el agua adyacente a aire o sub-vóxeles genera sus caras laterales e inferiores (<code>y_top = 0.86</code> o
+                    <code>1.0</code>) evitando bordes invisibles o huecos junto a pilares y orillas.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Colisiones estrictas y bloqueo anti-solapamiento (<code>devand_physics</code> + <code>tessera_sim</code>):</span>
+                    corregido el fallo que permitía colocar compuestos esculpidos (<code>CARVED_PILLAR</code>,
+                    <code>LANTERN_POST</code>, <code>STONE_SLAB</code>, <code>TIMBER_BEAM</code>, <code>MOSSY_PLINTH</code>,
+                    <code>BRANCH_CLUSTER</code>) y micro-vóxeles sobre el cuerpo del jugador mediante
+                    <code>BlockId::collect_world_colliders</code> + <code>PlayerController::can_place_colliders</code> con margen
+                    de piel de <code>2 mm</code> (<code>would_aabbs_overlap_entity</code>).
+                  </li>
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Protección de bloques, bloqueo de <em>uncrouch</em> bajo losas y fricción por material:</span>
+                    protección contra sobrescritura de bloques no reemplazables (permitiendo reemplazar <code>WATER</code>),
+                    chequeo contra troncos de árboles, bloqueo de levantarse bajo losas de <code>1.50 m</code>,
+                    <code>resolve_penetration</code> y fricción superficial derivada de cada bloque.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Micro-fragmentos <code>4×4×4</code> de <code>5.0–7.8 cm</code> y descomposición de <code>SubVoxelGrid</code> (<code>chips.rs</code>):</span>
+                    <code>MAX_ACTIVE_CHIPS</code> ampliado de <code>512</code> a <code>1536</code>; los bloques <code>1 m</code>
+                    se fragmentan en <strong>64 micro-vóxeles</strong> (<code>half_size = 0.025..0.039 m</code>,
+                    <code>uv_span = 0.25</code>) con sub-tile <code>32×32</code> exacto por cara, y los compuestos esculpidos
+                    sueltan celdas con su material y emisión propios (p. ej. <code>LANTERN_POST</code> lanza piedra, madera y
+                    ámbar brillante) con rebote por <code>restitution</code> y gravedad <code>0.72×</code> en follaje.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Visibilidad y legibilidad del agua en ángulos picados (<code>shaders/water.slang</code>):</span>
+                    desplazamiento Gerstner acotado a caras superiores, doble contraste normal capilar + atlas <code>WATER</code>,
+                    pigmentos turquesa-cerúleo recalibrados (<code>shallowBedDay</code> / <code>deepColDay</code>), Fresnel
+                    <code>0.11 + 0.89*(1-ndotv)^3.8</code> y rango <strong><code>alpha 0.48..=0.92</code></strong> preservando
+                    claridad subacuática.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Anillo de progreso en retícula (<code>Story</code> + <code>Freeplay</code>) y diagnóstico <code>F3</code>:</span>
+                    el anillo minimalista de minado aparece en ambos modos al picar y el panel <kbd>F3</kbd> muestra el nombre,
+                    clase material y dureza base del objetivo (<code>[Material · Xs]</code>).
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Documentación arquitectónica <code>ADR-0010</code>:</span>
+                    añadido <code>docs/adr/0010-propiedades-dureza-de-bloques-micro-fragmentos-colisiones-y-agua.md</code>
+                    (enlazado en <code>docs/adr/README.md</code>).
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.9.1-alpha ==================== -->
+        <article class="release-card" id="v0-9-1-alpha" data-version="v0.9.1-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.9.1-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Rediseño Anatómico de Personaje &amp; Mano 1ª Persona</span>
+              </div>
+              <h2 class="release-title">Mano de 5 Dedos en 1ª Persona, Personaje 3D en Contrapposto y Viewmodel sin Bandas</h2>
+              <p class="release-summary">
+                Rediseño anatómico completo de la mano en 1ª persona (4 dedos de 2 falanges + pulgar oponible en piel cálida con
+                brazalete de cuero), rostro <code>8×8</code> limpio sin dithering de ajedrez, personaje en 3ª persona con postura
+                <em>contrapposto</em> y volúmenes 3D (faldón, orejas, cejas, gafas delgadas y <code>Spiky</code> en capas),
+                viewmodel libre de bandas de sombra, mano vacía real en <code>Story</code>/<code>Freeplay</code> y
+                <code>ADR-0009</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>Verificada · RX 9060 XT</span>
+              <span>Anatomía 3D · Viewmodel · ADR-0009</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Mano anatómica de 5 dedos en 1ª persona y 4 agarres limpios (<code>avatar.rs</code>):</span>
+                    brazalete corto de cuero 3D con remache de bronce, palma humana cálida en <code>GLOVE_PALM</code> con
+                    <code>TINT_MATTE</code>, <strong>4 dedos individuales de 2 falanges</strong> y pulgar oponible, con 4 agarres
+                    sin penetración en cubos/compuestos, sin oclusión del cristal del Farol Ámbar y sin flotación en flora.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Skin <code>64×64</code> limpio y personaje en 3ª persona con <em>contrapposto</em> y volúmenes 3D (<code>skin.rs</code>, <code>avatar.rs</code>):</span>
+                    eliminados el bloque marrón bajo los ojos, los píxeles de gafas sobre <code>HEAD_FRONT</code> y el dithering
+                    de ajedrez (<code>% 2</code>) en cabello/accesorios; manos descubiertas en tono piel cálido; postura
+                    <em>contrapposto</em> en reposo con suelas exactas en <code>y = 0.0</code>, faldón/cinturón 3D en cadera con
+                    hebilla de bronce, vueltas de bota, orejas y cejas 3D, gafas delgadas y <code>HairStyle::Spiky</code> en 7
+                    mechones biselados en capas.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Cero bandas de sombra en viewmodel (<code>renderer.rs</code>, <code>shaders/avatar.slang</code>):</span>
+                    incorporado <code>ChunkPush</code> (<code>isFirstPerson</code>) con <code>fp_viewport.max_depth = 0.02</code>,
+                    muestreo suave de <code>geomShadow</code> en la posición del jugador y difusión <em>half-Lambert</em> +
+                    relleno sutil desde cámara para distinguir cada falange y oreja manteniendo cuevas cerradas en oscuridad total.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Mano vacía real en <code>Story</code> y <code>Freeplay</code> + vista 3/4 en Skin Studio:</span>
+                    <code>InventoryState::effective_held_block</code> muestra la mano desnuda cuando un slot está vacío o sin
+                    unidades en <code>Story</code>, clic derecho sobre la hotbar del inventario la vacía (<code>BlockId::AIR</code>),
+                    soporte CLI <code>--hold-block air|empty</code> y ángulo inicial 3/4 (<code>turntable_yaw = 0.24</code>) en
+                    <code>skin_studio.rs</code>.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Documentación arquitectónica <code>ADR-0009</code>:</span>
+                    añadido <code>docs/adr/0009-rediseno-anatomico-personaje-y-mano-primera-persona.md</code> (enlazado en
+                    <code>docs/adr/README.md</code>) cubriendo el rediseño anatómico de 5 dedos, <code>skin.rs</code> limpio,
+                    volúmenes 3D en 3ª persona y eliminación de bandas de sombra en el viewmodel.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.9.0-alpha ==================== -->
+        <article class="release-card" id="v0-9-0-alpha" data-version="v0.9.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.9.0-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">GUI Minimalista, Story/Freeplay, Agua &amp; Rendimiento</span>
+              </div>
+              <h2 class="release-title">GUI Minimalista, Modos Historia y Freeplay, Sub-Vóxeles 3×3×3, Agua Celular &amp; Optimización</h2>
+              <p class="release-summary">
+                Limpieza radical anti-slop con Skin Studio exclusivo del Menú Principal, modos de juego
+                <strong>Story</strong> (supervivencia) y <strong>Freeplay</strong> (creativo con doble <kbd>Space</kbd>),
+                fragmentación de bloques en 27 sub-vóxeles texturizados con rebote, agua celular con olas Gerstner, árboles
+                botánicos rediseñados, nubes de 5 niveles, optimizaciones profundas CPU/GPU y <code>ADR-0008</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>Verificada · 29 capturas RX 9060 XT</span>
+              <span>Story/Freeplay · 3×3×3 · Early-Z</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">GUI minimalista anti-slop y Skin Studio exclusivo del Menú Principal:</span>
+                    eliminado el creador de skins del Launcher (<code>tessera_launcher</code>) y del Menú de Pausa para dejarlo
+                    exclusivamente en el Menú Principal (<code>ClientUiState::is_skin_studio_open()</code>); paneles en obsidiana
+                    ahumada redondeados <code>6 px</code>, divisores de <code>1 px</code>, Menú Principal con selector
+                    <code>Story | Freeplay</code> sin subtítulos ni logos redundantes, Inventario compacto de 9 columnas solo con
+                    iconos 3D alineado 1:1 con la barra rápida y HUD sin marcas de agua fijas con desvanecimiento automático de
+                    etiqueta (<code>ui_theme.rs</code>, <code>ui.rs</code>, <code>inventory.rs</code>, <code>chat.rs</code>,
+                    <code>skin_studio.rs</code>).
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Documentación arquitectónica <code>ADR-0008</code>:</span>
+                    añadido <code>docs/adr/0008-minimalismo-ui-modos-historia-freeplay-agua-y-rendimiento.md</code> (enlazado en
+                    <code>docs/adr/README.md</code>) cubriendo la evolución minimalista de UI, modos <code>Story</code>/<code>Freeplay</code>,
+                    agua celular, sub-vóxeles <code>3×3×3</code> y optimizaciones de motor.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Modos <code>Story</code> (Supervivencia) vs <code>Freeplay</code> (Creativo) + doble <kbd>Space</kbd>:</span>
+                    <code>GameMode::Story | Freeplay</code> en <code>WorldMeta</code>, <code>GameSettings</code> y
+                    <code>/gamemode</code> — en <strong>Freeplay</strong>, doble pulsación de <kbd>Space</kbd>
+                    (<code>0.32 s</code>) alterna el vuelo con aterrizaje suave al tocar suelo y colocación infinita; en
+                    <strong>Story</strong>, vuelo bloqueado, minado progresivo por dureza (<code>0.06 s–0.80 s</code>) con arco
+                    indicador en mira, inventario finito con stacks acumulables, daño por caída (<code>&gt; 12 m/s</code>),
+                    oxígeno bajo el agua (<code>12 s</code>) con ahogamiento y reaparición.
+                  </li>
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Corrientes de agua y física de natación mejorada:</span>
+                    <code>sample_water_current</code> empuja suavemente al nadador según el flujo celular, con estabilización
+                    Arquímedes en superficie y salida fluida a orillas de 1 bloque.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Física de agua celular (<code>step_water_flow</code>) y árboles botánicos rediseñados:</span>
+                    caída vertical y expansión horizontal acotada (<code>&lt;= 3</code> bloques) en <code>world.rs</code>;
+                    rediseño completo de los 4 tipos de árbol en <code>flora.rs</code> con copas horizontales
+                    (<code>ry = 0.54 * rx</code>), troncos en S con contrafuertes, abedules gemelos, coníferas con huecos de luz
+                    naturales y arces dorados en lugar de palos muertos.
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Scratch <em>thread-local</em> en <code>mesher.rs</code> (<code>MesherScratch</code>):</span>
+                    reutilización de buffers temporales por hilo durante el meshing paralelo de chunks <code>32³</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Fragmentación en <code>3×3×3</code> sub-vóxeles texturizados con rebote (<code>chips.rs</code>):</span>
+                    cada bloque destruido estalla en hasta 27 mini-vóxeles heredando las 6 caras reales del atlas PBR
+                    (<code>face_tiles: [u8; 6]</code>), cayendo con gravedad <code>-18.5 m/s²</code> y rebotando físicamente
+                    (<code>0.36</code> de restitución) sobre <code>floor_y</code>.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Olas Gerstner de 4 armónicos, nubes de 5 niveles y rendimiento GPU:</span>
+                    olas Gerstner, reflejos modulados por sombras/árboles y cáusticas dobles en <code>water.slang</code>;
+                    macro-variación en <code>voxel.slang</code>; nubes de 5 niveles (<span lang="en">domain-warped 3-octave billow
+                    FBM</span>) con oclusión de grietas y doble Henyey-Greenstein + gradiente Rayleigh/Mie más rico; regiones
+                    <code>32×32 m</code> (<code>PropRegionMesh</code>) con frustum culling en sombras y render principal,
+                    ordenamiento <span lang="en">front-to-back</span> para Early-Z y eliminación de <code>vkDeviceWaitIdle</code>
+                    durante la pintura de skin.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.8.0-alpha ==================== -->
+        <article class="release-card" id="v0-8-0-alpha" data-version="v0.8.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.8.0-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">GUI Artesanal, Iconos 3D &amp; Skin Studio 64×64</span>
+              </div>
+              <h2 class="release-title">GUI Artesanal Tessera v2, Iconos Voxel 3D Isométricos &amp; Skin Studio Píxel a Píxel 64×64</h2>
+              <p class="release-summary">
+                Rediseño completo de la interfaz con tipografía <strong>IBM Plex</strong> embebida, widgets biselados a 45° e
+                <strong>iconos 3D isométricos <code>64×64</code></strong> rasterizados desde el atlas PBR real, además del
+                <strong>Skin Studio de libertad total</strong> (colores RGB/HSV/Hex, pintor píxel a píxel <code>64×64</code> en
+                vivo sobre vista 3D giratoria, biblioteca <code>config/skins/*.png</code>) y <code>ADR-0007</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>104/104 tests · RX 9060 XT</span>
+              <span>GUI v2 · Iconos 3D · Pintor 64²</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Tipografía IBM Plex embebida y sistema artesanal Tessera v2 (<code>ui_theme.rs</code>):</span>
+                    embebidas <code>IBMPlexSans-Regular</code>, <code>IBMPlexSans-SemiBold</code> e
+                    <code>IBMPlexMono-Regular</code> vía <code>include_bytes!</code> (cero fuente default de <code>egui</code>);
+                    paneles de basalto biselados a 45° (<code>chamfered_poly</code>), velos atmosféricos en gradiente
+                    (<code>paint_horizontal_scrim</code>), divisores de incisión escalonada y widgets pintados a medida
+                    (<code>cta_button</code>, <code>nav_item</code>, <code>toggle_switch</code>, <code>slider_row</code>,
+                    <code>pill_tab</code>, <code>preset_card</code>).
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Menú Principal cinematográfico, Chat flotante, Inventario y Ajustes por pestañas:</span>
+                    eliminados los botones grises pesados del Menú Principal y el recuadro gris permanente del Chat (ahora
+                    flotante con auto-desvanecimiento), renovado el Inventario con pestañas e inspector 3D y reorganizados los
+                    Ajustes en pestañas limpias (<code>ui.rs</code>, <code>inventory.rs</code>, <code>chat.rs</code>).
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Skin Studio de libertad total: Diseñador RGB + Pintor Píxel a Píxel <code>64×64</code> (<code>skin_studio.rs</code>) + Biblioteca <code>config/skins/</code>:</span>
+                    8 canales RGB libres con selector HSV 2D + Hex <code>#RRGGBB</code>, 8 plantillas, 7 peinados 3D
+                    (<code>Spiky</code> y <code>None</code> añadidos), 6 estilos de vestimenta (<code>OutfitStyle</code>), 4
+                    estilos de ojos (<code>EyeStyle</code>), lentes 3D (<code>show_glasses</code>), brazos delgados
+                    (<code>slim_arms</code>) y <code>Randomize</code>; pintor interactivo con zoom por zona (<code>Head</code>,
+                    <code>Torso</code>, <code>Arms</code>, <code>Legs</code>, <code>Full 64×64</code>), lápiz <code>1–3 px</code>
+                    Bresenham, relleno acotado a la cara UV, cuentagotas, sombreado/iluminado, borrador, <code>Mirror X</code>,
+                    Undo/Redo de 64 pasos, vista 3D giratoria (<code>Full Body</code> / <code>Head Zoom</code> / <code>Back</code>)
+                    y biblioteca <code>config/skins/*.png</code> compartida 1:1 con el Tessera Launcher.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Documentación arquitectónica <code>ADR-0007</code>:</span>
+                    añadido <code>docs/adr/0007-gui-editorial-y-estudio-de-skins-pixel-a-pixel.md</code> (enlazado en
+                    <code>docs/adr/README.md</code>) justificando IBM Plex + widgets custom sobre <code>egui</code>, iconos 3D
+                    CPU <code>64×64</code> desde el atlas PBR y subida directa GPU vs biblioteca <code>.png</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Iconos voxel 3D isométricos reales <code>64×64</code> desde el atlas PBR (<code>block_icons.rs</code>):</span>
+                    rasterizador CPU que genera iconos reales a partir de <code>build_pbr_texture_suite</code> — proyección
+                    isométrica 2:1 de 3 caras para bloques sólidos, sub-vóxeles <code>4×4×4</code> reales para compuestos
+                    esculpidos (<code>CARVED_PILLAR</code>, <code>LANTERN_POST</code>, <code>STONE_SLAB</code>,
+                    <code>TIMBER_BEAM</code>, <code>MOSSY_PLINTH</code>) y sprites botánicos con sombra suave, eliminando dibujos
+                    planos en Hotbar e Inventario.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Subida directa de skin en vivo a GPU sin E/S en disco (<code>update_player_skin_rgba</code>):</span>
+                    <code>TesseraRenderer::update_player_skin_rgba</code> transfiere el lienzo <code>64×64</code> en memoria
+                    directamente a <code>uSkinTex</code> para reflejar cada pincelada al instante sobre el Explorador 3D giratorio
+                    con soporte para <code>slim_arms</code>, lentes 3D y nuevos peinados.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.7.0-alpha ==================== -->
+        <article class="release-card" id="v0-7-0-alpha" data-version="v0.7.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.7.0-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Skins 64×64, Mano PBR 32×32 &amp; Luz 3.5:1</span>
+              </div>
+              <h2 class="release-title">Skins 64×64, Mano Ergonómica PBR 32×32, Luz Diurna 3.5:1 &amp; Pixel Art Luminoso</h2>
+              <p class="release-summary">
+                Sistema completo de skins <code>64×64</code> con personalización en Launcher y <strong>Live 3D Turntable</strong>
+                en juego, mano en primera persona rediseñada sosteniendo bloques, compuestos, linternas y flora PBR
+                <code>32×32</code> reales, iluminación diurna <code>3.5:1</code> con SSS en follaje, pixel art sereno con
+                normales suaves y <code>ADR-0006</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>89/89 tests · RX 9060 XT</span>
+              <span>Skins 64² · PBR Mano · 3.5:1</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Pixel art <code>32×32</code> sereno, luminoso y con normales suaves:</span>
+                    césped aterciopelado bañado por el sol, tierra cálida, camino ocre-arena y agua aguamarina clara
+                    (<code>pixel_terrain.rs</code>); piedra caliza clara/musgosa con mortero suave gris medio de <code>1 px</code>
+                    (cero zanjas negras), roble miel y <code>AMBER_LANTERN</code> crema-dorada (<code>pixel_masonry.rs</code>);
+                    copas luminosas (<code>avg_luma &gt;= 105</code>), abedul marfil y flora nítida (<code>pixel_flora.rs</code>),
+                    junto a relieve normal Sobel contenido (<code>0.35..0.90</code> en <code>atlas.rs</code>).
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Luz diurna natural <code>3.5:1</code>, SSS en follaje y AgX limpio <code>pow 1.0</code>:</span>
+                    relación <code>3.5:1</code> entre luz solar cálida neutra (<code>0.91</code>) y ambiente hemisférico azul cielo
+                    luminoso <code>(0.34, 0.50, 0.72)</code> + rebote cálido de tierra <code>(0.24, 0.21, 0.16)</code>,
+                    <span lang="en">wrap diffuse</span> + translucidez SSS a contraluz en hojas, cielo azul nórdico, nubes blanco
+                    nieve y curva AgX sin aplastamiento gamma (<code>pow 1.0</code>), manteniendo cuevas selladas 100 % oscuras
+                    (<code>skyLight == 0</code>).
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Personaje con skin <code>64×64</code>, mano ergonómica a <code>~36°</code> y bloques PBR <code>32×32</code> reales:</span>
+                    atlas <code>uSkinTex</code> (<code>binding(6, 0)</code>, filtrado <code>NEAREST</code>) unificado con
+                    <code>uAlbedoArray</code>/<code>uNormalArray</code>/<code>uMaterialArray</code> en un <code>AvatarVertex</code> de
+                    52 bytes — soporte de 5 peinados 3D (<code>Windswept</code>, <code>ShortCrop</code>, <code>LongCloak</code>,
+                    <code>Braided</code>, <code>Hooded</code>), carga de PNG <code>64×64</code> y <code>64×32</code> heredados, y
+                    4 agarres en primera persona (mano vacía, bloques/compuestos <code>SubVoxelGrid</code> PBR reales, linterna
+                    colgante con péndulo y flora botánica cruzada con recorte alfa).
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Personalización completa de skin en Launcher y juego (Live 3D Turntable):</span>
+                    <code>PlayerSkinConfig</code> con 5 presets (<code>TesseraExplorer</code>, <code>BasaltRanger</code>,
+                    <code>BirchBotanist</code>, <code>EmberForger</code>, <code>NightNomad</code>), piel, peinado, pelo, ojos,
+                    atuendo, bufanda, mochila y PNG personalizado en <code>settings.ron</code>; pestaña
+                    <strong>Player Skin Studio</strong> en el Launcher con retrato pixel-art <code>12×16</code> en vivo y
+                    personalizador en Menú Principal y Pausa con vista previa <strong>Live 3D Turntable</strong>.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Documentación arquitectónica <code>ADR-0006</code>:</span>
+                    añadido <code>docs/adr/0006-sistema-de-skins-y-objetos-texturizados-en-mano.md</code> (enlazado en
+                    <code>docs/adr/README.md</code>) cubriendo el pipeline unificado de 52 bytes, skins procedurales + PNG
+                    <code>64×64</code>/<code>64×32</code> e iluminación <code>3.5:1</code>.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.6.0-alpha ==================== -->
+        <article class="release-card" id="v0-6-0-alpha" data-version="v0.6.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.6.0-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Pixel Art 32×32, Luz Natural, GUI &amp; ADRs</span>
+              </div>
+              <h2 class="release-title">Pixel Art Artesanal 32×32, Iluminación Natural, GUI Editorial, Intro Devand &amp; ADRs</h2>
+              <p class="release-summary">
+                Rediseño visual artesanal en 3 módulos de pixel art PBR <code>32×32</code>, recalibración completa de la
+                iluminación diurna hacia tonos naturales sin quemados, intro cinematográfico de Devand exclusivamente con
+                logo (cero textos), GUI editorial Tessera v2 y 5 Architecture Decision Records en <code>docs/adr/</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>80/80 tests · RX 9060 XT</span>
+              <span>PBR 32² · Luz Natural · ADRs</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Pixel Art Artesanal <code>32×32</code> por 3 especialistas:</span>
+                    reconstrucción modular de las 20 capas × 3 canales PBR en <code>pixel_terrain.rs</code> (césped con flecos,
+                    tierra orgánica, camino con guijarros/hojas, agua), <code>pixel_masonry.rs</code> (sillares biselados,
+                    cojines de musgo, corteza/anillos de roble, Linterna Ámbar en hierro forjado) y
+                    <code>pixel_flora.rs</code> (racimos de hojas, abedul marfil y sprites botánicos con recorte limpio),
+                    integrados por <code>atlas.rs</code>.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Iluminación natural y realista (sin quemados ni brillo plástico):</span>
+                    luz solar diurna neutra <code>(1.00, 0.96, 0.90)</code> reservando el dorado para atardeceres reales,
+                    exposición equilibrada (<code>0.94</code>), curva AgX contenida (<code>pow 1.07</code>, saturación
+                    <code>1.05</code>), Bloom selectivo fino (umbral <code>~1.75</code>), materiales secos auténticamente mate,
+                    Ground-Bounce GI calmado, Linternas Ámbar cálidas tipo vela (<code>(1.00, 0.72, 0.42)</code>) y rostro/túnica
+                    del Explorador armonizados en <code>avatar.slang</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Intro cinematográfico de Devand solo con logo (cero textos):</span>
+                    coreografía de 4 fases sobre obsidiana <code>#090909</code> en <code>intro.rs</code> — trama halftone radial
+                    viva, cierre de corchetes L con estela y destello, barrido de luz sobre
+                    <code>devand-isologo-blanco.png</code> y disolución suave al Menú Principal sin ningún texto superpuesto.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">GUI Editorial Tessera v2 y Launcher unificado:</span>
+                    píldora Basalto legible en hotbar, incisiones Bronce en menús e inventario, Inspector de ítems, Chat y panel
+                    <kbd>F3</kbd> pulidos con acentos Pátina, y Launcher v2 bilingüe unificado con <em>Release news</em>
+                    conectado directamente a <code>CHANGELOG.md</code>.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Architecture Decision Records (<code>docs/adr/</code>):</span>
+                    5 ADRs en formato MADR (<code>ADR-0001</code> a <code>ADR-0005</code> + índice <code>docs/adr/README.md</code>)
+                    documentando motor Rust/Vulkan/Slang/macOS, mundo vertical/Rayon/bloques esculpidos, iluminación natural/pixel
+                    art PBR/nubes, audio procedural/pausa determinista e identidad visual/GUI/intro.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.5.0-alpha ==================== -->
+        <article class="release-card" id="v0-5-0-alpha" data-version="v0.5.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.5.0-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Pulido Total · 0 Bloques Nuevos</span>
+              </div>
+              <h2 class="release-title">Pulido Total &amp; Explorador Tessera v2</h2>
+              <p class="release-summary">
+                <strong>Cero bloques ni ítems nuevos</strong>: entrega dedicada al pulido integral de arte, personaje,
+                atmósfera, claro inicial, sensación de control y ambiente sonoro — encabezada por el nuevo
+                <strong>Explorador Tessera v2</strong> articulado en 2 segmentos con sombras reales proyectadas y recibidas.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>Verificada · RX 9060 XT</span>
+              <span>Pulido Integral · 18 ítems</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Explorador Tessera v2 articulado en 2 segmentos con sombras reales y PBR:</span>
+                    codos y rodillas reales con tobillos plantados al suelo, parpadeo natural de ojos, bufanda de 4 segmentos
+                    animada por velocidad y vuelo, mochila de lona con manta Hueso enrollada y brújula de bronce, animaciones
+                    completas (reposo, caminata, sprint, agachado, salto/aterrizaje elástico, nado y vuelo), manga/mano
+                    enguantada en primera persona, <strong>sombras proyectadas en tiempo real en 3ra persona</strong>
+                    (<code>vsAvatarShadow</code>) y recepción de sombras CSM + PBR metálico/cuero/tela en <code>avatar.slang</code>.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Atmósfera, agua, nubes y texturas PBR <code>32×32</code> refinadas:</span>
+                    follaje y césped más armónicos y pictóricos sin ruido pixelado, sillares/corteza/linternas con biseles
+                    normales más profundos, borde luminoso plateado (<span lang="en">silver-lining</span>) en nubes, espuma
+                    animada en orillas y muros junto al agua, destellos GGX sin parpadeo lejano y curva editorial
+                    <span lang="en">AgX Punchy</span> + CAS calibrada.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Bosques esculpidos y claro inicial artesanal (0 bloques nuevos):</span>
+                    raíces ensanchadas en robles, abedules, pinos y troncos secos, poda automática garantizando
+                    <strong>cero voxeles de hojas flotantes</strong>, eliminación de plataformas flotantes reemplazada por un
+                    puente/arco de ruina 100 % anclado a tierra, y estanque de 3 bloques de profundidad con pilotes de madera y
+                    linternas de ámbar sumergidas.
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Caída suave de luz solar bajo techos y arcos:</span>
+                    atenuación direccional refinada en <code>LocalSkyField</code> (<code>-1</code>/bloque cerca del cielo
+                    abierto para degradados suaves bajo el pabellón y el puente de ruina; <code>-2</code>/bloque en interiores
+                    profundos y cuevas selladas manteniendo <code>sky_light == 0.0</code> en <code>Y = -287</code>).
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Sensación de control y cámara refinadas:</span>
+                    <span lang="en">coyote time</span> y <span lang="en">jump buffer</span> de <code>0.10 s</code>,
+                    interpolación suave de altura ocular al agacharse (<code>1.62 m ↔ 1.30 m</code>), amortiguación asimétrica
+                    de cámara en 3ra persona (acercamiento instantáneo ante paredes, retorno suave al despejar), fase de nado
+                    y compresión elástica al aterrizar (<code>landing_squash</code>).
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="audio">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="audio" aria-hidden="true"></span>
+                    Audio
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="audio">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Ambiente sonoro vivo y 4 variantes Foley sin repetición:</span>
+                    brisa sutil del bosque en superficie, viento de altura a partir de <code>85 m</code>, quietud subterránea
+                    en cuevas cerradas y transición sumergida, todo 100 % congelable al pausar con <kbd>ESC</kbd>; banco Foley
+                    ampliado a <strong>4 variantes no repetitivas</strong> por evento con cadencia estéreo L/R natural en pasos.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Retícula reactiva Pátina, órbita de menú limpia y CI actualizado:</span>
+                    punto central Pátina en la mira al apuntar a bloques/flora, acento superior en el slot activo del hotbar con
+                    transición suave <code>equip_dip</code> al cambiar de ítem, órbita escénica despejada en el Menú Principal y
+                    actualización de <code>.github/workflows/ci.yml</code> a <code>actions/checkout@v5</code>.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.4.1-alpha ==================== -->
+        <article class="release-card" id="v0-4-1-alpha" data-version="v0.4.1-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.4.1-alpha</span>
+                <span class="status-pill">Commit ac4e86d</span>
                 <span class="status-pill">macOS Apple Silicon (M1–M4) &amp; CI</span>
               </div>
               <h2 class="release-title">Portabilidad Nativa macOS Apple Silicon (M1 / MoltenVK), Retina y CI ARM64</h2>
@@ -1273,12 +2103,12 @@
                 Adaptación integral de <code>devand_rhi</code>, <code>devand_render</code>, cliente y launcher para
                 <strong>macOS Apple Silicon (M1–M4)</strong> sobre MoltenVK, con escalado Retina 2× HiDPI, desplazamiento
                 suave en <span lang="en">trackpad</span>, lanzador nativo <code>Launch_Tessera.command</code>, script
-                <code>scripts/setup_macos.sh</code> y CI oficial en GitHub Actions para Windows y <code>macos-14</code>.
+                <code>scripts/setup_macos.sh</code> y CI oficial en GitHub Actions para Windows y <code>macos-latest</code>.
               </p>
             </div>
             <div class="release-meta">
               <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
-              <span>Rama de integración activa</span>
+              <span>Hash <code>ac4e86d</code> · 57/57 tests</span>
               <span>Win64 · macOS ARM64</span>
             </div>
           </header>
