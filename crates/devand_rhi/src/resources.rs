@@ -63,23 +63,33 @@ impl GpuBuffer {
         )?;
         staging.write_bytes(bytes);
 
-        let dst = Self::new(
+        let dst = match Self::new(
             ctx,
             size,
             usage | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
             name,
-        )?;
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                staging.destroy(ctx);
+                return Err(e);
+            }
+        };
 
-        ctx.immediate_submit(|cmd| {
+        let submit_res = ctx.immediate_submit(|cmd| {
             let region = vk::BufferCopy::default().size(bytes.len() as vk::DeviceSize);
             unsafe {
                 ctx.device
                     .cmd_copy_buffer(cmd, staging.handle, dst.handle, &[region]);
             }
-        })?;
+        });
 
         staging.destroy(ctx);
+        if let Err(e) = submit_res {
+            dst.destroy(ctx);
+            return Err(e);
+        }
         Ok(dst)
     }
 
@@ -93,11 +103,11 @@ impl GpuBuffer {
     }
 
     pub fn destroy(mut self, ctx: &VulkanContext) {
-        if let Some(alloc) = self.allocation.take() {
-            let _ = ctx.allocator.lock().unwrap().free(alloc);
-        }
         unsafe {
             ctx.device.destroy_buffer(self.handle, None);
+        }
+        if let Some(alloc) = self.allocation.take() {
+            let _ = ctx.allocator.lock().unwrap().free(alloc);
         }
     }
 }
@@ -668,7 +678,7 @@ impl GpuImage {
         )?;
         staging.write_bytes(rgba);
 
-        ctx.immediate_submit(|cmd| {
+        let submit_res = ctx.immediate_submit(|cmd| {
             transition_image_layout(
                 &ctx.device,
                 cmd,
@@ -707,8 +717,9 @@ impl GpuImage {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 vk::ImageAspectFlags::COLOR,
             );
-        })?;
+        });
         staging.destroy(ctx);
+        submit_res?;
         Ok(())
     }
 

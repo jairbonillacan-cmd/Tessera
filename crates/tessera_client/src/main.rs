@@ -1,11 +1,13 @@
 mod brand;
 mod chat;
 mod intro;
+mod inventory;
 mod keybind;
 mod ui;
 
 use brand::{load_tessera_window_icon, BrandTextures};
 use chat::{execute_chat_line, ChatState};
+use devand_audio::{AudioEngine, SoundMaterial};
 use devand_core::config::{FpsLimit, GameSettings};
 use devand_core::launch::LaunchOptions;
 use devand_core::paths::AppPaths;
@@ -14,15 +16,16 @@ use devand_core::world_meta::{create_world, ensure_default_world, list_worlds};
 use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME, SIM_TICK_HZ, STUDIO_NAME};
 use devand_physics::{controller::CameraMatrices, CameraMode, MoveInput};
 use devand_render::{AvatarRenderState, FirstPersonItemState, RenderSceneInput, TesseraRenderer};
-use devand_voxel::{BlockId, EmitterLight, HOTBAR_BLOCKS};
+use devand_voxel::{BlockId, EmitterLight};
 use glam::{Mat4, Vec3};
+use inventory::{InventoryState, HOTBAR_SIZE};
 use keybind::{keycode_to_str, pretty_key_name, ControlAction};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tessera_sim::TesseraSim;
+use tessera_sim::{SimSoundEvent, TesseraSim};
 use tracing::{error, info};
 use ui::{
     configure_devand_egui_style, draw_client_ui, ClientUiState, MenuSubPanel, ScreenState, UiAction,
@@ -33,6 +36,9 @@ use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScroll
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+
+const RMB_PLACE_REPEAT_SECS: f32 = 0.18;
+const LMB_BREAK_REPEAT_SECS: f32 = 0.24;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -130,12 +136,23 @@ fn main() -> anyhow::Result<()> {
         };
     }
     if let Some(slot) = launch.hold_slot_override {
-        sim.selected_slot = slot.min(HOTBAR_BLOCKS.len() - 1);
+        sim.selected_slot = slot.min(HOTBAR_SIZE - 1);
     }
     // Pre-stream immediate chunks around any overridden spawn location
     sim.stream_chunks_around_player(96);
 
     let ui_state = ClientUiState::new(launch.skip_intro, launch.skip_menu, settings.show_debug_hud);
+
+    let audio = if is_auto_capture {
+        AudioEngine::new_headless(48_000)
+    } else {
+        AudioEngine::new()
+    };
+    audio.set_volumes(
+        settings.master_volume,
+        settings.sfx_volume,
+        settings.audio_muted,
+    );
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -144,8 +161,10 @@ fn main() -> anyhow::Result<()> {
         paths,
         settings,
         sim,
+        audio,
         ui_state,
         chat: ChatState::default(),
+        inventory: InventoryState::default(),
         brand: BrandTextures::default(),
         window: None,
         renderer: None,
@@ -155,9 +174,16 @@ fn main() -> anyhow::Result<()> {
         metrics: FrameMetrics::default(),
         start_time: Instant::now(),
         last_frame: Instant::now(),
+        world_elapsed: 0.0,
+        paused_alpha: 0.0,
         keys_down: HashSet::new(),
+        mouse_delta: (0.0, 0.0),
+        rmb_held: false,
+        rmb_repeat_timer: 0.0,
+        lmb_held: false,
+        lmb_repeat_timer: 0.0,
         jump_just_pressed: false,
-        toggle_fly_pressed: false,
+        fly_toggle_just_pressed: false,
         cursor_locked: false,
         pending_screenshot: None,
         auto_capture_path: launch.capture_path.map(PathBuf::from),
@@ -173,8 +199,10 @@ struct TesseraApp {
     paths: AppPaths,
     settings: GameSettings,
     sim: TesseraSim,
+    audio: AudioEngine,
     ui_state: ClientUiState,
     chat: ChatState,
+    inventory: InventoryState,
     brand: BrandTextures,
     window: Option<Arc<Window>>,
     renderer: Option<TesseraRenderer>,
@@ -184,9 +212,18 @@ struct TesseraApp {
     metrics: FrameMetrics,
     start_time: Instant,
     last_frame: Instant,
+    /// Gameplay-only elapsed clock: advances strictly in `ScreenState::Playing` and freezes 100% when paused.
+    world_elapsed: f32,
+    /// Snapshotted fixed-timestep interpolation alpha frozen on entering `ScreenState::Paused`.
+    paused_alpha: f32,
     keys_down: HashSet<KeyCode>,
+    mouse_delta: (f32, f32),
+    rmb_held: bool,
+    rmb_repeat_timer: f32,
+    lmb_held: bool,
+    lmb_repeat_timer: f32,
     jump_just_pressed: bool,
-    toggle_fly_pressed: bool,
+    fly_toggle_just_pressed: bool,
     cursor_locked: bool,
     pending_screenshot: Option<PathBuf>,
     auto_capture_path: Option<PathBuf>,
@@ -222,9 +259,185 @@ impl TesseraApp {
         action.keycode(&self.settings.keybindings) == Some(code)
     }
 
+    fn is_key_bound_to_other_action(&self, code: KeyCode, excluded: ControlAction) -> bool {
+        ControlAction::ALL
+            .iter()
+            .copied()
+            .filter(|&a| a != excluded)
+            .any(|a| self.matches_action(a, code))
+    }
+
+    #[inline]
+    fn selected_block(&self) -> BlockId {
+        self.inventory.selected_block(self.sim.selected_slot)
+    }
+
+    fn sync_audio_volumes(&self) {
+        self.audio.set_volumes(
+            self.settings.master_volume,
+            self.settings.sfx_volume,
+            self.settings.audio_muted,
+        );
+    }
+
+    fn sync_renderer_quality(&mut self) {
+        if let Some(r) = &mut self.renderer {
+            r.set_vsync(self.settings.vsync);
+            r.set_quality_tiers(
+                self.settings.shader_quality.as_tier_u32(),
+                self.settings.shadow_quality.as_tier_u32(),
+                self.settings.cloud_quality.as_tier_u32(),
+                self.settings.bloom_enabled,
+            );
+        }
+    }
+
+    fn dispatch_sim_events(&mut self) {
+        for ev in self.sim.drain_sound_events() {
+            match ev {
+                SimSoundEvent::BlockBreak {
+                    pos,
+                    block,
+                    is_micro,
+                } => {
+                    self.audio
+                        .play_block_break(SoundMaterial::from_block(block), pos, is_micro);
+                }
+                SimSoundEvent::BlockPlace {
+                    pos,
+                    block,
+                    is_micro,
+                } => {
+                    self.audio
+                        .play_block_place(SoundMaterial::from_block(block), pos, is_micro);
+                }
+                SimSoundEvent::FloraBreak { pos, block } => {
+                    self.audio
+                        .play_block_break(SoundMaterial::from_block(block), pos, true);
+                }
+                SimSoundEvent::Footstep {
+                    pos,
+                    block,
+                    sprinting,
+                } => {
+                    self.audio
+                        .play_footstep(SoundMaterial::from_block(block), pos, sprinting);
+                }
+                SimSoundEvent::Jump { pos } => {
+                    self.audio.play_jump(pos);
+                }
+                SimSoundEvent::Land {
+                    pos,
+                    block,
+                    impact_speed,
+                } => {
+                    self.audio
+                        .play_land(SoundMaterial::from_block(block), pos, impact_speed);
+                }
+                SimSoundEvent::WaterSplash { pos, intensity } => {
+                    self.audio.play_water_splash(pos, intensity);
+                }
+                SimSoundEvent::SwimStroke { pos } => {
+                    self.audio.play_swim_stroke(pos);
+                }
+            }
+        }
+
+        let chips = self.sim.drain_break_chips();
+        if let Some(renderer) = &mut self.renderer {
+            for chip in chips {
+                renderer.spawn_break_chips_textured(chip.pos, chip.tile_idx, chip.sky_light);
+            }
+        }
+    }
+
+    fn clear_mouse_buttons(&mut self) {
+        self.rmb_held = false;
+        self.rmb_repeat_timer = 0.0;
+        self.lmb_held = false;
+        self.lmb_repeat_timer = 0.0;
+    }
+
+    fn enter_pause(&mut self) {
+        // Snapshot the exact interpolation alpha so mid-air jumps freeze with ZERO screen shake!
+        self.paused_alpha = self.timestep.alpha();
+        self.ui_state.screen = ScreenState::Paused;
+        self.ui_state.sub_panel = MenuSubPanel::Home;
+        self.ui_state.listening_rebind = None;
+        self.chat.close();
+        self.inventory.close();
+        self.keys_down.clear();
+        self.mouse_delta = (0.0, 0.0);
+        self.clear_mouse_buttons();
+        self.jump_just_pressed = false;
+        self.fly_toggle_just_pressed = false;
+        let _ = self.sim.drain_sound_events();
+        let _ = self.sim.drain_break_chips();
+        self.audio.set_paused(true);
+        self.audio.set_underwater(false);
+        self.set_cursor_locked(false);
+    }
+
+    fn resume_from_pause(&mut self) {
+        self.ui_state.screen = ScreenState::Playing;
+        self.ui_state.sub_panel = MenuSubPanel::Home;
+        self.ui_state.listening_rebind = None;
+        self.keys_down.clear();
+        self.mouse_delta = (0.0, 0.0);
+        self.clear_mouse_buttons();
+        self.jump_just_pressed = false;
+        self.fly_toggle_just_pressed = false;
+        self.audio.set_paused(false);
+        // Reset frame clock on resume so there is ZERO dt spike after spending time paused.
+        // We intentionally keep `self.timestep`'s accumulator intact so resuming continues
+        // seamlessly from `self.paused_alpha` without even a 1-frame snap.
+        self.last_frame = Instant::now();
+        if self.auto_capture_path.is_none() {
+            self.set_cursor_locked(true);
+        }
+    }
+
+    fn open_inventory(&mut self) {
+        if self.ui_state.screen != ScreenState::Playing {
+            return;
+        }
+        self.chat.close();
+        self.inventory.open();
+        self.audio.play_inventory_toggle(true);
+        self.keys_down.clear();
+        self.mouse_delta = (0.0, 0.0);
+        self.clear_mouse_buttons();
+        self.jump_just_pressed = false;
+        self.fly_toggle_just_pressed = false;
+        self.set_cursor_locked(false);
+    }
+
+    fn close_inventory(&mut self) {
+        let was_open = self.inventory.open;
+        self.inventory.close();
+        if was_open {
+            self.audio.play_inventory_toggle(false);
+        }
+        self.keys_down.clear();
+        self.mouse_delta = (0.0, 0.0);
+        self.clear_mouse_buttons();
+        self.jump_just_pressed = false;
+        self.fly_toggle_just_pressed = false;
+        if self.ui_state.screen == ScreenState::Playing && self.auto_capture_path.is_none() {
+            self.set_cursor_locked(true);
+        }
+    }
+
+    fn request_fly_toggle(&mut self) {
+        self.fly_toggle_just_pressed = true;
+    }
+
     fn finish_intro(&mut self) {
         self.ui_state.screen = self.ui_state.after_intro_screen;
         self.timestep.reset();
+        self.paused_alpha = 0.0;
+        self.mouse_delta = (0.0, 0.0);
+        self.last_frame = Instant::now();
         if self.ui_state.screen == ScreenState::Playing && self.auto_capture_path.is_none() {
             self.set_cursor_locked(true);
         }
@@ -236,38 +449,70 @@ impl TesseraApp {
                 UiAction::IntroFinished => {
                     self.finish_intro();
                 }
-                UiAction::Play | UiAction::Resume => {
+                UiAction::Play => {
+                    self.audio.play_ui_click();
+                    self.audio.set_paused(false);
                     self.ui_state.screen = ScreenState::Playing;
                     self.ui_state.sub_panel = MenuSubPanel::Home;
                     self.ui_state.listening_rebind = None;
+                    self.chat.close();
+                    self.inventory.close();
+                    self.keys_down.clear();
+                    self.mouse_delta = (0.0, 0.0);
+                    self.clear_mouse_buttons();
+                    self.jump_just_pressed = false;
                     self.timestep.reset();
-                    self.set_cursor_locked(true);
+                    self.paused_alpha = 0.0;
+                    self.last_frame = Instant::now();
+                    if self.auto_capture_path.is_none() {
+                        self.set_cursor_locked(true);
+                    }
                 }
-                UiAction::SaveWorld => match self.sim.save_world() {
-                    Ok(n) => self
-                        .ui_state
-                        .notify(format!("Saved world ({n} modified chunks)")),
-                    Err(e) => self.ui_state.notify(format!("Save failed: {e}")),
-                },
+                UiAction::Resume => {
+                    self.audio.play_ui_click();
+                    self.resume_from_pause();
+                }
+                UiAction::SaveWorld => {
+                    self.audio.play_ui_click();
+                    match self.sim.save_world() {
+                        Ok(n) => self
+                            .ui_state
+                            .notify(format!("Saved world ({n} modified chunks)")),
+                        Err(e) => self.ui_state.notify(format!("Save failed: {e}")),
+                    }
+                }
                 UiAction::ResetWorld => {
+                    self.audio.play_ui_click();
                     if let Some(r) = &mut self.renderer {
                         r.clear_chunks();
                     }
                     self.sim.reset_current_world();
+                    let _ = self.sim.drain_sound_events();
+                    let _ = self.sim.drain_break_chips();
+                    self.timestep.reset();
+                    self.paused_alpha = 0.0;
+                    self.mouse_delta = (0.0, 0.0);
                     self.ui_state
                         .notify("Woodland flat world reset to fresh playground");
                 }
                 UiAction::SwitchWorld(meta) => {
+                    self.audio.play_ui_click();
                     if let Some(r) = &mut self.renderer {
                         r.clear_chunks();
                     }
                     self.settings.last_world_id = Some(meta.id.clone());
                     let _ = self.settings.save(&self.paths.settings_file);
                     self.sim.switch_world(meta);
+                    let _ = self.sim.drain_sound_events();
+                    let _ = self.sim.drain_break_chips();
+                    self.timestep.reset();
+                    self.paused_alpha = 0.0;
+                    self.mouse_delta = (0.0, 0.0);
                     self.ui_state
                         .notify(format!("Loaded world: {}", self.sim.world_meta.name));
                 }
                 UiAction::CreateWorld { name, seed } => {
+                    self.audio.play_ui_click();
                     match create_world(&self.paths.worlds_dir, &name, seed) {
                         Ok(meta) => {
                             if let Some(r) = &mut self.renderer {
@@ -276,6 +521,11 @@ impl TesseraApp {
                             self.settings.last_world_id = Some(meta.id.clone());
                             let _ = self.settings.save(&self.paths.settings_file);
                             self.sim.switch_world(meta);
+                            let _ = self.sim.drain_sound_events();
+                            let _ = self.sim.drain_break_chips();
+                            self.timestep.reset();
+                            self.paused_alpha = 0.0;
+                            self.mouse_delta = (0.0, 0.0);
                             self.ui_state
                                 .notify(format!("Created world: {}", self.sim.world_meta.name));
                         }
@@ -283,43 +533,66 @@ impl TesseraApp {
                     }
                 }
                 UiAction::ReturnToMainMenu => {
+                    self.audio.play_ui_click();
+                    self.audio.set_paused(false);
+                    self.audio.set_underwater(false);
                     let _ = self.sim.save_world();
+                    let _ = self.sim.drain_sound_events();
+                    let _ = self.sim.drain_break_chips();
                     self.ui_state.screen = ScreenState::MainMenu;
                     self.ui_state.sub_panel = MenuSubPanel::Home;
                     self.ui_state.listening_rebind = None;
+                    self.chat.close();
+                    self.inventory.close();
                     self.keys_down.clear();
+                    self.mouse_delta = (0.0, 0.0);
+                    self.clear_mouse_buttons();
+                    self.jump_just_pressed = false;
                     self.set_cursor_locked(false);
                 }
                 UiAction::SettingsChanged => {
+                    self.sync_audio_volumes();
                     self.sim.set_render_distance(self.settings.render_distance);
-                    if let Some(r) = &mut self.renderer {
-                        r.set_vsync(self.settings.vsync);
-                    }
+                    self.sync_renderer_quality();
                     let _ = self.settings.save(&self.paths.settings_file);
                 }
                 UiAction::ChatSubmitted(line) => {
-                    let elapsed = (Instant::now() - self.start_time).as_secs_f32();
                     let changed = execute_chat_line(
                         &line,
                         &mut self.chat,
                         &mut self.sim,
                         &mut self.settings,
-                        elapsed,
+                        self.world_elapsed,
                     );
                     if changed {
+                        self.sync_audio_volumes();
                         self.sim.set_render_distance(self.settings.render_distance);
-                        if let Some(r) = &mut self.renderer {
-                            r.set_vsync(self.settings.vsync);
-                        }
+                        self.sync_renderer_quality();
                         let _ = self.settings.save(&self.paths.settings_file);
                     }
                     self.chat.close();
                     self.keys_down.clear();
-                    if self.ui_state.screen == ScreenState::Playing && self.auto_capture_path.is_none() {
+                    self.mouse_delta = (0.0, 0.0);
+                    if self.ui_state.screen == ScreenState::Playing
+                        && !self.inventory.open
+                        && self.auto_capture_path.is_none()
+                    {
                         self.set_cursor_locked(true);
                     }
                 }
+                UiAction::CloseInventory => {
+                    self.close_inventory();
+                }
+                UiAction::SelectHotbarSlot(slot) => {
+                    let clamped = slot.min(HOTBAR_SIZE - 1);
+                    self.sim.selected_slot = clamped;
+                    self.audio.play_hotbar_tick();
+                }
+                UiAction::UiClick => {
+                    self.audio.play_ui_click();
+                }
                 UiAction::Quit => {
+                    self.audio.play_ui_click();
                     let _ = self.sim.save_world();
                     let _ = self.settings.save(&self.paths.settings_file);
                     if let Some(r) = self.renderer.take() {
@@ -335,80 +608,150 @@ impl TesseraApp {
         let frame_start = Instant::now();
         let frame_dt = (frame_start - self.last_frame).as_secs_f64();
         self.last_frame = frame_start;
-        let elapsed = (frame_start - self.start_time).as_secs_f32();
+        let clamped_dt = frame_dt.clamp(0.0, 0.1) as f32;
+        let real_elapsed = (frame_start - self.start_time).as_secs_f32();
         self.metrics.record_frame(frame_dt as f32);
         self.ui_state.tick_timers(frame_dt as f32);
-        self.chat.tick(frame_dt as f32);
 
-        // Optional Dynamic Day/Night Cycle
-        if self.settings.day_cycle_enabled
-            && self.auto_capture_path.is_none()
-            && self.ui_state.screen == ScreenState::Playing
-        {
-            self.day_cycle_angle = (self.day_cycle_angle
-                + frame_dt as f32 * 0.055 * self.settings.day_cycle_speed.clamp(0.1, 8.0))
-                % std::f32::consts::TAU;
-            self.settings.sun_elevation = self.day_cycle_angle.sin() * 58.0 + 14.0;
-            self.settings.sun_azimuth =
-                (142.0 + self.day_cycle_angle.to_degrees() * 0.5).rem_euclid(360.0);
-        }
-
-        // 1. Fixed 60 Hz Simulation Step
-        // IMPORTANT: Edge-triggered inputs (`jump_just_pressed`, `toggle_fly_pressed`) are ONLY
-        // consumed when a 60 Hz simulation tick actually runs — preventing dropped Space taps at >60 FPS!
-        let sim_start = Instant::now();
         let is_playing = self.ui_state.screen == ScreenState::Playing;
-        let allow_input = is_playing && !self.chat.open && self.auto_capture_path.is_none();
-        if !allow_input {
-            self.jump_just_pressed = false;
-            self.toggle_fly_pressed = false;
-        }
+        self.audio.set_paused(self.ui_state.screen == ScreenState::Paused);
 
-        let forward_axis = if allow_input {
-            (self.is_action_down(ControlAction::MoveForward) as i32
-                - self.is_action_down(ControlAction::MoveBackward) as i32) as f32
-        } else {
-            0.0
-        };
-        let right_axis = if allow_input {
-            (self.is_action_down(ControlAction::MoveRight) as i32
-                - self.is_action_down(ControlAction::MoveLeft) as i32) as f32
-        } else {
-            0.0
-        };
-        let jump_held = allow_input && self.is_action_down(ControlAction::Jump);
-        let sneak = allow_input && self.is_action_down(ControlAction::Sneak);
-        let sprint = allow_input && self.is_action_down(ControlAction::Sprint);
+        // 1. World Clock, Day/Night Cycle, Chat Fade & Fixed 60 Hz Simulation Step
+        // STRICT PAUSE GUARANTEE: ONLY advance `world_elapsed`, day/night cycle, chat fade ages,
+        // and `timestep.advance(...)` when `ScreenState::Playing`! When `Paused`, everything in
+        // the 3D world freezes 100% motionless with zero mid-air interpolation tremor.
+        let alpha = if is_playing {
+            self.world_elapsed += clamped_dt;
+            self.chat.tick(clamped_dt);
 
-        let sim = &mut self.sim;
-        let jump_edge = &mut self.jump_just_pressed;
-        let fly_edge = &mut self.toggle_fly_pressed;
-        let alpha = self.timestep.advance(frame_dt, |dt| {
-            let move_input = if allow_input {
-                let mi = MoveInput {
-                    forward: forward_axis,
-                    right: right_axis,
-                    jump_held,
-                    jump_just_pressed: *jump_edge,
-                    sprint,
-                    sneak,
-                    fly_up: jump_held,
-                    fly_down: sneak,
-                    toggle_fly: *fly_edge,
-                };
-                *jump_edge = false;
-                *fly_edge = false;
-                mi
+            if self.settings.day_cycle_enabled && self.auto_capture_path.is_none() {
+                self.day_cycle_angle = (self.day_cycle_angle
+                    + clamped_dt * 0.055 * self.settings.day_cycle_speed.clamp(0.1, 8.0))
+                    % std::f32::consts::TAU;
+                self.settings.sun_elevation = self.day_cycle_angle.sin() * 58.0 + 14.0;
+                self.settings.sun_azimuth =
+                    (142.0 + self.day_cycle_angle.to_degrees() * 0.5).rem_euclid(360.0);
+            }
+
+            let allow_input =
+                !self.chat.open && !self.inventory.open && self.auto_capture_path.is_none();
+            if allow_input && self.cursor_locked {
+                if self.mouse_delta != (0.0, 0.0) {
+                    let (dx, dy) = self.mouse_delta;
+                    self.mouse_delta = (0.0, 0.0);
+                    self.sim
+                        .player_mut()
+                        .apply_mouse_delta(dx, dy, self.settings.mouse_sensitivity);
+                }
             } else {
-                MoveInput::default()
+                self.mouse_delta = (0.0, 0.0);
+                self.jump_just_pressed = false;
+            }
+
+            let forward_axis = if allow_input {
+                (self.is_action_down(ControlAction::MoveForward) as i32
+                    - self.is_action_down(ControlAction::MoveBackward) as i32) as f32
+            } else {
+                0.0
             };
-            sim.tick(move_input, dt, is_playing);
-        });
-        self.metrics.sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;
+            let right_axis = if allow_input {
+                (self.is_action_down(ControlAction::MoveRight) as i32
+                    - self.is_action_down(ControlAction::MoveLeft) as i32) as f32
+            } else {
+                0.0
+            };
+            let jump_held = allow_input && self.is_action_down(ControlAction::Jump);
+            let sneak = allow_input && self.is_action_down(ControlAction::Sneak);
+            let sprint = allow_input && self.is_action_down(ControlAction::Sprint);
+
+            let sim_start = Instant::now();
+            let was_flying = self.sim.player().flying;
+            let sim = &mut self.sim;
+            let jump_edge = &mut self.jump_just_pressed;
+            let fly_edge = &mut self.fly_toggle_just_pressed;
+            let sim_alpha = self.timestep.advance(frame_dt, |dt| {
+                let move_input = if allow_input {
+                    let mi = MoveInput {
+                        forward: forward_axis,
+                        right: right_axis,
+                        jump_held,
+                        jump_just_pressed: *jump_edge,
+                        sprint,
+                        sneak,
+                        fly_up: jump_held,
+                        fly_down: sneak,
+                        toggle_fly: *fly_edge,
+                    };
+                    *jump_edge = false;
+                    *fly_edge = false;
+                    mi
+                } else {
+                    MoveInput::default()
+                };
+                sim.tick(move_input, dt, true);
+            });
+            let now_flying = self.sim.player().flying;
+            if now_flying != was_flying {
+                self.ui_state.notify(if now_flying {
+                    "Flight Mode: ON"
+                } else {
+                    "Flight Mode: OFF"
+                });
+            }
+            self.metrics.sim_ms = sim_start.elapsed().as_secs_f32() * 1000.0;
+
+            // Smooth hold-Right-Click auto-place (~0.18 s) and hold-Left-Click repeat break (~0.24 s)
+            if allow_input && self.cursor_locked {
+                if self.rmb_held {
+                    self.rmb_repeat_timer -= clamped_dt;
+                    if self.rmb_repeat_timer <= 0.0 {
+                        self.rmb_repeat_timer = RMB_PLACE_REPEAT_SECS;
+                        let block = self.selected_block();
+                        if self.sim.place_block_at_aim(block) {
+                            self.sim.player_mut().trigger_arm_swing();
+                        }
+                    }
+                }
+                if self.lmb_held {
+                    self.lmb_repeat_timer -= clamped_dt;
+                    if self.lmb_repeat_timer <= 0.0 {
+                        self.lmb_repeat_timer = LMB_BREAK_REPEAT_SECS;
+                        if self.sim.break_aimed_block() {
+                            self.sim.player_mut().trigger_arm_swing();
+                        }
+                    }
+                }
+            } else {
+                self.clear_mouse_buttons();
+            }
+
+            self.dispatch_sim_events();
+            sim_alpha
+        } else {
+            self.mouse_delta = (0.0, 0.0);
+            self.clear_mouse_buttons();
+            self.jump_just_pressed = false;
+            self.fly_toggle_just_pressed = false;
+            self.metrics.sim_ms = 0.0;
+            if matches!(
+                self.ui_state.screen,
+                ScreenState::MainMenu | ScreenState::DevandIntro
+            ) {
+                // Allow scenic menu backdrop chunks to finish streaming without ticking simulation.
+                self.sim.stream_chunks_around_player(8);
+            }
+            self.paused_alpha
+        };
 
         // 2. Upload newly meshed chunks (parallelized with rayon!), unload far chunks & upload props
-        let mesh_budget = if self.auto_capture_path.is_some() { 32 } else { 16 };
-        let dirty_meshes = self.sim.build_dirty_meshes(mesh_budget);
+        // Drain all dirty chunks on initial frame / auto-capture, capped at 14/frame during live gameplay
+        // so high-speed flight stays silky-smooth without frame hitches.
+        let mesh_budget = if self.rendered_frames == 0 || self.auto_capture_path.is_some() {
+            None
+        } else {
+            Some(14)
+        };
+        let dirty_meshes = self.sim.take_dirty_meshes(mesh_budget);
         let unloaded = self.sim.take_unloaded_chunks();
         if let Some(renderer) = &mut self.renderer {
             if !unloaded.is_empty() {
@@ -451,11 +794,12 @@ impl TesseraApp {
                 ctx,
                 &mut self.ui_state,
                 &mut self.chat,
+                &mut self.inventory,
                 &self.brand,
                 &mut self.settings,
                 &self.sim,
                 &self.metrics,
-                elapsed,
+                self.world_elapsed,
             );
         });
         egui_winit.handle_platform_output(&window, full_output.platform_output);
@@ -480,6 +824,18 @@ impl TesseraApp {
             }
         }
 
+        // Menu/Intro scenic showcase orbits gently on `real_elapsed`;
+        // Playing AND Paused strictly use `self.world_elapsed` (100% frozen while Paused!).
+        let render_elapsed = if matches!(
+            self.ui_state.screen,
+            ScreenState::MainMenu | ScreenState::DevandIntro
+        ) {
+            real_elapsed
+        } else {
+            self.world_elapsed
+        };
+        let held_block = self.selected_block();
+
         if let Some(renderer) = &mut self.renderer {
             let aspect = (swap_w.max(1) as f32) / (swap_h.max(1) as f32);
             let mut extra_lights: Vec<EmitterLight> = Vec::with_capacity(2);
@@ -489,7 +845,7 @@ impl TesseraApp {
                     self.ui_state.screen,
                     ScreenState::MainMenu | ScreenState::DevandIntro
                 ) {
-                    let angle = elapsed * 0.11;
+                    let angle = render_elapsed * 0.11;
                     let target = Vec3::new(0.0, 18.8, -2.5);
                     let eye = target + Vec3::new(angle.cos() * 23.0, 7.6, angle.sin() * 23.0);
                     let view = Mat4::look_at_rh(eye, target, Vec3::Y);
@@ -518,11 +874,9 @@ impl TesseraApp {
                         self.settings.head_bob,
                     );
                     let interp_pos = player.prev_pos.lerp(player.pos, alpha);
-                    let held_block =
-                        HOTBAR_BLOCKS[self.sim.selected_slot.min(HOTBAR_BLOCKS.len() - 1)];
 
-                    // Real-time held Amber Lantern dynamic light (illuminates dark caves & trees live!)
-                    if held_block == BlockId::AMBER_LANTERN {
+                    // Real-time held Amber Lantern / Stone Lantern Post dynamic light!
+                    if held_block == BlockId::AMBER_LANTERN || held_block == BlockId::LANTERN_POST {
                         let look = player.look_direction();
                         let right = look.cross(Vec3::Y).normalize_or_zero();
                         let light_pos = interp_pos
@@ -532,7 +886,11 @@ impl TesseraApp {
                         extra_lights.push(EmitterLight {
                             world_pos: light_pos,
                             color: Vec3::new(1.0, 0.56, 0.16),
-                            radius: 13.0,
+                            radius: if held_block == BlockId::LANTERN_POST {
+                                14.0
+                            } else {
+                                13.0
+                            },
                         });
                     }
 
@@ -551,7 +909,7 @@ impl TesseraApp {
                                 sprinting: player.sprinting,
                                 flying: player.flying,
                                 swing_progress: player.swing_progress,
-                                elapsed_secs: elapsed,
+                                elapsed_secs: render_elapsed,
                                 held_block,
                             }),
                             None,
@@ -566,12 +924,14 @@ impl TesseraApp {
                                 gait_phase: player.gait_phase,
                                 gait_blend: player.gait_blend,
                                 swing_progress: player.swing_progress,
-                                elapsed_secs: elapsed,
+                                elapsed_secs: render_elapsed,
                             }),
                         )
                     };
 
-                    let sel = if self.ui_state.screen == ScreenState::Playing {
+                    let sel = if self.ui_state.screen == ScreenState::Playing
+                        && !self.inventory.open
+                    {
                         self.sim
                             .aimed_hit
                             .map(|h| (h.selection_min, h.selection_max))
@@ -581,10 +941,41 @@ impl TesseraApp {
                     (cam, interp_pos, sel, avatar, fp_item)
                 };
 
+            let camera_underwater = matches!(
+                self.ui_state.screen,
+                ScreenState::Playing | ScreenState::Paused
+            ) && self
+                .sim
+                .player()
+                .is_eye_underwater(&self.sim.voxel_world, camera.eye);
+            renderer.set_camera_underwater(camera_underwater);
+
+            let player_sky_light = if matches!(
+                self.ui_state.screen,
+                ScreenState::MainMenu | ScreenState::DevandIntro
+            ) {
+                1.0
+            } else {
+                self.sim.player_sky_light()
+            };
+            renderer.set_player_sky_light(player_sky_light);
+
+            // Sync 3D audio listener basis & underwater Butterworth low-pass filter
+            let mut listener_right = camera.forward.cross(Vec3::Y);
+            if listener_right.length_squared() < 1e-6 {
+                listener_right = Vec3::X;
+            } else {
+                listener_right = listener_right.normalize();
+            }
+            self.audio
+                .update_listener(camera.eye, camera.forward, listener_right);
+            self.audio
+                .set_underwater(camera_underwater && self.ui_state.screen == ScreenState::Playing);
+
             let scene_input = RenderSceneInput {
                 camera,
                 shadow_focus,
-                elapsed_secs: elapsed,
+                elapsed_secs: render_elapsed,
                 sun_elevation_deg: self.settings.sun_elevation,
                 sun_azimuth_deg: self.settings.sun_azimuth,
                 god_rays_strength: self.settings.god_rays_strength,
@@ -669,7 +1060,7 @@ impl ApplicationHandler for TesseraApp {
         );
         let phys = window.inner_size();
 
-        let renderer = TesseraRenderer::new(
+        let mut renderer = TesseraRenderer::new(
             window.display_handle().unwrap().as_raw(),
             window.window_handle().unwrap().as_raw(),
             phys.width.max(1),
@@ -679,6 +1070,12 @@ impl ApplicationHandler for TesseraApp {
             &self.paths.shaders_dir,
         )
         .expect("Failed to initialize Vulkan 1.3/1.4 renderer");
+        renderer.set_quality_tiers(
+            self.settings.shader_quality.as_tier_u32(),
+            self.settings.shadow_quality.as_tier_u32(),
+            self.settings.cloud_quality.as_tier_u32(),
+            self.settings.bloom_enabled,
+        );
 
         configure_devand_egui_style(&self.egui_ctx);
         let egui_winit = egui_winit::State::new(
@@ -729,10 +1126,12 @@ impl ApplicationHandler for TesseraApp {
                 }
             }
             WindowEvent::Focused(false) => {
-                self.keys_down.clear();
+                self.clear_mouse_buttons();
                 if self.ui_state.screen == ScreenState::Playing {
-                    self.ui_state.screen = ScreenState::Paused;
-                    self.set_cursor_locked(false);
+                    self.enter_pause();
+                } else {
+                    self.keys_down.clear();
+                    self.mouse_delta = (0.0, 0.0);
                 }
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
@@ -742,7 +1141,7 @@ impl ApplicationHandler for TesseraApp {
                 if key_ev.state == ElementState::Pressed {
                     let fresh = !key_ev.repeat;
 
-                    // 1. Skip Devand Intro cleanly on Space / Enter / Escape
+                    // 1. Devand Intro: ONLY Space / Enter / Escape skips intro; ignore all gameplay keys!
                     if self.ui_state.screen == ScreenState::DevandIntro {
                         if fresh
                             && matches!(code, KeyCode::Space | KeyCode::Enter | KeyCode::Escape)
@@ -774,56 +1173,81 @@ impl ApplicationHandler for TesseraApp {
                         return;
                     }
 
-                    // 3. When chat input is open, Esc cancels chat and all typing goes straight to egui!
+                    // 3. Main Menu: strictly ignore F3, T, /, E, I, F, and hotbar keys 1-9!
+                    if self.ui_state.screen == ScreenState::MainMenu {
+                        if fresh {
+                            if code == KeyCode::Escape {
+                                self.ui_state.sub_panel = MenuSubPanel::Home;
+                            } else if !self.egui_ctx.wants_keyboard_input() {
+                                if code == KeyCode::F2 {
+                                    self.queue_screenshot();
+                                } else if self.matches_action(ControlAction::ToggleFullscreen, code)
+                                {
+                                    self.toggle_fullscreen();
+                                }
+                            }
+                        }
+                        return;
+                    }
+
+                    // 4. Paused: Escape returns to Pause Home or resumes cleanly; ignore gameplay keys!
+                    if self.ui_state.screen == ScreenState::Paused {
+                        if fresh {
+                            if code == KeyCode::Escape {
+                                if self.ui_state.sub_panel != MenuSubPanel::Home {
+                                    self.ui_state.sub_panel = MenuSubPanel::Home;
+                                } else {
+                                    self.resume_from_pause();
+                                }
+                            } else if code == KeyCode::F2 {
+                                self.queue_screenshot();
+                            } else if self.matches_action(ControlAction::ToggleFullscreen, code) {
+                                self.toggle_fullscreen();
+                            }
+                        }
+                        return;
+                    }
+
+                    // 5. Playing with Chat open: Esc cancels chat and all typing goes straight to egui!
                     if self.chat.open {
                         if fresh && code == KeyCode::Escape {
                             self.chat.close();
                             self.keys_down.clear();
-                            if self.ui_state.screen == ScreenState::Playing
-                                && self.auto_capture_path.is_none()
-                            {
+                            self.mouse_delta = (0.0, 0.0);
+                            if self.auto_capture_path.is_none() {
                                 self.set_cursor_locked(true);
                             }
                         }
                         return;
                     }
 
+                    // 6. Playing with Inventory open: Esc closes inventory BEFORE pausing;
+                    // Inventory key (E / I) closes when search box is not focused; typing & 1-9 go straight to egui!
+                    if self.inventory.open {
+                        if fresh {
+                            if code == KeyCode::Escape {
+                                self.close_inventory();
+                            } else if !self.inventory.search_focused
+                                && (self.matches_action(ControlAction::Inventory, code)
+                                    || matches!(code, KeyCode::KeyE | KeyCode::KeyI))
+                            {
+                                self.close_inventory();
+                            }
+                        }
+                        return;
+                    }
+
+                    // 7. Active 3D Gameplay (`ScreenState::Playing`)
                     self.keys_down.insert(code);
 
                     if fresh {
                         if code == KeyCode::Escape {
-                            match self.ui_state.screen {
-                                ScreenState::Playing => {
-                                    self.ui_state.screen = ScreenState::Paused;
-                                    self.ui_state.sub_panel = MenuSubPanel::Home;
-                                    self.keys_down.clear();
-                                    self.set_cursor_locked(false);
-                                }
-                                ScreenState::Paused => {
-                                    self.ui_state.screen = ScreenState::Playing;
-                                    self.ui_state.sub_panel = MenuSubPanel::Home;
-                                    self.timestep.reset();
-                                    self.set_cursor_locked(true);
-                                }
-                                ScreenState::MainMenu => {
-                                    self.ui_state.sub_panel = MenuSubPanel::Home;
-                                }
-                                ScreenState::DevandIntro => {}
-                            }
+                            self.enter_pause();
                             return;
                         }
 
                         if code == KeyCode::F2 {
-                            let ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0);
-                            self.pending_screenshot = Some(
-                                self.paths
-                                    .root_dir
-                                    .join("screenshots")
-                                    .join(format!("tessera_{ms}.png")),
-                            );
+                            self.queue_screenshot();
                         } else if self.matches_action(ControlAction::ToggleDebugHud, code)
                             || code == KeyCode::F3
                         {
@@ -831,43 +1255,57 @@ impl ApplicationHandler for TesseraApp {
                             self.settings.show_debug_hud = self.ui_state.show_debug_hud;
                             let _ = self.settings.save(&self.paths.settings_file);
                         } else if self.matches_action(ControlAction::ToggleFullscreen, code) {
-                            if let Some(win) = &self.window {
-                                self.settings.fullscreen = !self.settings.fullscreen;
-                                win.set_fullscreen(if self.settings.fullscreen {
-                                    Some(Fullscreen::Borderless(None))
-                                } else {
-                                    None
-                                });
-                            }
-                        } else if self.ui_state.screen == ScreenState::Playing {
-                            if code == KeyCode::KeyT {
-                                self.chat.open_with("");
-                                self.keys_down.clear();
-                                self.set_cursor_locked(false);
-                            } else if code == KeyCode::Slash {
-                                self.chat.open_with("/");
-                                self.keys_down.clear();
-                                self.set_cursor_locked(false);
-                            } else if self.matches_action(ControlAction::ToggleHideHud, code) {
-                                self.ui_state.hide_hud = !self.ui_state.hide_hud;
-                            } else if self.matches_action(ControlAction::CycleCamera, code)
-                                || code == KeyCode::F5
-                            {
-                                let mode = self.sim.cycle_camera();
-                                self.ui_state.notify(format!("Camera: {}", mode.label()));
-                            } else if self.matches_action(ControlAction::ToggleFly, code) {
-                                self.toggle_fly_pressed = true;
-                            } else if self.matches_action(ControlAction::Jump, code) {
-                                self.jump_just_pressed = true;
-                            } else {
-                                match code {
-                                    KeyCode::Digit1 => self.sim.selected_slot = 0,
-                                    KeyCode::Digit2 => self.sim.selected_slot = 1,
-                                    KeyCode::Digit3 => self.sim.selected_slot = 2,
-                                    KeyCode::Digit4 => self.sim.selected_slot = 3,
-                                    KeyCode::Digit5 => self.sim.selected_slot = 4,
-                                    KeyCode::Digit6 => self.sim.selected_slot = 5,
-                                    _ => {}
+                            self.toggle_fullscreen();
+                        } else if self.matches_action(ControlAction::Inventory, code)
+                            || matches!(code, KeyCode::KeyE | KeyCode::KeyI)
+                        {
+                            self.open_inventory();
+                        } else if code == KeyCode::KeyT {
+                            self.chat.open_with("");
+                            self.keys_down.clear();
+                            self.mouse_delta = (0.0, 0.0);
+                            self.clear_mouse_buttons();
+                            self.set_cursor_locked(false);
+                        } else if code == KeyCode::Slash {
+                            self.chat.open_with("/");
+                            self.keys_down.clear();
+                            self.mouse_delta = (0.0, 0.0);
+                            self.clear_mouse_buttons();
+                            self.set_cursor_locked(false);
+                        } else if self.matches_action(ControlAction::ToggleHideHud, code) {
+                            self.ui_state.hide_hud = !self.ui_state.hide_hud;
+                        } else if self.matches_action(ControlAction::CycleCamera, code)
+                            || code == KeyCode::F5
+                        {
+                            let mode = self.sim.cycle_camera();
+                            self.ui_state.notify(format!("Camera: {}", mode.label()));
+                        } else if self.matches_action(ControlAction::ToggleFly, code)
+                            || (code == KeyCode::KeyF
+                                && !self.is_key_bound_to_other_action(
+                                    KeyCode::KeyF,
+                                    ControlAction::ToggleFly,
+                                ))
+                        {
+                            self.request_fly_toggle();
+                        } else if self.matches_action(ControlAction::Jump, code) {
+                            self.jump_just_pressed = true;
+                        } else {
+                            let new_slot = match code {
+                                KeyCode::Digit1 => Some(0),
+                                KeyCode::Digit2 => Some(1),
+                                KeyCode::Digit3 => Some(2),
+                                KeyCode::Digit4 => Some(3),
+                                KeyCode::Digit5 => Some(4),
+                                KeyCode::Digit6 => Some(5),
+                                KeyCode::Digit7 => Some(6),
+                                KeyCode::Digit8 => Some(7),
+                                KeyCode::Digit9 => Some(8),
+                                _ => None,
+                            };
+                            if let Some(slot) = new_slot {
+                                if self.sim.selected_slot != slot {
+                                    self.sim.selected_slot = slot;
+                                    self.audio.play_hotbar_tick();
                                 }
                             }
                         }
@@ -877,6 +1315,20 @@ impl ApplicationHandler for TesseraApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Released {
+                    match button {
+                        MouseButton::Right => {
+                            self.rmb_held = false;
+                            self.rmb_repeat_timer = 0.0;
+                        }
+                        MouseButton::Left => {
+                            self.lmb_held = false;
+                            self.lmb_repeat_timer = 0.0;
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 if self.ui_state.screen == ScreenState::DevandIntro
                     && state == ElementState::Pressed
                 {
@@ -885,6 +1337,7 @@ impl ApplicationHandler for TesseraApp {
                 }
                 if self.ui_state.screen == ScreenState::Playing
                     && !self.chat.open
+                    && !self.inventory.open
                     && !consumed_by_ui
                     && state == ElementState::Pressed
                 {
@@ -894,20 +1347,31 @@ impl ApplicationHandler for TesseraApp {
                     }
                     match button {
                         MouseButton::Left => {
+                            self.lmb_held = true;
+                            self.lmb_repeat_timer = LMB_BREAK_REPEAT_SECS;
                             self.sim.player_mut().trigger_arm_swing();
-                            self.sim.break_aimed_block();
+                            if self.sim.break_aimed_block() {
+                                self.dispatch_sim_events();
+                            }
                         }
                         MouseButton::Right => {
-                            let block = HOTBAR_BLOCKS[self.sim.selected_slot];
+                            self.rmb_held = true;
+                            self.rmb_repeat_timer = RMB_PLACE_REPEAT_SECS;
+                            let block = self.selected_block();
                             self.sim.player_mut().trigger_arm_swing();
-                            self.sim.place_block_at_aim(block);
+                            if self.sim.place_block_at_aim(block) {
+                                self.dispatch_sim_events();
+                            }
                         }
                         _ => {}
                     }
                 }
             }
             WindowEvent::MouseWheel { delta, .. }
-                if self.ui_state.screen == ScreenState::Playing && !consumed_by_ui =>
+                if self.ui_state.screen == ScreenState::Playing
+                    && !self.chat.open
+                    && !self.inventory.open
+                    && !consumed_by_ui =>
             {
                 let scroll = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
@@ -915,9 +1379,11 @@ impl ApplicationHandler for TesseraApp {
                 };
                 if scroll > 0.1 {
                     self.sim.selected_slot =
-                        (self.sim.selected_slot + HOTBAR_BLOCKS.len() - 1) % HOTBAR_BLOCKS.len();
+                        (self.sim.selected_slot + HOTBAR_SIZE - 1) % HOTBAR_SIZE;
+                    self.audio.play_hotbar_tick();
                 } else if scroll < -0.1 {
-                    self.sim.selected_slot = (self.sim.selected_slot + 1) % HOTBAR_BLOCKS.len();
+                    self.sim.selected_slot = (self.sim.selected_slot + 1) % HOTBAR_SIZE;
+                    self.audio.play_hotbar_tick();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -933,10 +1399,14 @@ impl ApplicationHandler for TesseraApp {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if self.ui_state.screen == ScreenState::Playing && self.cursor_locked {
+        if self.ui_state.screen == ScreenState::Playing
+            && self.cursor_locked
+            && !self.chat.open
+            && !self.inventory.open
+        {
             if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-                let mut p = self.sim.player_mut();
-                p.apply_mouse_delta(dx as f32, dy as f32, self.settings.mouse_sensitivity);
+                self.mouse_delta.0 += dx as f32;
+                self.mouse_delta.1 += dy as f32;
             }
         }
     }
@@ -944,6 +1414,91 @@ impl ApplicationHandler for TesseraApp {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(win) = &self.window {
             win.request_redraw();
+        }
+    }
+}
+
+impl TesseraApp {
+    fn queue_screenshot(&mut self) {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        self.pending_screenshot = Some(
+            self.paths
+                .root_dir
+                .join("screenshots")
+                .join(format!("tessera_{ms}.png")),
+        );
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        if let Some(win) = &self.window {
+            self.settings.fullscreen = !self.settings.fullscreen;
+            win.set_fullscreen(if self.settings.fullscreen {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devand_physics::PlayerController;
+    use devand_voxel::{BlockId, BlockSampler};
+    use glam::IVec3;
+
+    struct FlatTestWorld;
+    impl BlockSampler for FlatTestWorld {
+        fn get_block(&self, p: IVec3) -> BlockId {
+            if p.y < 16 {
+                BlockId::STONE
+            } else {
+                BlockId::AIR
+            }
+        }
+    }
+
+    #[test]
+    fn mid_air_pause_with_frozen_alpha_has_zero_camera_shake() {
+        let world = FlatTestWorld;
+        let mut player = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.25, -0.1);
+        let mut ts = FixedTimestep::new(SIM_TICK_HZ);
+        // Settle on ground, then launch a jump and advance into mid-air with fractional alpha
+        for _ in 0..6 {
+            let _ = ts.advance(1.0 / 60.0, |dt| {
+                player.step(&world, MoveInput::default(), dt);
+            });
+        }
+        let jump_in = MoveInput {
+            jump_held: true,
+            jump_just_pressed: true,
+            ..Default::default()
+        };
+        let last_alpha = ts.advance(0.025, |dt| {
+            player.step(&world, jump_in, dt);
+        });
+
+        // Confirm player is truly mid-jump (`prev_pos != pos`) and alpha matches `ts.alpha()`!
+        assert!((player.pos.y - player.prev_pos.y).abs() > 0.05);
+        assert!((last_alpha - ts.alpha()).abs() < 1e-6);
+        assert!(ts.alpha() > 0.01 && ts.alpha() < 0.99);
+
+        // Snapshot frozen alpha on entering Pause and render 120 paused frames:
+        // Camera MUST be bit-for-bit identical on every single frame (ZERO tremor!).
+        let paused_alpha = ts.alpha();
+        let first_cam = player.build_camera(&world, paused_alpha, 16.0 / 9.0, 78.0, true);
+        for _ in 0..120 {
+            let cam = player.build_camera(&world, paused_alpha, 16.0 / 9.0, 78.0, true);
+            assert_eq!(cam.eye.to_array(), first_cam.eye.to_array());
+            assert_eq!(cam.forward.to_array(), first_cam.forward.to_array());
+            assert_eq!(
+                cam.view_proj.to_cols_array(),
+                first_cam.view_proj.to_cols_array()
+            );
         }
     }
 }

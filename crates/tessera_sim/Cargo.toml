@@ -10,4 +10,5 @@ devand_voxel = { workspace = true }
 devand_physics = { workspace = true }
 glam = { workspace = true }
 hecs = { workspace = true }
+rayon = { workspace = true }
 tracing = { workspace = true }

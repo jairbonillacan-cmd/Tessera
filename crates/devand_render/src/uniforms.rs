@@ -4,8 +4,12 @@ use glam::{Mat4, Vec3, Vec4};
 
 pub const MAX_POINT_LIGHTS: usize = 64;
 pub const SHADOW_MAP_SIZE: u32 = 2048;
-pub const SHADOW_NEAR_RADIUS: f32 = 34.0;
+/// Tighter Near CSM cascade ortho radius (24m -> ~2.34 cm/texel on 2048^2!) for razor-sharp
+/// shadows on trees, stone arches, and sculpted composite blocks.
+pub const SHADOW_NEAR_RADIUS: f32 = 24.0;
+pub const SHADOW_NEAR_RADIUS_ULTRA: f32 = 20.0;
 pub const SHADOW_FAR_RADIUS: f32 = 148.0;
+pub const SHADOW_FAR_RADIUS_ULTRA: f32 = 156.0;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -27,7 +31,10 @@ pub struct FrameUniforms {
     pub sky_horizon: [f32; 4],
     pub params: [f32; 4],
     pub cloud_params: [f32; 4],
+    /// x = bloom strength, y = sharpen strength, z = time-of-day factor, w = underwaterFactor (0.0..1.0)
     pub post_params: [f32; 4],
+    /// x = shader_tier (0=Fast,1=Std,2=Cinematic), y = shadow_tier (0..4), z = cloud_tier (0..3), w = player_sky_light (0..1)
+    pub quality_params: [f32; 4],
     pub lights: [PointLightGpu; MAX_POINT_LIGHTS],
 }
 
@@ -43,8 +50,9 @@ impl Default for FrameUniforms {
             sky_zenith: [0.12, 0.30, 0.65, 90.0],
             sky_horizon: [0.58, 0.75, 0.92, 240.0],
             params: [0.0, 0.88, 0.85, 1.05],
-            cloud_params: [74.0, 1.6, 0.68, 32.0],
+            cloud_params: [112.0, 1.45, 0.68, SHADOW_NEAR_RADIUS - 2.5],
             post_params: [0.42, 0.45, 0.5, 0.0],
+            quality_params: [2.0, 3.0, 3.0, 1.0],
             lights: [PointLightGpu::zeroed(); MAX_POINT_LIGHTS],
         }
     }
@@ -88,12 +96,12 @@ pub fn build_cascade_view_proj(focus_pos: Vec3, sun_dir: Vec3, radius: f32) -> M
         Vec3::new(sun_dir.x, 0.14, sun_dir.z).normalize()
     };
 
-    let depth_dist = (radius * 2.2).max(110.0);
+    let depth_dist = (radius * 2.4).max(116.0);
     let light_pos = focus_pos + dir * depth_dist;
     let up = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
     let view = Mat4::look_at_rh(light_pos, focus_pos, up);
 
-    let mut proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 1.0, depth_dist * 2.2);
+    let mut proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.5, depth_dist * 2.15);
     proj.y_axis.y *= -1.0;
 
     let vp = proj * view;
@@ -126,7 +134,7 @@ pub fn pack_point_lights(
     for (i, (_, l)) in ranked.iter().enumerate() {
         out[i] = PointLightGpu {
             pos_radius: [l.world_pos.x, l.world_pos.y, l.world_pos.z, l.radius],
-            color_intensity: [l.color.x, l.color.y, l.color.z, 3.3],
+            color_intensity: [l.color.x, l.color.y, l.color.z, 3.6],
         };
     }
     ranked.len()

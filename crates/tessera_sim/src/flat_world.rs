@@ -6,8 +6,8 @@ use glam::{IVec3, Vec3};
 pub const FLAT_SURFACE_Y: i32 = 16;
 pub const WORLD_MIN_Y: i32 = -512;
 pub const WORLD_MAX_Y: i32 = 512;
-pub const WORLD_MIN_CHUNK_Y: i32 = WORLD_MIN_Y / CHUNK_SIZE as i32; // -16
-pub const WORLD_MAX_CHUNK_Y: i32 = (WORLD_MAX_Y / CHUNK_SIZE as i32) - 1; // 15
+pub const WORLD_MIN_CHUNK_Y: i32 = WORLD_MIN_Y / CHUNK_SIZE as i32; // -16 (covers y = -512..-481)
+pub const WORLD_MAX_CHUNK_Y: i32 = WORLD_MAX_Y / CHUNK_SIZE as i32; // 16 (covers y = 512 inclusive!)
 
 /// Generates a crisp layered flat world chunk spanning `y = -512..+512`:
 /// - `y = -512..-1`: uniform deep stone strata (instant zero-overhead palette storage until dug!)
@@ -294,6 +294,36 @@ pub fn stamp_playground_structures(world: &mut VoxelWorld) {
     }
     world.set_block(IVec3::new(-6, base_y + 1, 8), BlockId::BRANCH_CLUSTER, false);
     world.set_block(IVec3::new(-5, base_y + 1, 8), BlockId::BRANCH_CLUSTER, false);
+
+    // 7. Bold Sculpted Architectural Composite Blocks Showcase (each breaks as ONE whole unit!)
+    stamp_composite_showcase(world);
+}
+
+/// Stamps tasteful bold architectural composite pieces (`CARVED_PILLAR`, `LANTERN_POST`,
+/// `MOSSY_PLINTH`, `STONE_SLAB`, `TIMBER_BEAM`) beside the spawn plaza entrance so players
+/// immediately see and interact with large sculpted 1-click-breakable blocks!
+pub fn stamp_composite_showcase(world: &mut VoxelWorld) {
+    let base_y = FLAT_SURFACE_Y;
+
+    // Subtle stone foundation pavers anchoring the architectural monument
+    if world.get_block(IVec3::new(-2, base_y - 1, 5)) == BlockId::GRASS {
+        world.set_block(IVec3::new(-2, base_y - 1, 5), BlockId::MOSSY_STONE, false);
+    }
+    if world.get_block(IVec3::new(-3, base_y - 1, 5)) == BlockId::GRASS {
+        world.set_block(IVec3::new(-3, base_y - 1, 5), BlockId::STONE, false);
+    }
+
+    // Carved Stone Pillar topped with a glowing Stone Lantern Post (each breaks as 1 whole unit!)
+    world.set_block(IVec3::new(-2, base_y, 5), BlockId::CARVED_PILLAR, false);
+    world.set_block(IVec3::new(-2, base_y + 1, 5), BlockId::LANTERN_POST, false);
+
+    // Adjacent Mossy Ruin Plinth & walkable 0.5m Carved Stone Slab step
+    world.set_block(IVec3::new(-3, base_y, 5), BlockId::MOSSY_PLINTH, false);
+    world.set_block(IVec3::new(-3, base_y, 4), BlockId::STONE_SLAB, false);
+
+    // Sturdy Timber Crossbeam corbels framing the plaza entrance archway
+    world.set_block(IVec3::new(-3, base_y + 5, 2), BlockId::TIMBER_BEAM, false);
+    world.set_block(IVec3::new(3, base_y + 5, 2), BlockId::TIMBER_BEAM, false);
 }
 
 /// Builds varied non-1x1x1 sculpted woodland trees (Gnarled Oaks, Tall Slender White Birches,
@@ -429,7 +459,8 @@ pub fn build_woodland_grove(seed: u64) -> WoodlandPropMesh {
         let in_pond = fx > 1.8 && fx < 13.4 && fz > 3.8 && fz < 14.4;
         let in_course = fx > -13.5 && fx < -3.0 && fz > 5.0 && fz < 28.5;
         let near_spawn = (fx - 0.5).abs() < 2.4 && (fz - 10.5).abs() < 2.4;
-        in_plaza || in_sanctuary || in_pond || in_course || near_spawn
+        let in_micro_showcase = fx > -4.2 && fx < -0.8 && fz > 3.8 && fz < 6.4;
+        in_plaza || in_sanctuary || in_pond || in_course || near_spawn || in_micro_showcase
     };
 
     for i in 0..640u64 {

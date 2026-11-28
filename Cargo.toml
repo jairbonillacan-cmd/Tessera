@@ -6,6 +6,7 @@ members = [
     "crates/devand_physics",
     "crates/devand_rhi",
     "crates/devand_render",
+    "crates/devand_audio",
     "crates/tessera_sim",
     "crates/tessera_client",
     "crates/tessera_launcher",
@@ -22,8 +23,10 @@ devand_voxel = { path = "crates/devand_voxel" }
 devand_physics = { path = "crates/devand_physics" }
 devand_rhi = { path = "crates/devand_rhi" }
 devand_render = { path = "crates/devand_render" }
+devand_audio = { path = "crates/devand_audio" }
 tessera_sim = { path = "crates/tessera_sim" }
 
+cpal = "0.15"
 glam = "0.30"
 serde = { version = "1.0", features = ["derive"] }
 ron = "0.10"

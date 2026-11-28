@@ -1,5 +1,6 @@
 pub mod atlas;
 pub mod avatar;
+pub mod chips;
 pub mod clouds;
 pub mod egui_pass;
 pub mod renderer;

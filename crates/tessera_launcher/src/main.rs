@@ -1,4 +1,6 @@
-use devand_core::config::{FpsLimit, GameSettings, Language};
+use devand_core::config::{
+    CloudQuality, FpsLimit, GameSettings, Language, QualityPreset, ShaderQuality, ShadowQuality,
+};
 use devand_core::launch::LaunchOptions;
 use devand_core::paths::AppPaths;
 use devand_core::world_meta::{
@@ -38,6 +40,178 @@ const RESOLUTIONS: [[u32; 2]; 4] = [
     [1600, 900],
     [1920, 1080],
     [2560, 1440],
+];
+
+struct ChangelogEntry {
+    category: &'static str,
+    title: &'static str,
+    detail: &'static str,
+}
+
+struct ChangelogRelease {
+    version: &'static str,
+    badge: &'static str,
+    date: &'static str,
+    headline: &'static str,
+    featured: bool,
+    entries: &'static [ChangelogEntry],
+}
+
+const CHANGELOG_RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        version: "v0.4.0-alpha",
+        badge: "En integración · Lighting & Presets",
+        date: "2026-11-27",
+        headline: "Cuevas Oscuras Reales, Bloques Esculpidos, Presets Gráficos y Audio Orgánico",
+        featured: true,
+        entries: &[
+            ChangelogEntry {
+                category: "MOTOR",
+                title: "Cero fugas de luz subterráneas y partículas PBR 32×32 iluminadas",
+                detail: "Cuevas selladas (Y = -287) realmente oscuras incluyendo objeto en mano; partículas con textura real del bloque (invisibles sin luz) y mejora general de luz/wireframe.",
+            },
+            ChangelogEntry {
+                category: "VOXELS",
+                title: "Bloques esculpidos en conjunto y límite exacto Y = -512..=512",
+                detail: "Carved Stone Pillar, Stone Lantern Post, Timber Crossbeam, Carved Stone Slab y Mossy Ruin Plinth sustituyen a los micro-bloques diminutos; techo inclusivo en Y = 512.",
+            },
+            ChangelogEntry {
+                category: "FÍSICAS",
+                title: "Modelos 3D 1:1 estables, turbo vuelo ~2.6× y colocación continua",
+                detail: "Mano anclada a cámara ortonormal sin deriva; vuelo sprint a 35 m/s con FOV dinámico; clic derecho sostenido coloca bloques automáticamente.",
+            },
+            ChangelogEntry {
+                category: "UI",
+                title: "Presets de Calidad (Low..Ultra/Custom) y Audio Foley orgánico",
+                detail: "Control de Shaders, Sombras, Nubes, Bloom, distancia hasta 20 chunks y volumen en Launcher y juego; sonidos secos y naturales sin tonos tipo 'slot'.",
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "v0.3.0-alpha",
+        badge: "Audio Espacial & PBR 32²",
+        date: "2026-11-27",
+        headline: "Audio Procedural Espacial, Paralelismo Rayon 5.63× y PBR 32×32",
+        featured: false,
+        entries: &[
+            ChangelogEntry {
+                category: "AUDIO",
+                title: "Motor de audio procedural 3D (devand_audio · cpal · 32 voces)",
+                detail: "Foley único por material (pasto, tierra, piedra, madera, follaje, ámbar, agua), pasos, salto, natación, filtro submarino 460 Hz y congelación en pausa.",
+            },
+            ChangelogEntry {
+                category: "CPU/GPU",
+                title: "Meshing paralelo Rayon 5.63× (~0.33 ms/chunk) y cero bloqueos Vulkan",
+                detail: "Caché 3×3×3 de vecindario, presupuesto por frame, cola diferida sin vkDeviceWaitIdle() y shadow cascade ortho frustum culling ajustado.",
+            },
+            ChangelogEntry {
+                category: "PBR 32²",
+                title: "Atlas PBR artesanal 32×32, Ground-Bounce GI y astillas 3D táctiles",
+                detail: "20 capas × 3 canales PBR con normales desde altura, rebote solar en sombras, brillo húmedo en orillas, neblina aérea y astillas 3D congelables en pausa.",
+            },
+            ChangelogEntry {
+                category: "UI",
+                title: "Controles de volumen en Ajustes y comandos /volume y /mute",
+                detail: "Volumen Maestro, SFX y Silenciar persistidos en settings.ron, más sonido táctil en clics de menú, hotbar e inventario (E).",
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "v0.2.0-alpha",
+        badge: "Motor & Gameplay Overhaul",
+        date: "2026-11-27",
+        headline: "Revisión mayor de Motor, Físicas, Micro-Voxels e Interfaz",
+        featured: false,
+        entries: &[
+            ChangelogEntry {
+                category: "UI",
+                title: "Menú principal 100% independiente e Inventario (E)",
+                detail: "Aislado de F3/HUD/chat; nuevo inventario completo con categorías, hotbar de 9 slots y badge superior derecho 'Tessera - versión'.",
+            },
+            ChangelogEntry {
+                category: "FÍSICAS",
+                title: "Pausa real sin temblor, caminata suave, vuelo (F) y natación",
+                detail: "ESC congela reloj del mundo y alpha sin vibración en el aire; caminata sin saltitos; regreso de F para volar y natación 3D con flotabilidad.",
+            },
+            ChangelogEntry {
+                category: "VOXELS",
+                title: "Micro-voxels 0.125 m y rotura instantánea sin lag",
+                detail: "Capa dispersa 8×8×8 (1/8 m) sin romper 1 m, ramas/hojas/flores/hierba rompibles al instante con caché por cubeta y catálogo ampliado.",
+            },
+            ChangelogEntry {
+                category: "MOTOR",
+                title: "Nubes sin rejilla, agua submarina, sombras CSM y modelos 3D en mano",
+                detail: "2D Greedy Merging en nubes por altura, agua con reflejos y visión submarina turquesa, sombras más nítidas, modelos 3D multiparte y orbes desactivados.",
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "v0.1.2-alpha",
+        badge: "Commit 763d419",
+        date: "2026-11-27",
+        headline: "Mundo Vertical Y -512..+512, Nubes 3 Capas, Chat e Identidad v2",
+        featured: false,
+        entries: &[
+            ChangelogEntry {
+                category: "VOXELS",
+                title: "Mundo vertical Y = -512..+512",
+                detail: "Rango vertical de 1024 bloques con generación y streaming preparados para gran altura y profundidad.",
+            },
+            ChangelogEntry {
+                category: "MOTOR",
+                title: "3 capas de nubes isométricas con sombras y niebla interior",
+                detail: "Tres niveles atmosféricos con sombras diferenciadas en el terreno y vapor volumétrico al atravesarlas.",
+            },
+            ChangelogEntry {
+                category: "UI",
+                title: "Chat/consola (T / /) e identidad Devand v2 + Tessera v2",
+                detail: "Comandos en partida e identidad oficial devand.net aplicada en intro, cliente, launcher e íconos del SO.",
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "v0.1.1-alpha",
+        badge: "Commit 457c5c0",
+        date: "2026-11-27",
+        headline: "Salto Continuo Responsivo y Árboles Micro-Voxel 0.25 m",
+        featured: false,
+        entries: &[
+            ChangelogEntry {
+                category: "FÍSICAS",
+                title: "Salto continuo corregido al mantener Space",
+                detail: "Respuesta inmediata y constante al mantener presionada la tecla de salto en tierra.",
+            },
+            ChangelogEntry {
+                category: "VOXELS",
+                title: "Árboles esculpidos en micro-voxels 0.25 m",
+                detail: "Geometría limpia sin Z-fighting y totalmente talable y rompible célula por célula.",
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "v0.1.0-alpha",
+        badge: "Commit 198dbdf",
+        date: "2026-11-27",
+        headline: "Fundación de Devand Engine y Primer Prototipo de Tessera",
+        featured: false,
+        entries: &[
+            ChangelogEntry {
+                category: "MOTOR",
+                title: "Devand Engine en Rust + Vulkan 1.4 HDR 16F + 4× MSAA",
+                detail: "Shaders Slang a SPIR-V, sombras CSM Poisson, tonemapping AgX y Bloom Dual-Kawase.",
+            },
+            ChangelogEntry {
+                category: "VOXELS",
+                title: "Binary Greedy Meshing 32³ y persistencia Zstd",
+                detail: "Mallado voxel de alto rendimiento con almacenamiento por paleta y guardado comprimido.",
+            },
+            ChangelogEntry {
+                category: "UI",
+                title: "F3 completo, vista 3ra persona y Launcher iced",
+                detail: "Telemetría en vivo, cámara 3ra persona frontal/trasera y lanzador nativo de escritorio.",
+            },
+        ],
+    },
 ];
 
 fn main() -> iced::Result {
@@ -149,6 +323,7 @@ fn load_launcher_icon(assets_dir: &Path) -> Option<iced::window::Icon> {
 enum Tab {
     Play,
     Worlds,
+    Changelog,
     Settings,
     Console,
 }
@@ -171,11 +346,20 @@ enum Message {
     ToggleFullscreen(bool),
     ToggleVsync(bool),
     ToggleHeadBob(bool),
+    QualityPresetSelected(QualityPreset),
+    ShaderQualitySelected(ShaderQuality),
+    ShadowQualitySelected(ShadowQuality),
+    CloudQualitySelected(CloudQuality),
+    ToggleBloom(bool),
     RenderDistanceChanged(u32),
+    MasterVolumeChanged(f32),
+    SfxVolumeChanged(f32),
+    ToggleAudioMuted(bool),
     FovChanged(f32),
     SensitivityChanged(f32),
     LanguageSelected(Language),
     SaveSettings,
+    OpenWebChangelog,
     ClearLogs,
     PollProcess,
 }
@@ -492,7 +676,44 @@ impl LauncherApp {
             Message::ToggleFullscreen(v) => self.settings.fullscreen = v,
             Message::ToggleVsync(v) => self.settings.vsync = v,
             Message::ToggleHeadBob(v) => self.settings.head_bob = v,
-            Message::RenderDistanceChanged(v) => self.settings.render_distance = v,
+            Message::QualityPresetSelected(preset) => {
+                self.settings.apply_quality_preset(preset);
+                self.status_banner = format!(
+                    "Applied {} quality preset ({} chunks). Click Save Settings to persist.",
+                    preset.label(),
+                    self.settings.render_distance
+                );
+            }
+            Message::ShaderQualitySelected(q) => {
+                self.settings.shader_quality = q;
+                self.settings.quality_preset = QualityPreset::Custom;
+            }
+            Message::ShadowQualitySelected(q) => {
+                self.settings.shadow_quality = q;
+                self.settings.quality_preset = QualityPreset::Custom;
+            }
+            Message::CloudQualitySelected(q) => {
+                self.settings.cloud_quality = q;
+                self.settings.quality_preset = QualityPreset::Custom;
+            }
+            Message::ToggleBloom(v) => {
+                self.settings.bloom_enabled = v;
+                if v && self.settings.bloom_strength <= 0.01 {
+                    self.settings.bloom_strength = 0.42;
+                }
+                self.settings.quality_preset = QualityPreset::Custom;
+            }
+            Message::RenderDistanceChanged(v) => {
+                self.settings.set_render_distance(v);
+                self.settings.quality_preset = QualityPreset::Custom;
+            }
+            Message::MasterVolumeChanged(v) => {
+                self.settings.master_volume = v.clamp(0.0, 1.0);
+            }
+            Message::SfxVolumeChanged(v) => {
+                self.settings.sfx_volume = v.clamp(0.0, 1.0);
+            }
+            Message::ToggleAudioMuted(v) => self.settings.audio_muted = v,
             Message::FovChanged(v) => self.settings.fov_degrees = v,
             Message::SensitivityChanged(v) => self.settings.mouse_sensitivity = v,
             Message::LanguageSelected(lang) => self.settings.language = lang,
@@ -503,6 +724,7 @@ impl LauncherApp {
                 }
                 Err(e) => self.status_banner = format!("Save failed: {e}"),
             },
+            Message::OpenWebChangelog => self.open_web_changelog(),
             Message::ClearLogs => {
                 if let Ok(mut g) = self.logs.lock() {
                     g.lines.clear();
@@ -524,6 +746,7 @@ impl LauncherApp {
         let body = match self.tab {
             Tab::Play => self.view_play_tab(),
             Tab::Worlds => self.view_worlds_tab(),
+            Tab::Changelog => self.view_changelog_tab(),
             Tab::Settings => self.view_settings_tab(),
             Tab::Console => self.view_console_tab(),
         };
@@ -569,6 +792,7 @@ impl LauncherApp {
         let nav = column![
             self.nav_button("Play", Tab::Play),
             self.nav_button("Worlds", Tab::Worlds),
+            self.nav_button("Changelog", Tab::Changelog),
             self.nav_button("Settings", Tab::Settings),
             self.nav_button(
                 if self.is_running() {
@@ -946,11 +1170,29 @@ impl LauncherApp {
     }
 
     fn view_settings_tab(&self) -> Element<'_, Message> {
-        let header = column![
-            text("ENGINE & CLIENT CONFIGURATION").size(11.5).color(PATINA),
-            text("Graphics, Controls & Profile").size(26).color(TEXT_HUESO),
+        let header = row![
+            column![
+                text("ENGINE & CLIENT CONFIGURATION").size(11.5).color(PATINA),
+                text("Graphics, Audio & Profile").size(26).color(TEXT_HUESO),
+            ]
+            .spacing(4),
+            space::horizontal(),
+            container(
+                text(format!(
+                    "PRESET: {}",
+                    self.settings.quality_preset.label().to_uppercase()
+                ))
+                .size(11.5)
+                .color(if self.settings.quality_preset == QualityPreset::Custom {
+                    BRONCE
+                } else {
+                    PATINA
+                }),
+            )
+            .padding([5, 11])
+            .style(|_| card_style(BG_BASALTO_DEEP, BORDER_PIZARRA, 2.0)),
         ]
-        .spacing(4);
+        .align_y(Alignment::Center);
 
         let res_options: Vec<String> = RESOLUTIONS
             .iter()
@@ -963,10 +1205,243 @@ impl LauncherApp {
         let fps_options: Vec<String> = FpsLimit::PRESETS.iter().map(|p| p.label()).collect();
         let current_fps = self.settings.fps_limit.label();
 
-        let form = container(
+        // Quality Presets row (Low / Medium / High / Ultra + auto Custom indicator)
+        let mut preset_row = row![
+            text("Quality Preset")
+                .width(Length::Fixed(180.0))
+                .color(TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        for &preset in QualityPreset::SELECTABLE {
+            let selected = self.settings.quality_preset == preset;
+            preset_row = preset_row.push(
+                button(text(preset.label()).size(13).color(if selected {
+                    BG_BASALTO
+                } else {
+                    TEXT_HUESO
+                }))
+                .padding([7, 15])
+                .on_press(Message::QualityPresetSelected(preset))
+                .style(move |_, status| {
+                    if selected {
+                        primary_btn_style(status)
+                    } else {
+                        secondary_btn_style(status)
+                    }
+                }),
+            );
+        }
+        if self.settings.quality_preset == QualityPreset::Custom {
+            preset_row = preset_row.push(
+                container(text("Custom").size(12).color(BRONCE))
+                    .padding([6, 12])
+                    .style(|_| card_style(BG_BASALTO_DEEP, BRONCE, 2.0)),
+            );
+        }
+
+        // Shader Quality row
+        let mut shader_row = row![
+            text("Shader Quality")
+                .width(Length::Fixed(180.0))
+                .color(TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        for &tier in ShaderQuality::ALL {
+            let selected = self.settings.shader_quality == tier;
+            shader_row = shader_row.push(
+                button(text(tier.label()).size(12.5).color(if selected {
+                    BG_BASALTO
+                } else {
+                    TEXT_HUESO
+                }))
+                .padding([6, 13])
+                .on_press(Message::ShaderQualitySelected(tier))
+                .style(move |_, status| {
+                    if selected {
+                        primary_btn_style(status)
+                    } else {
+                        secondary_btn_style(status)
+                    }
+                }),
+            );
+        }
+
+        // Shadow Quality row
+        let mut shadow_row = row![
+            text("Shadow Quality")
+                .width(Length::Fixed(180.0))
+                .color(TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        for &tier in ShadowQuality::ALL {
+            let selected = self.settings.shadow_quality == tier;
+            shadow_row = shadow_row.push(
+                button(text(tier.label()).size(12.5).color(if selected {
+                    BG_BASALTO
+                } else {
+                    TEXT_HUESO
+                }))
+                .padding([6, 13])
+                .on_press(Message::ShadowQualitySelected(tier))
+                .style(move |_, status| {
+                    if selected {
+                        primary_btn_style(status)
+                    } else {
+                        secondary_btn_style(status)
+                    }
+                }),
+            );
+        }
+
+        // Cloud Quality row
+        let mut cloud_row = row![
+            text("Cloud Quality")
+                .width(Length::Fixed(180.0))
+                .color(TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        for &tier in CloudQuality::ALL {
+            let selected = self.settings.cloud_quality == tier;
+            cloud_row = cloud_row.push(
+                button(text(tier.label()).size(12.5).color(if selected {
+                    BG_BASALTO
+                } else {
+                    TEXT_HUESO
+                }))
+                .padding([6, 13])
+                .on_press(Message::CloudQualitySelected(tier))
+                .style(move |_, status| {
+                    if selected {
+                        primary_btn_style(status)
+                    } else {
+                        secondary_btn_style(status)
+                    }
+                }),
+            );
+        }
+
+        let graphics_card = container(
             column![
+                text("GRAPHICS & QUALITY").size(11.5).color(PATINA),
+                preset_row,
+                shader_row,
+                shadow_row,
+                cloud_row,
                 row![
-                    text("Player Name").width(Length::Fixed(180.0)).color(TEXT_MUTED),
+                    text(format!(
+                        "Render Distance ({} chunks)",
+                        self.settings.render_distance
+                    ))
+                    .width(Length::Fixed(220.0))
+                    .color(TEXT_MUTED),
+                    slider(
+                        4..=20,
+                        self.settings.render_distance.clamp(4, 20),
+                        Message::RenderDistanceChanged
+                    )
+                    .width(Length::Fixed(300.0)),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("Window Resolution")
+                        .width(Length::Fixed(180.0))
+                        .color(TEXT_MUTED),
+                    pick_list(res_options, Some(current_res), Message::ResolutionSelected)
+                        .width(Length::Fixed(190.0))
+                        .padding([7, 12]),
+                    space::horizontal().width(18),
+                    text("Max FPS").width(Length::Fixed(68.0)).color(TEXT_MUTED),
+                    pick_list(fps_options, Some(current_fps), Message::FpsLimitSelected)
+                        .width(Length::Fixed(205.0))
+                        .padding([7, 12]),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("Display & Post-FX")
+                        .width(Length::Fixed(180.0))
+                        .color(TEXT_MUTED),
+                    row![
+                        checkbox(self.settings.fullscreen)
+                            .label("Fullscreen")
+                            .on_toggle(Message::ToggleFullscreen),
+                        checkbox(self.settings.vsync)
+                            .label("VSync")
+                            .on_toggle(Message::ToggleVsync),
+                        checkbox(self.settings.bloom_enabled)
+                            .label("HDR Bloom")
+                            .on_toggle(Message::ToggleBloom),
+                        checkbox(self.settings.head_bob)
+                            .label("Head-Bob")
+                            .on_toggle(Message::ToggleHeadBob),
+                    ]
+                    .spacing(16),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(13),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(|_| card_style(BG_DOCK, BORDER_PIZARRA, 2.0));
+
+        let audio_card = container(
+            column![
+                text("PROCEDURAL AUDIO").size(11.5).color(PATINA),
+                row![
+                    text("Output")
+                        .width(Length::Fixed(220.0))
+                        .color(TEXT_MUTED),
+                    checkbox(self.settings.audio_muted)
+                        .label("Mute Audio")
+                        .on_toggle(Message::ToggleAudioMuted),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "Master Volume ({:.0}%)",
+                        self.settings.master_volume * 100.0
+                    ))
+                    .width(Length::Fixed(220.0))
+                    .color(TEXT_MUTED),
+                    slider(
+                        0.0..=1.0,
+                        self.settings.master_volume,
+                        Message::MasterVolumeChanged
+                    )
+                    .step(0.01_f32)
+                    .width(Length::Fixed(300.0)),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "SFX Volume ({:.0}%)",
+                        self.settings.sfx_volume * 100.0
+                    ))
+                    .width(Length::Fixed(220.0))
+                    .color(TEXT_MUTED),
+                    slider(0.0..=1.0, self.settings.sfx_volume, Message::SfxVolumeChanged)
+                        .step(0.01_f32)
+                        .width(Length::Fixed(300.0)),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(|_| card_style(BG_DOCK, BORDER_PIZARRA, 2.0));
+
+        let profile_card = container(
+            column![
+                text("PROFILE & CONTROLS").size(11.5).color(PATINA),
+                row![
+                    text("Player Name")
+                        .width(Length::Fixed(180.0))
+                        .color(TEXT_MUTED),
                     text_input("Explorer", &self.settings.player_name)
                         .on_input(Message::PlayerNameChanged)
                         .padding(8)
@@ -974,110 +1449,112 @@ impl LauncherApp {
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    text("Window Resolution").width(Length::Fixed(180.0)).color(TEXT_MUTED),
-                    pick_list(res_options, Some(current_res), Message::ResolutionSelected)
-                        .width(Length::Fixed(200.0))
-                        .padding([7, 12]),
-                    space::horizontal().width(18),
-                    text("Max FPS").width(Length::Fixed(72.0)).color(TEXT_MUTED),
-                    pick_list(fps_options, Some(current_fps), Message::FpsLimitSelected)
-                        .width(Length::Fixed(210.0))
-                        .padding([7, 12]),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text("Display & Feel").width(Length::Fixed(180.0)).color(TEXT_MUTED),
-                    row![
-                        checkbox(self.settings.fullscreen)
-                            .label("Borderless Fullscreen")
-                            .on_toggle(Message::ToggleFullscreen),
-                        checkbox(self.settings.vsync)
-                            .label("VSync")
-                            .on_toggle(Message::ToggleVsync),
-                        checkbox(self.settings.head_bob)
-                            .label("Head-Bob")
-                            .on_toggle(Message::ToggleHeadBob),
-                    ]
-                    .spacing(18),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text(format!("Render Distance ({} chunks)", self.settings.render_distance))
-                        .width(Length::Fixed(220.0))
-                        .color(TEXT_MUTED),
-                    slider(4..=16, self.settings.render_distance, Message::RenderDistanceChanged)
-                        .width(Length::Fixed(280.0)),
-                ]
-                .align_y(Alignment::Center),
-                row![
                     text(format!("Field of View ({:.0}°)", self.settings.fov_degrees))
                         .width(Length::Fixed(220.0))
                         .color(TEXT_MUTED),
                     slider(60.0..=110.0, self.settings.fov_degrees, Message::FovChanged)
-                        .width(Length::Fixed(280.0)),
+                        .width(Length::Fixed(300.0)),
                 ]
                 .align_y(Alignment::Center),
                 row![
-                    text(format!("Mouse Sensitivity ({:.2})", self.settings.mouse_sensitivity))
-                        .width(Length::Fixed(220.0))
+                    text(format!(
+                        "Mouse Sensitivity ({:.2})",
+                        self.settings.mouse_sensitivity
+                    ))
+                    .width(Length::Fixed(220.0))
+                    .color(TEXT_MUTED),
+                    slider(
+                        0.04..=0.45,
+                        self.settings.mouse_sensitivity,
+                        Message::SensitivityChanged
+                    )
+                    .step(0.01_f32)
+                    .width(Length::Fixed(300.0)),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("UI Language")
+                        .width(Length::Fixed(180.0))
                         .color(TEXT_MUTED),
-                    slider(0.04..=0.45, self.settings.mouse_sensitivity, Message::SensitivityChanged)
-                        .step(0.01_f32)
-                        .width(Length::Fixed(280.0)),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text("UI Language").width(Length::Fixed(180.0)).color(TEXT_MUTED),
                     button(text("English").size(13).color(
-                        if self.settings.language == Language::En { BG_BASALTO } else { TEXT_HUESO }
+                        if self.settings.language == Language::En {
+                            BG_BASALTO
+                        } else {
+                            TEXT_HUESO
+                        }
                     ))
-                        .padding([7, 14])
-                        .on_press(Message::LanguageSelected(Language::En))
-                        .style(move |_, status| {
-                            if self.settings.language == Language::En {
-                                primary_btn_style(status)
-                            } else {
-                                secondary_btn_style(status)
-                            }
-                        }),
+                    .padding([7, 14])
+                    .on_press(Message::LanguageSelected(Language::En))
+                    .style(move |_, status| {
+                        if self.settings.language == Language::En {
+                            primary_btn_style(status)
+                        } else {
+                            secondary_btn_style(status)
+                        }
+                    }),
                     button(text("Español").size(13).color(
-                        if self.settings.language == Language::Es { BG_BASALTO } else { TEXT_HUESO }
+                        if self.settings.language == Language::Es {
+                            BG_BASALTO
+                        } else {
+                            TEXT_HUESO
+                        }
                     ))
-                        .padding([7, 14])
-                        .on_press(Message::LanguageSelected(Language::Es))
-                        .style(move |_, status| {
-                            if self.settings.language == Language::Es {
-                                primary_btn_style(status)
-                            } else {
-                                secondary_btn_style(status)
-                            }
-                        }),
+                    .padding([7, 14])
+                    .on_press(Message::LanguageSelected(Language::Es))
+                    .style(move |_, status| {
+                        if self.settings.language == Language::Es {
+                            primary_btn_style(status)
+                        } else {
+                            secondary_btn_style(status)
+                        }
+                    }),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
-                space::vertical().height(10),
-                row![
-                    button(text("Save Settings").size(14.5).color(BG_BASALTO))
-                        .padding([10, 22])
-                        .on_press(Message::SaveSettings)
-                        .style(|_, status| primary_btn_style(status)),
-                    text(&self.status_banner).size(12.5).color(TEXT_MUTED),
-                ]
-                .spacing(16)
-                .align_y(Alignment::Center),
             ]
-            .spacing(16),
+            .spacing(12),
         )
-        .padding(22)
+        .padding(18)
         .width(Length::Fill)
         .style(|_| card_style(BG_DOCK, BORDER_PIZARRA, 2.0));
 
-        column![header, form]
-            .spacing(16)
-            .padding(24)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let sections = column![graphics_card, audio_card, profile_card].spacing(14);
+
+        let save_bar = container(
+            row![
+                button(text("Save Settings").size(14.5).color(BG_BASALTO))
+                    .padding([10, 22])
+                    .on_press(Message::SaveSettings)
+                    .style(|_, status| primary_btn_style(status)),
+                text(&self.status_banner).size(12.0).color(TEXT_MUTED),
+                space::horizontal(),
+                text(format!(
+                    "{} · {} Shaders · {} Shadows · {} Clouds",
+                    self.settings.quality_preset.label(),
+                    self.settings.shader_quality.label(),
+                    self.settings.shadow_quality.label(),
+                    self.settings.cloud_quality.label(),
+                ))
+                .size(11.0)
+                .color(BRONCE),
+            ]
+            .spacing(14)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(|_| card_style(BG_BASALTO_DEEP, BORDER_PIZARRA, 2.0));
+
+        column![
+            header,
+            scrollable(sections).width(Length::Fill).height(Length::Fill),
+            save_bar,
+        ]
+        .spacing(14)
+        .padding(24)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_console_tab(&self) -> Element<'_, Message> {
@@ -1129,6 +1606,193 @@ impl LauncherApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+
+    fn find_changelog_html(&self) -> Option<PathBuf> {
+        let primary = self.paths.root_dir.join("docs").join("changelog.html");
+        if primary.is_file() {
+            return Some(primary);
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let candidate = cwd.join("docs").join("changelog.html");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn open_web_changelog(&mut self) {
+        let Some(path) = self.find_changelog_html() else {
+            self.status_banner = "Could not locate docs/changelog.html.".to_string();
+            self.log("[Changelog] docs/changelog.html not found.");
+            return;
+        };
+
+        let resolved = path.canonicalize().unwrap_or(path);
+        #[cfg(target_os = "windows")]
+        let spawn_result = {
+            // Strip verbatim `\\?\` prefix so Windows shell `start` opens the file cleanly
+            let raw = resolved.to_string_lossy();
+            let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+            Command::new("cmd")
+                .args(["/C", "start", "", &clean])
+                .spawn()
+        };
+        #[cfg(target_os = "macos")]
+        let spawn_result = Command::new("open").arg(&resolved).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let spawn_result = Command::new("xdg-open").arg(&resolved).spawn();
+
+        match spawn_result {
+            Ok(_) => {
+                self.status_banner = "Opened full web changelog in default browser.".to_string();
+                self.log(format!("[Changelog] Opened {}", resolved.display()));
+            }
+            Err(e) => {
+                self.status_banner = format!("Failed to open web changelog: {e}");
+                self.log(format!("[Error] Could not open changelog: {e}"));
+            }
+        }
+    }
+
+    fn view_changelog_tab(&self) -> Element<'_, Message> {
+        let header = row![
+            column![
+                text("RELEASE HISTORY & ENGINE NOTES")
+                    .size(11.5)
+                    .color(PATINA),
+                text("Changelog").size(26).color(TEXT_HUESO),
+            ]
+            .spacing(4),
+            space::horizontal(),
+            button(text("Open Full Web Changelog ↗").size(13.5).color(BG_BASALTO))
+                .padding([10, 18])
+                .on_press(Message::OpenWebChangelog)
+                .style(|_, status| primary_btn_style(status)),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut timeline_col = column![].spacing(14);
+        for release in CHANGELOG_RELEASES {
+            let featured = release.featured;
+            let version_pill = container(
+                text(release.version).size(12.5).color(if featured {
+                    BG_BASALTO
+                } else {
+                    TEXT_HUESO
+                }),
+            )
+            .padding([4, 10])
+            .style(move |_| {
+                card_style(
+                    if featured { PATINA } else { BG_PIZARRA_ELEV },
+                    if featured { PATINA_HOVER } else { BORDER_PIZARRA },
+                    2.0,
+                )
+            });
+
+            let status_color = if featured { BRASA } else { BRONCE };
+            let status_pill = container(text(release.badge).size(11.0).color(status_color))
+                .padding([4, 9])
+                .style(move |_| {
+                    card_style(
+                        BG_BASALTO_DEEP,
+                        if featured {
+                            Color::from_rgba(
+                                0xEF as f32 / 255.0,
+                                0x96 as f32 / 255.0,
+                                0x6F as f32 / 255.0,
+                                0.45,
+                            )
+                        } else {
+                            BORDER_PIZARRA
+                        },
+                        2.0,
+                    )
+                });
+
+            let top_row = row![
+                version_pill,
+                status_pill,
+                space::horizontal(),
+                text(release.date).size(11.5).color(TEXT_MUTED),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let mut entries_col = column![].spacing(8);
+            for entry in release.entries {
+                let tag_color = match entry.category {
+                    "MOTOR" | "PBR 32²" => PATINA,
+                    "AUDIO" => PATINA_HOVER,
+                    "FÍSICAS" => BRASA,
+                    "VOXELS" | "CPU/GPU" => BRONCE,
+                    _ => TEXT_HUESO,
+                };
+                let cat_badge = container(text(entry.category).size(10.0).color(tag_color))
+                    .padding([2, 7])
+                    .width(Length::Fixed(64.0))
+                    .center_x(Length::Fixed(64.0))
+                    .style(|_| card_style(BG_BASALTO_DEEP, BORDER_PIZARRA, 2.0));
+
+                let entry_row = row![
+                    cat_badge,
+                    column![
+                        text(entry.title).size(13.0).color(TEXT_HUESO),
+                        text(entry.detail).size(11.8).color(TEXT_MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Start);
+
+                entries_col = entries_col.push(entry_row);
+            }
+
+            let card = container(
+                column![
+                    top_row,
+                    text(release.headline).size(16.0).color(TEXT_HUESO),
+                    entries_col,
+                ]
+                .spacing(10),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .style(move |_| {
+                card_style(
+                    if featured { BG_PIZARRA } else { BG_DOCK },
+                    if featured { PATINA } else { BORDER_PIZARRA },
+                    2.0,
+                )
+            });
+
+            timeline_col = timeline_col.push(card);
+        }
+
+        let footer_row = row![
+            text(&self.status_banner).size(12.0).color(TEXT_MUTED),
+            space::horizontal(),
+            text("docs/changelog.html  ·  CHANGELOG.md")
+                .size(11.5)
+                .color(BRONCE),
+        ]
+        .align_y(Alignment::Center);
+
+        column![
+            header,
+            scrollable(timeline_col)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            footer_row,
+        ]
+        .spacing(14)
+        .padding(24)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 }
 

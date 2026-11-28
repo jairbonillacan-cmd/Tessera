@@ -1,14 +1,19 @@
 use crate::brand::{colors, BrandTextures};
 use crate::chat::{draw_chat_overlay, ChatState};
 use crate::intro::draw_devand_intro;
+use crate::inventory::{
+    draw_block_icon, draw_inventory_overlay, InventoryAction, InventoryState, HOTBAR_SIZE,
+};
 use crate::keybind::{pretty_key_name, ControlAction};
-use devand_core::config::{FpsLimit, GameSettings, KeyBindings, Language};
+use devand_core::config::{
+    CloudQuality, FpsLimit, GameSettings, KeyBindings, Language, QualityPreset, ShaderQuality,
+    ShadowQuality,
+};
 use devand_core::i18n::Strings;
 use devand_core::time::FrameMetrics;
 use devand_core::world_meta::WorldMeta;
 use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME, STUDIO_DOMAIN, STUDIO_NAME};
 use devand_render::cloud_layer_at_pos;
-use devand_voxel::HOTBAR_BLOCKS;
 use tessera_sim::{TesseraSim, WORLD_MAX_Y, WORLD_MIN_Y};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +44,18 @@ pub enum UiAction {
     ReturnToMainMenu,
     SettingsChanged,
     ChatSubmitted(String),
+    CloseInventory,
+    SelectHotbarSlot(usize),
+    UiClick,
     Quit,
+}
+
+/// Strictly enforces that `MainMenu` and `DevandIntro` (and `Paused`) NEVER render
+/// gameplay HUD, F3 diagnostics, chat console, or inventory overlays — even when launched
+/// with `--debug-hud` or returning from gameplay with F3 open.
+#[inline]
+pub fn allows_gameplay_overlays(screen: ScreenState) -> bool {
+    matches!(screen, ScreenState::Playing)
 }
 
 pub struct ClientUiState {
@@ -134,6 +150,7 @@ pub fn draw_client_ui(
     ctx: &egui::Context,
     ui_state: &mut ClientUiState,
     chat: &mut ChatState,
+    inventory: &mut InventoryState,
     brand: &BrandTextures,
     settings: &mut GameSettings,
     sim: &TesseraSim,
@@ -157,17 +174,45 @@ pub fn draw_client_ui(
             draw_pause_menu(ctx, ui_state, brand, settings, &strings, &mut actions);
         }
         ScreenState::Playing => {
-            if !ui_state.hide_hud {
-                draw_gameplay_hud(ctx, sim, ui_state.show_debug_hud, chat.open);
-                if let Some(submitted) = draw_chat_overlay(ctx, chat) {
-                    actions.push(UiAction::ChatSubmitted(submitted));
+            if allows_gameplay_overlays(ui_state.screen) {
+                if !ui_state.hide_hud {
+                    draw_gameplay_hud(
+                        ctx,
+                        sim,
+                        inventory,
+                        ui_state.show_debug_hud,
+                        chat.open,
+                        inventory.open,
+                    );
+                    if !inventory.open {
+                        if let Some(submitted) = draw_chat_overlay(ctx, chat) {
+                            actions.push(UiAction::ChatSubmitted(submitted));
+                        }
+                    }
+                }
+                if inventory.open {
+                    for inv_action in draw_inventory_overlay(ctx, inventory, sim.selected_slot) {
+                        match inv_action {
+                            InventoryAction::Close => actions.push(UiAction::CloseInventory),
+                            InventoryAction::SelectSlot(slot) => {
+                                actions.push(UiAction::SelectHotbarSlot(slot));
+                            }
+                            InventoryAction::Equipped { slot, block } => {
+                                actions.push(UiAction::SelectHotbarSlot(slot));
+                                ui_state.notify(format!(
+                                    "Slot {} ← {}",
+                                    slot + 1,
+                                    block.def().display_name
+                                ));
+                            }
+                        }
+                    }
+                }
+                if ui_state.show_debug_hud {
+                    draw_voxium_debug_hud(ctx, settings, sim, metrics, elapsed_secs, &mut actions);
                 }
             }
         }
-    }
-
-    if ui_state.show_debug_hud {
-        draw_voxium_debug_hud(ctx, settings, sim, metrics, elapsed_secs, &mut actions);
     }
 
     if let Some((msg, _)) = &ui_state.toast_message {
@@ -281,7 +326,7 @@ fn draw_main_menu(
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "SURVIVE WHAT YOU AWAKEN  ·  {ENGINE_NAME} · Y -512..512"
+                        "SURVIVE WHAT YOU AWAKEN  ·  {ENGINE_NAME} · Y {WORLD_MIN_Y}..={WORLD_MAX_Y}"
                     ))
                     .size(11.0)
                     .monospace()
@@ -317,7 +362,7 @@ fn draw_main_menu(
                                 );
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Seed {} · Y {WORLD_MIN_Y}..{WORLD_MAX_Y} · {}",
+                                        "Seed {} · Y {WORLD_MIN_Y}..={WORLD_MAX_Y} · {}",
                                         sim.world_meta.seed,
                                         if settings.vsync {
                                             "VSync".to_string()
@@ -348,14 +393,17 @@ fn draw_main_menu(
 
                         ui.add_space(10.0);
                         if menu_secondary_button(ui, strings.worlds).clicked() {
+                            actions.push(UiAction::UiClick);
                             ui_state.sub_panel = MenuSubPanel::Worlds;
                         }
                         ui.add_space(8.0);
-                        if menu_secondary_button(ui, "Graphics & Atmosphere").clicked() {
+                        if menu_secondary_button(ui, "Graphics, Atmosphere & Audio").clicked() {
+                            actions.push(UiAction::UiClick);
                             ui_state.sub_panel = MenuSubPanel::OptionsGraphics;
                         }
                         ui.add_space(8.0);
                         if menu_secondary_button(ui, "Controls & Keybindings").clicked() {
+                            actions.push(UiAction::UiClick);
                             ui_state.sub_panel = MenuSubPanel::OptionsControls;
                         }
                         ui.add_space(8.0);
@@ -487,6 +535,7 @@ fn draw_worlds_panel(
 
     ui.add_space(10.0);
     if menu_secondary_button(ui, "← Back").clicked() {
+        actions.push(UiAction::UiClick);
         ui_state.sub_panel = MenuSubPanel::Home;
     }
 }
@@ -498,113 +547,331 @@ fn draw_graphics_options_panel(
     on_back: impl FnOnce(),
 ) {
     ui.label(
-        egui::RichText::new("GRAPHICS, PERFORMANCE & ATMOSPHERE")
+        egui::RichText::new("GRAPHICS, ATMOSPHERE & AUDIO")
             .size(13.0)
+            .monospace()
             .strong()
-            .color(egui::Color32::from_rgb(245, 158, 11)),
+            .color(colors::BRONCE),
     );
     ui.add_space(8.0);
 
     let mut changed = false;
     egui::Frame::NONE
-        .fill(egui::Color32::from_rgba_unmultiplied(18, 24, 36, 238))
-        .corner_radius(8.0)
+        .fill(egui::Color32::from_rgba_unmultiplied(
+            colors::BASALTO_DEEP.r(),
+            colors::BASALTO_DEEP.g(),
+            colors::BASALTO_DEEP.b(),
+            238,
+        ))
+        .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
+        .corner_radius(6.0)
         .inner_margin(12.0)
         .show(ui, |ui| {
             ui.set_width(372.0);
-            changed |= ui
-                .checkbox(&mut settings.vsync, "VSync (uncheck to unlock Max FPS)")
-                .changed();
+            egui::ScrollArea::vertical().max_height(375.0).show(ui, |ui| {
+                // 1. GRAPHICS QUALITY PRESETS & GRANULAR TIERS
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("QUALITY PRESET")
+                            .size(10.5)
+                            .monospace()
+                            .strong()
+                            .color(colors::PATINA),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let is_custom = settings.quality_preset == QualityPreset::Custom;
+                        egui::Frame::NONE
+                            .fill(colors::PIZARRA)
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if is_custom {
+                                    colors::BRONCE
+                                } else {
+                                    colors::PATINA
+                                },
+                            ))
+                            .corner_radius(3.0)
+                            .inner_margin(egui::Margin::symmetric(7, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        settings.quality_preset.label().to_uppercase(),
+                                    )
+                                    .size(9.5)
+                                    .monospace()
+                                    .strong()
+                                    .color(if is_custom {
+                                        colors::BRONCE
+                                    } else {
+                                        colors::PATINA
+                                    }),
+                                );
+                            });
+                    });
+                });
+                ui.add_space(5.0);
 
-            ui.horizontal(|ui| {
-                ui.label("FPS Limit:");
-                egui::ComboBox::from_id_salt("fps_limit_combo")
-                    .selected_text(settings.fps_limit.label())
-                    .show_ui(ui, |ui| {
-                        for &preset in FpsLimit::PRESETS {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for &preset in QualityPreset::SELECTABLE {
+                        let active = settings.quality_preset == preset;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(preset.label())
+                                .size(12.0)
+                                .strong()
+                                .color(if active { colors::BASALTO } else { colors::HUESO }),
+                        )
+                        .fill(if active {
+                            colors::PATINA
+                        } else {
+                            colors::PIZARRA
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if active {
+                                colors::PATINA
+                            } else {
+                                colors::PIZARRA_LIGHT
+                            },
+                        ))
+                        .min_size(egui::vec2(82.0, 26.0))
+                        .corner_radius(4.0);
+                        if ui.add(btn).clicked() {
+                            settings.apply_quality_preset(preset);
+                            actions.push(UiAction::UiClick);
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                let mut custom_tweaked = false;
+
+                ui.horizontal(|ui| {
+                    ui.label("Shader Quality:");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for &sq in ShaderQuality::ALL.iter().rev() {
                             if ui
-                                .selectable_value(&mut settings.fps_limit, preset, preset.label())
-                                .changed()
+                                .selectable_label(settings.shader_quality == sq, sq.label())
+                                .clicked()
                             {
-                                changed = true;
+                                settings.shader_quality = sq;
+                                custom_tweaked = true;
+                                actions.push(UiAction::UiClick);
                             }
                         }
                     });
-            });
+                });
 
-            ui.add_space(4.0);
-            changed |= ui
-                .add(egui::Slider::new(&mut settings.fov_degrees, 60.0..=110.0).text("FOV"))
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.mouse_sensitivity, 0.04..=0.45)
-                        .text("Mouse Sensitivity"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.render_distance, 4..=16)
-                        .text("Render Distance"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.sun_elevation, -12.0..=82.0)
-                        .text("Sun Elevation (°)"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.sun_azimuth, 0.0..=360.0)
-                        .text("Sun Azimuth (°)"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.god_rays_strength, 0.0..=1.5)
-                        .text("Volumetric God Rays"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.cloud_shadow_strength, 0.0..=1.0)
-                        .text("3D Cloud Shadows"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.bloom_strength, 0.0..=1.2)
-                        .text("HDR Bloom"),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(&mut settings.day_cycle_enabled, "Dynamic Day / Night Cycle")
-                .changed();
-            if settings.day_cycle_enabled {
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut settings.day_cycle_speed, 0.2..=6.0)
-                            .text("Day Cycle Speed"),
-                    )
-                    .changed();
-            }
-            ui.add_space(4.0);
-            changed |= ui.checkbox(&mut settings.head_bob, "Head-Bob Motion").changed();
-            ui.horizontal(|ui| {
-                ui.label("Language:");
+                ui.horizontal(|ui| {
+                    ui.label("Shadow Quality:");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("shadow_quality_combo")
+                            .selected_text(settings.shadow_quality.label())
+                            .width(142.0)
+                            .show_ui(ui, |ui| {
+                                for &sh in ShadowQuality::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut settings.shadow_quality,
+                                            sh,
+                                            sh.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        custom_tweaked = true;
+                                    }
+                                }
+                            });
+                    });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Cloud Quality:");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for &cq in CloudQuality::ALL.iter().rev() {
+                            if ui
+                                .selectable_label(settings.cloud_quality == cq, cq.label())
+                                .clicked()
+                            {
+                                settings.cloud_quality = cq;
+                                custom_tweaked = true;
+                                actions.push(UiAction::UiClick);
+                            }
+                        }
+                    });
+                });
+
                 if ui
-                    .selectable_label(settings.language == Language::En, "English")
-                    .clicked()
+                    .checkbox(&mut settings.bloom_enabled, "HDR Bloom Enabled")
+                    .changed()
                 {
-                    settings.language = Language::En;
-                    changed = true;
+                    custom_tweaked = true;
                 }
                 if ui
-                    .selectable_label(settings.language == Language::Es, "Español")
-                    .clicked()
+                    .add(
+                        egui::Slider::new(&mut settings.render_distance, 4..=20)
+                            .text("Render Distance (Chunks)"),
+                    )
+                    .changed()
                 {
-                    settings.language = Language::Es;
+                    custom_tweaked = true;
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // 2. AUDIO
+                ui.label(
+                    egui::RichText::new("AUDIO")
+                        .size(10.5)
+                        .monospace()
+                        .strong()
+                        .color(colors::PATINA),
+                );
+                ui.add_space(4.0);
+                changed |= ui
+                    .checkbox(&mut settings.audio_muted, "Mute Audio")
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.master_volume, 0.0..=1.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .text("Master Volume"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.sfx_volume, 0.0..=1.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .text("SFX Volume"),
+                    )
+                    .changed();
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // 3. DISPLAY, CAMERA & ATMOSPHERE
+                ui.label(
+                    egui::RichText::new("DISPLAY & ATMOSPHERE")
+                        .size(10.5)
+                        .monospace()
+                        .strong()
+                        .color(colors::PATINA),
+                );
+                ui.add_space(4.0);
+
+                changed |= ui
+                    .checkbox(&mut settings.vsync, "VSync (uncheck to unlock Max FPS)")
+                    .changed();
+
+                ui.horizontal(|ui| {
+                    ui.label("FPS Limit:");
+                    egui::ComboBox::from_id_salt("fps_limit_combo")
+                        .selected_text(settings.fps_limit.label())
+                        .show_ui(ui, |ui| {
+                            for &preset in FpsLimit::PRESETS {
+                                if ui
+                                    .selectable_value(
+                                        &mut settings.fps_limit,
+                                        preset,
+                                        preset.label(),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+
+                ui.add_space(4.0);
+                changed |= ui
+                    .add(egui::Slider::new(&mut settings.fov_degrees, 60.0..=110.0).text("FOV"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.mouse_sensitivity, 0.04..=0.45)
+                            .text("Mouse Sensitivity"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.sun_elevation, -12.0..=82.0)
+                            .text("Sun Elevation (°)"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.sun_azimuth, 0.0..=360.0)
+                            .text("Sun Azimuth (°)"),
+                    )
+                    .changed();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut settings.god_rays_strength, 0.0..=1.5)
+                            .text("Volumetric God Rays"),
+                    )
+                    .changed()
+                {
+                    custom_tweaked = true;
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut settings.cloud_shadow_strength, 0.0..=1.0)
+                            .text("3D Cloud Shadows"),
+                    )
+                    .changed()
+                {
+                    custom_tweaked = true;
+                }
+                if settings.bloom_enabled
+                    && ui
+                        .add(
+                            egui::Slider::new(&mut settings.bloom_strength, 0.0..=1.2)
+                                .text("Bloom Strength"),
+                        )
+                        .changed()
+                {
+                    custom_tweaked = true;
+                }
+                changed |= ui
+                    .checkbox(&mut settings.day_cycle_enabled, "Dynamic Day / Night Cycle")
+                    .changed();
+                if settings.day_cycle_enabled {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut settings.day_cycle_speed, 0.2..=6.0)
+                                .text("Day Cycle Speed"),
+                        )
+                        .changed();
+                }
+                ui.add_space(4.0);
+                changed |= ui
+                    .checkbox(&mut settings.head_bob, "Head-Bob Motion")
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Language:");
+                    if ui
+                        .selectable_label(settings.language == Language::En, "English")
+                        .clicked()
+                    {
+                        settings.language = Language::En;
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_label(settings.language == Language::Es, "Español")
+                        .clicked()
+                    {
+                        settings.language = Language::Es;
+                        changed = true;
+                    }
+                });
+
+                if custom_tweaked {
+                    settings.quality_preset = QualityPreset::Custom;
                     changed = true;
                 }
             });
@@ -616,6 +883,7 @@ fn draw_graphics_options_panel(
 
     ui.add_space(12.0);
     if menu_secondary_button(ui, "← Back").clicked() {
+        actions.push(UiAction::UiClick);
         on_back();
     }
 }
@@ -629,19 +897,26 @@ fn draw_controls_panel(
     ui.label(
         egui::RichText::new("CONTROLS & KEYBINDINGS")
             .size(13.0)
+            .monospace()
             .strong()
-            .color(egui::Color32::from_rgb(245, 158, 11)),
+            .color(colors::BRONCE),
     );
     ui.label(
         egui::RichText::new("Click any key button and press a new key to rebind (ESC cancels).")
             .size(11.5)
-            .color(egui::Color32::from_rgb(148, 163, 184)),
+            .color(colors::HUESO_MUTED),
     );
     ui.add_space(8.0);
 
     egui::Frame::NONE
-        .fill(egui::Color32::from_rgba_unmultiplied(18, 24, 36, 238))
-        .corner_radius(8.0)
+        .fill(egui::Color32::from_rgba_unmultiplied(
+            colors::BASALTO_DEEP.r(),
+            colors::BASALTO_DEEP.g(),
+            colors::BASALTO_DEEP.b(),
+            238,
+        ))
+        .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
+        .corner_radius(6.0)
         .inner_margin(10.0)
         .show(ui, |ui| {
             ui.set_width(374.0);
@@ -657,32 +932,87 @@ fn draw_controls_panel(
                         ui.label(
                             egui::RichText::new(action.label())
                                 .size(13.0)
-                                .color(egui::Color32::from_rgb(224, 232, 242)),
+                                .color(colors::HUESO),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let btn = egui::Button::new(
                                 egui::RichText::new(key_label)
-                                    .size(12.5)
+                                    .size(12.0)
+                                    .monospace()
                                     .strong()
                                     .color(if listening {
-                                        egui::Color32::from_rgb(14, 18, 26)
+                                        colors::BASALTO
                                     } else {
-                                        egui::Color32::WHITE
+                                        colors::HUESO
                                     }),
                             )
                             .fill(if listening {
-                                egui::Color32::from_rgb(245, 158, 11)
+                                colors::PATINA
                             } else {
-                                egui::Color32::from_rgb(32, 42, 60)
+                                colors::PIZARRA
                             })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if listening {
+                                    colors::PATINA
+                                } else {
+                                    colors::PIZARRA_LIGHT
+                                },
+                            ))
                             .min_size(egui::vec2(104.0, 26.0))
-                            .corner_radius(5.0);
+                            .corner_radius(4.0);
                             if ui.add(btn).clicked() {
+                                actions.push(UiAction::UiClick);
                                 ui_state.listening_rebind = Some(action);
                             }
                         });
                     });
                     ui.add_space(3.0);
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("ESSENTIAL SHORTCUTS")
+                        .size(10.5)
+                        .monospace()
+                        .strong()
+                        .color(colors::PATINA),
+                );
+                ui.add_space(4.0);
+
+                for (desc, keys) in [
+                    ("Inventory (Alternate Key)", "I"),
+                    ("Select Hotbar Slot", "1–9 / Wheel"),
+                    ("Chat & Commands", "T / /"),
+                    ("Swim Up / Dive Down", "Space / L-Shift"),
+                    ("Pause / Close Modal", "ESC"),
+                    ("Save Screenshot", "F2"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(desc)
+                                .size(12.5)
+                                .color(colors::HUESO_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::NONE
+                                .fill(colors::PIZARRA)
+                                .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
+                                .corner_radius(3.0)
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(keys)
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(colors::BRONCE),
+                                    );
+                                });
+                        });
+                    });
+                    ui.add_space(2.0);
                 }
             });
         });
@@ -693,21 +1023,24 @@ fn draw_controls_panel(
             egui::Button::new(
                 egui::RichText::new("Reset Controls to Defaults")
                     .size(13.5)
-                    .color(egui::Color32::from_rgb(248, 224, 174)),
+                    .color(colors::BRONCE),
             )
-            .fill(egui::Color32::from_rgb(44, 34, 20))
+            .fill(colors::PIZARRA)
+            .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
             .min_size(egui::vec2(394.0, 34.0))
-            .corner_radius(8.0),
+            .corner_radius(4.0),
         )
         .clicked()
     {
         settings.keybindings = KeyBindings::default();
         ui_state.listening_rebind = None;
+        actions.push(UiAction::UiClick);
         actions.push(UiAction::SettingsChanged);
     }
 
     ui.add_space(8.0);
     if menu_secondary_button(ui, "← Back").clicked() {
+        actions.push(UiAction::UiClick);
         ui_state.listening_rebind = None;
         ui_state.sub_panel = MenuSubPanel::Home;
     }
@@ -788,11 +1121,13 @@ fn draw_pause_menu(
                         actions.push(UiAction::Resume);
                     }
                     ui.add_space(8.0);
-                    if menu_secondary_button(ui, "Graphics & Atmosphere").clicked() {
+                    if menu_secondary_button(ui, "Graphics, Atmosphere & Audio").clicked() {
+                        actions.push(UiAction::UiClick);
                         ui_state.sub_panel = MenuSubPanel::OptionsGraphics;
                     }
                     ui.add_space(8.0);
                     if menu_secondary_button(ui, "Controls & Keybindings").clicked() {
+                        actions.push(UiAction::UiClick);
                         ui_state.sub_panel = MenuSubPanel::OptionsControls;
                     }
                     ui.add_space(8.0);
@@ -815,7 +1150,14 @@ fn draw_pause_menu(
         });
 }
 
-fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool, chat_open: bool) {
+fn draw_gameplay_hud(
+    ctx: &egui::Context,
+    sim: &TesseraSim,
+    inventory: &InventoryState,
+    debug_open: bool,
+    chat_open: bool,
+    inventory_open: bool,
+) {
     let player = sim.player();
     let center = ctx.screen_rect().center();
     let painter = ctx.layer_painter(egui::LayerId::new(
@@ -823,7 +1165,10 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool, ch
         egui::Id::new("crosshair"),
     ));
 
-    if player.camera_mode == devand_physics::CameraMode::FirstPerson && !chat_open {
+    if player.camera_mode == devand_physics::CameraMode::FirstPerson
+        && !chat_open
+        && !inventory_open
+    {
         let stroke =
             egui::Stroke::new(2.0_f32, egui::Color32::from_rgba_unmultiplied(245, 248, 255, 225));
         let shadow =
@@ -853,6 +1198,8 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool, ch
     if !debug_open
         && (player.flying
             || player.sneaking
+            || player.in_water
+            || player.eyes_underwater
             || player.camera_mode != devand_physics::CameraMode::FirstPerson)
     {
         egui::Area::new(egui::Id::new("movement_status_pill"))
@@ -861,7 +1208,11 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool, ch
             .show(ctx, |ui| {
                 let mut tags = vec![format!("Camera: {}", player.camera_mode.label())];
                 if player.flying {
-                    tags.push("FLYING".to_string());
+                    tags.push("FLYING [F]".to_string());
+                } else if player.eyes_underwater {
+                    tags.push("UNDERWATER".to_string());
+                } else if player.in_water {
+                    tags.push("SWIMMING".to_string());
                 } else if player.sneaking {
                     tags.push("SNEAK (Edge Lock)".to_string());
                 }
@@ -881,18 +1232,87 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool, ch
             });
     }
 
-    let selected_block = HOTBAR_BLOCKS[sim.selected_slot.min(HOTBAR_BLOCKS.len() - 1)];
+    // Crisp top-right in-game version badge (`Tessera - <ENGINE_VERSION>`).
+    // Strictly rendered ONLY during `ScreenState::Playing` and hidden while `F3` is open
+    // so it never overlaps the right-side F3 tuning panel (which already displays the version).
+    if !debug_open {
+        egui::Area::new(egui::Id::new("in_game_version_badge"))
+            .movable(false)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-14.0, 14.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(
+                        colors::BASALTO.r(),
+                        colors::BASALTO.g(),
+                        colors::BASALTO.b(),
+                        214,
+                    ))
+                    .stroke(egui::Stroke::new(1.0_f32, colors::PIZARRA_LIGHT))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let (dot_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(10.0, 12.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                egui::Rect::from_center_size(
+                                    egui::pos2(dot_rect.min.x + 2.5, dot_rect.center().y),
+                                    egui::vec2(4.0, 4.0),
+                                ),
+                                1.0,
+                                colors::PATINA,
+                            );
+                            ui.label(
+                                egui::RichText::new(GAME_NAME)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(colors::HUESO),
+                            );
+                            ui.label(
+                                egui::RichText::new(" - ")
+                                    .size(11.5)
+                                    .color(colors::HUESO_MUTED),
+                            );
+                            ui.label(
+                                egui::RichText::new(ENGINE_VERSION)
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(colors::PATINA),
+                            );
+                        });
+                    });
+            });
+    }
+
+    // Hide the bottom gameplay hotbar while the Inventory modal is open (it renders its own 9-slot dock).
+    if inventory_open {
+        return;
+    }
+
+    let active_slot = sim.selected_slot.min(HOTBAR_SIZE - 1);
+    let selected_block = inventory.selected_block(active_slot);
     egui::Area::new(egui::Id::new("hotbar"))
         .movable(false)
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -16.0))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new(selected_block.def().display_name)
-                        .size(13.0)
-                        .strong()
-                        .color(colors::HUESO),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(selected_block.def().display_name)
+                            .size(13.0)
+                            .strong()
+                            .color(colors::HUESO),
+                    );
+                    ui.label(
+                        egui::RichText::new("  ·  [E] Inventory  ·  [F] Fly")
+                            .size(10.5)
+                            .monospace()
+                            .color(colors::HUESO_MUTED),
+                    );
+                });
                 ui.add_space(5.0);
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgba_unmultiplied(18, 24, 25, 228))
@@ -902,9 +1322,8 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool, ch
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            for (i, block) in HOTBAR_BLOCKS.iter().enumerate() {
-                                let def = block.def();
-                                let active = i == sim.selected_slot;
+                            for (i, &block) in inventory.hotbar.iter().enumerate() {
+                                let active = i == active_slot;
                                 let (rect, _) = ui.allocate_exact_size(
                                     egui::vec2(48.0, 48.0),
                                     egui::Sense::hover(),
@@ -933,33 +1352,7 @@ fn draw_gameplay_hud(ctx: &egui::Context, sim: &TesseraSim, debug_open: bool, ch
                                     egui::StrokeKind::Inside,
                                 );
 
-                                let swatch = rect.shrink(11.0);
-                                let col = egui::Color32::from_rgb(
-                                    def.hud_rgb[0],
-                                    def.hud_rgb[1],
-                                    def.hud_rgb[2],
-                                );
-                                if def.subvoxel {
-                                    let stem = egui::Rect::from_min_max(
-                                        egui::pos2(swatch.center().x - 3.0, swatch.center().y - 2.0),
-                                        egui::pos2(swatch.center().x + 3.0, swatch.max.y),
-                                    );
-                                    p.rect_filled(stem, 1.0, egui::Color32::from_rgb(122, 84, 50));
-                                    let leaf = egui::Rect::from_min_max(
-                                        egui::pos2(swatch.min.x + 2.0, swatch.min.y + 1.0),
-                                        egui::pos2(swatch.max.x - 2.0, swatch.center().y + 3.0),
-                                    );
-                                    p.rect_filled(leaf, 3.0, col);
-                                } else {
-                                    p.rect_filled(swatch, 2.0, col);
-                                    if def.light_radius > 0.0 {
-                                        p.rect_filled(
-                                            swatch.shrink(5.0),
-                                            1.0,
-                                            egui::Color32::from_rgb(255, 242, 180),
-                                        );
-                                    }
-                                }
+                                draw_block_icon(p, rect.shrink(11.0), block);
 
                                 p.text(
                                     rect.left_top() + egui::vec2(5.0, 3.0),
@@ -1135,7 +1528,7 @@ fn draw_voxium_debug_hud(
 
                     // Spatial World & Player Telemetry
                     ui.monospace(format!(
-                        "World: {} (Seed {} · Y {WORLD_MIN_Y}..{WORLD_MAX_Y})",
+                        "World: {} (Seed {} · Y {WORLD_MIN_Y}..={WORLD_MAX_Y})",
                         sim.world_meta.name, sim.world_meta.seed
                     ));
                     let cloud_zone = cloud_layer_at_pos(
@@ -1144,7 +1537,10 @@ fn draw_voxium_debug_hud(
                     )
                     .map(|l| format!("INSIDE {}", l.name))
                     .unwrap_or_else(|| "Clear Sky".to_string());
-                    ui.monospace(format!("Atmosphere: {cloud_zone}  (T or / for Chat)"));
+                    ui.monospace(format!(
+                        "Atmosphere: {cloud_zone}  |  Sky: {:.0}%",
+                        sim.player_sky_light() * 100.0
+                    ));
                     ui.monospace(format!(
                         "XYZ:   {:>7.2} / {:>6.2} / {:>7.2}",
                         player.pos.x, player.pos.y, player.pos.z
@@ -1165,9 +1561,13 @@ fn draw_voxium_debug_hud(
                         player.horiz_speed, player.vel.y
                     ));
                     ui.monospace(format!(
-                        "State: {} · {} · {}",
+                        "State: {} · {} · {}{}",
                         if player.flying {
                             "Flying"
+                        } else if player.eyes_underwater {
+                            "Underwater"
+                        } else if player.in_water {
+                            "Swimming"
                         } else if player.on_ground {
                             "Grounded"
                         } else {
@@ -1180,7 +1580,12 @@ fn draw_voxium_debug_hud(
                         } else {
                             "Walk"
                         },
-                        player.camera_mode.label()
+                        player.camera_mode.label(),
+                        if player.in_water {
+                            format!(" (Subm {:.0}%)", player.water_submersion * 100.0)
+                        } else {
+                            String::new()
+                        }
                     ));
                     if let Some(hit) = sim.aimed_hit {
                         ui.monospace(format!(
@@ -1213,13 +1618,57 @@ fn draw_voxium_debug_hud(
                 .show(ui, |ui| {
                     ui.set_width(276.0);
                     ui.label(
-                        egui::RichText::new("LIVE ATMOSPHERE & FPS TUNING")
+                        egui::RichText::new("LIVE QUALITY, ATMOSPHERE & FPS")
                             .size(11.0)
                             .strong()
                             .color(colors::PATINA),
                     );
                     ui.add_space(4.0);
                     let mut changed = false;
+                    let mut custom_tweaked = false;
+
+                    // Quick Quality Preset switcher
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for &preset in QualityPreset::SELECTABLE {
+                            let active = settings.quality_preset == preset;
+                            let short = match preset {
+                                QualityPreset::Low => "Low",
+                                QualityPreset::Medium => "Med",
+                                QualityPreset::High => "High",
+                                QualityPreset::Ultra => "Ultra",
+                                QualityPreset::Custom => "Custom",
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(short)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if active { colors::BASALTO } else { colors::HUESO }),
+                            )
+                            .fill(if active {
+                                colors::PATINA
+                            } else {
+                                colors::PIZARRA
+                            })
+                            .min_size(egui::vec2(52.0, 22.0))
+                            .corner_radius(3.0);
+                            if ui.add(btn).clicked() {
+                                settings.apply_quality_preset(preset);
+                                actions.push(UiAction::UiClick);
+                                changed = true;
+                            }
+                        }
+                        if settings.quality_preset == QualityPreset::Custom {
+                            ui.label(
+                                egui::RichText::new("CUSTOM")
+                                    .size(9.5)
+                                    .monospace()
+                                    .color(colors::BRONCE),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut settings.sun_elevation, -12.0..=82.0)
@@ -1232,36 +1681,59 @@ fn draw_voxium_debug_hud(
                                 .text("Sun Azim"),
                         )
                         .changed();
-                    changed |= ui
+                    if ui
                         .add(
                             egui::Slider::new(&mut settings.god_rays_strength, 0.0..=1.5)
                                 .text("God Rays"),
                         )
-                        .changed();
-                    changed |= ui
+                        .changed()
+                    {
+                        custom_tweaked = true;
+                    }
+                    if ui
                         .add(
                             egui::Slider::new(&mut settings.cloud_shadow_strength, 0.0..=1.0)
                                 .text("Cloud Shadow"),
                         )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut settings.bloom_strength, 0.0..=1.2)
-                                .text("HDR Bloom"),
-                        )
-                        .changed();
+                        .changed()
+                    {
+                        custom_tweaked = true;
+                    }
+                    if ui
+                        .checkbox(&mut settings.bloom_enabled, "HDR Bloom")
+                        .changed()
+                    {
+                        custom_tweaked = true;
+                    }
+                    if settings.bloom_enabled
+                        && ui
+                            .add(
+                                egui::Slider::new(&mut settings.bloom_strength, 0.0..=1.2)
+                                    .text("Bloom Amt"),
+                            )
+                            .changed()
+                    {
+                        custom_tweaked = true;
+                    }
                     changed |= ui
                         .checkbox(&mut settings.day_cycle_enabled, "Day / Night Cycle")
                         .changed();
                     changed |= ui
                         .add(egui::Slider::new(&mut settings.fov_degrees, 60.0..=110.0).text("FOV"))
                         .changed();
-                    changed |= ui
+                    if ui
                         .add(
-                            egui::Slider::new(&mut settings.render_distance, 4..=16)
+                            egui::Slider::new(&mut settings.render_distance, 4..=20)
                                 .text("Radius"),
                         )
-                        .changed();
+                        .changed()
+                    {
+                        custom_tweaked = true;
+                    }
+                    if custom_tweaked {
+                        settings.quality_preset = QualityPreset::Custom;
+                        changed = true;
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         changed |= ui.checkbox(&mut settings.vsync, "VSync").changed();
@@ -1309,4 +1781,85 @@ fn menu_danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .min_size(egui::vec2(394.0, 36.0))
         .corner_radius(4.0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devand_core::world_meta::WorldMeta;
+
+    fn run_ui_frame(
+        screen: ScreenState,
+        show_debug_hud: bool,
+        chat_open: bool,
+        inventory_open: bool,
+    ) -> egui::FullOutput {
+        let tmp = std::env::temp_dir().join(format!("tessera_ui_test_{:?}", screen));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sim = TesseraSim::new(tmp.clone(), WorldMeta::default(), 2);
+        let mut settings = GameSettings::default();
+        let mut ui_state = ClientUiState::new(true, false, show_debug_hud);
+        ui_state.screen = screen;
+        let mut chat = ChatState::default();
+        chat.open = chat_open;
+        let mut inventory = InventoryState::default();
+        inventory.open = inventory_open;
+        let brand = BrandTextures::default();
+        let metrics = FrameMetrics::default();
+
+        let ctx = egui::Context::default();
+        let mut raw_input = egui::RawInput::default();
+        raw_input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 720.0),
+        ));
+        let output = ctx.run(raw_input, |ctx| {
+            let _ = draw_client_ui(
+                ctx,
+                &mut ui_state,
+                &mut chat,
+                &mut inventory,
+                &brand,
+                &mut settings,
+                &sim,
+                &metrics,
+                1.5,
+            );
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+        output
+    }
+
+    #[test]
+    fn main_menu_and_intro_never_allow_gameplay_overlays() {
+        assert!(!allows_gameplay_overlays(ScreenState::MainMenu));
+        assert!(!allows_gameplay_overlays(ScreenState::DevandIntro));
+        assert!(!allows_gameplay_overlays(ScreenState::Paused));
+        assert!(allows_gameplay_overlays(ScreenState::Playing));
+
+        // Even with --debug-hud + chat open + inventory open, MainMenu & DevandIntro
+        // must produce ZERO F3 / hotbar / chat / inventory layers!
+        for screen in [ScreenState::MainMenu, ScreenState::DevandIntro] {
+            let ctx_check = run_ui_frame(screen, true, true, true);
+            assert!(
+                !ctx_check.shapes.is_empty(),
+                "{screen:?} should still render its own screen UI"
+            );
+            // Verify zero gameplay area IDs exist by comparing with debug/chat/inv all OFF
+            let clean = run_ui_frame(screen, false, false, false);
+            assert_eq!(
+                ctx_check.shapes.len(),
+                clean.shapes.len(),
+                "{screen:?} leaked F3/chat/inventory shapes when flags were true!"
+            );
+        }
+
+        // In Playing, enabling debug HUD + inventory MUST emit additional overlay shapes
+        let playing_plain = run_ui_frame(ScreenState::Playing, false, false, false);
+        let playing_overlays = run_ui_frame(ScreenState::Playing, true, false, true);
+        assert!(
+            playing_overlays.shapes.len() > playing_plain.shapes.len(),
+            "Playing screen should render F3 and Inventory overlays when toggled on"
+        );
+    }
 }

@@ -1,8 +1,8 @@
 // Devand Engine - Shared Slang HDR Math:
 // - Physically-Based Rayleigh + Mie + Ozone Atmospheric Scattering
 // - Cook-Torrance GGX Microfacet PBR & Tangent-Space Voxel TBN
-// - 2-Cascade 16-Tap Rotated Poisson Disk Soft Shadows + Real 3D Cloud Shadows
-// - 16-Step Shadow-Mapped Volumetric Sun Shafts (God Rays)
+// - 2-Cascade 16-Tap Rotated Weighted Poisson Soft Shadows + Synchronized 3-Layer 3D Cloud Shadows
+// - Volumetric Inside-Cloud Immersion + True Underwater Beer-Lambert Absorption, Fog & Caustics
 
 static const uint MAX_POINT_LIGHTS = 64;
 static const float PI = 3.14159265359;
@@ -15,15 +15,16 @@ struct PointLight {
 struct FrameUniforms {
     float4x4 viewProj;
     float4x4 invViewProj;
-    float4x4 lightViewProjNear; // Cascade 0: ultra-crisp 0..34m
-    float4x4 lightViewProjFar;  // Cascade 1: wide 34..150m
-    float4 cameraPos;           // xyz = eye world pos, w = elapsed time (s)
+    float4x4 lightViewProjNear; // Cascade 0: razor-crisp 24m radius (~2.34cm/texel!)
+    float4x4 lightViewProjFar;  // Cascade 1: wide 148m woodland coverage
+    float4 cameraPos;           // xyz = eye world pos, w = elapsed time (s) [freezes on pause!]
     float4 sunDir;              // xyz = normalized direction TO sun, w = sun intensity
     float4 skyZenith;           // rgb = zenith tint, w = fog start distance
     float4 skyHorizon;          // rgb = horizon tint, w = fog end distance
     float4 params;              // x = point light count, y = AO strength, z = god rays strength, w = exposure
-    float4 cloudParams;         // x = cloud altitude (74.0), y = wind speed (1.6), z = cloud shadow strength, w = near cascade split (32.0)
-    float4 postParams;          // x = bloom strength, y = sharpen strength, z = time of day factor, w = unused
+    float4 cloudParams;         // x = base cloud altitude (112.0), y = wind speed (1.45), z = cloud shadow strength, w = near cascade split
+    float4 postParams;          // x = bloom strength, y = sharpen strength, z = time of day factor, w = underwaterFactor (0..1)
+    float4 qualityParams;       // x = shaderTier (0..2), y = shadowTier (0..4), z = cloudTier (0..3), w = playerSkyLight (0..1)
     PointLight lights[MAX_POINT_LIGHTS];
 };
 
@@ -101,8 +102,11 @@ float fbm2D(float2 p) {
 }
 
 // =========================================================================
-// 3-Layer Real 3D Isometric Cloud Density, Differential Layered Shadows & Inside-Cloud Immersion
+// 3-Layer Altitude-Smart 3D Cloud Density, Differential Shadows & Inside-Cloud Mist
 // Synchronized 1:1 with `crates/devand_render/src/clouds.rs::CLOUD_LAYERS`!
+// - Layer 0: y = 112..126 (Low Fair-Weather Cumulus, ~34% shadow)
+// - Layer 1: y = 212..246 (Mid Towering Cumulus, ~74% shadow)
+// - Layer 2: y = 360..378 (High Stratospheric Altocumulus, ~24% shadow)
 // =========================================================================
 float evalCloudLayerDensity2D(float2 cloudXZ, float freq, float2 seedOff, float lo, float hi) {
     float2 p = cloudXZ * freq + seedOff;
@@ -140,86 +144,107 @@ float evalCloudLayerShadow(
     return 1.0 - c * shadowOpacity;
 }
 
-float sampleRealCloudShadow(float3 worldPos, float3 sunDir, float time, float cloudAlt, float driftSpeed, float strength) {
-    if (sunDir.y <= 0.03 || strength <= 0.001) {
+float sampleRealCloudShadowTiered(
+    float3 worldPos,
+    float3 sunDir,
+    float time,
+    float cloudAlt,
+    float driftSpeed,
+    float strength,
+    float cloudTier
+) {
+    if (cloudTier < 0.5 || sunDir.y <= 0.03 || strength <= 0.001) {
         return 1.0;
     }
-    // Layer 0 (y = 74..84): Light misty cumulus -> soft ~36% shadow
+    // Layer 0 (y = 112..126): Low Fair-Weather Cumulus -> soft ~34% shadow
     float s0 = evalCloudLayerShadow(
         worldPos, sunDir, time,
-        74.0, 0.0145, float2(0.0, 0.0), float2(1.35, 0.42), 0.54, 0.72, 5.5, 0.38
+        112.0, 0.0135, float2(0.0, 0.0), float2(1.45, 0.44), 0.54, 0.72, 6.0, 0.34
     );
-    // Layer 1 (y = 158..184): Mid towering cumulus -> strong dramatic ~78% shadow!
-    float s1 = evalCloudLayerShadow(
-        worldPos, sunDir, time,
-        158.0, 0.0085, float2(73.1, 117.4), float2(2.15, 0.68), 0.51, 0.69, 9.5, 0.78
-    );
-    // Layer 2 (y = 308..324): High cirrocumulus deck -> delicate subtle ~24% shadow
-    float s2 = evalCloudLayerShadow(
-        worldPos, sunDir, time,
-        308.0, 0.0055, float2(191.7, 43.2), float2(3.40, 1.05), 0.53, 0.72, 14.0, 0.26
-    );
-    float combined = clamp(s0 * s1 * s2, 0.12, 1.0);
+    // Layer 1 (y = 212..246): Mid Towering Cumulus -> dramatic ~74% shadow
+    float s1 = (cloudTier >= 1.5)
+        ? evalCloudLayerShadow(
+            worldPos, sunDir, time,
+            212.0, 0.0080, float2(73.1, 117.4), float2(2.25, 0.72), 0.50, 0.68, 10.5, 0.74
+        )
+        : 1.0;
+    // Layer 2 (y = 360..378): High Stratospheric Altocumulus -> delicate ~24% shadow
+    float s2 = (cloudTier >= 2.5)
+        ? evalCloudLayerShadow(
+            worldPos, sunDir, time,
+            360.0, 0.0052, float2(191.7, 43.2), float2(3.60, 1.12), 0.52, 0.71, 15.0, 0.24
+        )
+        : 1.0;
+    float combined = clamp(s0 * s1 * s2, 0.14, 1.0);
     return lerp(1.0, combined, strength);
 }
 
-// Evaluates continuous 3D cloud vapor density (0..1) at any point inside the 3 cloud decks!
-float evalCloudDensity3D(float3 worldPos, float time) {
+float sampleRealCloudShadow(float3 worldPos, float3 sunDir, float time, float cloudAlt, float driftSpeed, float strength) {
+    return sampleRealCloudShadowTiered(worldPos, sunDir, time, cloudAlt, driftSpeed, strength, 3.0);
+}
+
+// Evaluates continuous 3D cloud vapor density (0..1) across active cloud decks!
+float evalCloudDensity3DTiered(float3 worldPos, float time, float cloudTier) {
+    if (cloudTier < 0.5) {
+        return 0.0;
+    }
     float density = 0.0;
 
-    // Layer 0: y = 74..84 (soft airy mist)
-    if (worldPos.y >= 72.5 && worldPos.y <= 85.5) {
-        float2 xz = worldPos.xz - float2(1.35, 0.42) * time;
-        float d2 = evalCloudLayerDensity2D(xz, 0.0145, float2(0.0, 0.0), 0.54, 0.72);
+    // Layer 0: y = 112..126 (Low Fair-Weather Cumulus)
+    if (worldPos.y >= 110.5 && worldPos.y <= 127.8) {
+        float2 xz = worldPos.xz - float2(1.45, 0.44) * time;
+        float d2 = evalCloudLayerDensity2D(xz, 0.0135, float2(0.0, 0.0), 0.54, 0.72);
         if (d2 > 0.05) {
-            float topH = lerp(3.6, 10.0, d2);
-            float yRel = worldPos.y - 74.0;
-            float vMask = smoothstep(-1.0, 1.2, yRel) * (1.0 - smoothstep(topH - 1.8, topH + 1.2, yRel));
-            density = max(density, d2 * vMask * 0.82);
+            float topH = lerp(4.5, 14.0, d2);
+            float yRel = worldPos.y - 112.0;
+            float vMask = smoothstep(-1.2, 1.5, yRel) * (1.0 - smoothstep(topH - 2.0, topH + 1.4, yRel));
+            density = max(density, d2 * vMask * 0.85);
         }
     }
 
-    // Layer 1: y = 158..184 (dense billowing cumulus interior!)
-    if (worldPos.y >= 156.0 && worldPos.y <= 186.0) {
-        float2 xz = worldPos.xz - float2(2.15, 0.68) * time;
-        float d2 = evalCloudLayerDensity2D(xz, 0.0085, float2(73.1, 117.4), 0.51, 0.69);
+    // Layer 1: y = 212..246 (Mid Towering Cumulus)
+    if (cloudTier >= 1.5 && worldPos.y >= 210.0 && worldPos.y <= 248.5) {
+        float2 xz = worldPos.xz - float2(2.25, 0.72) * time;
+        float d2 = evalCloudLayerDensity2D(xz, 0.0080, float2(73.1, 117.4), 0.50, 0.68);
         if (d2 > 0.05) {
-            float topH = lerp(8.5, 26.0, d2);
-            float yRel = worldPos.y - 158.0;
-            float vMask = smoothstep(-1.5, 2.2, yRel) * (1.0 - smoothstep(topH - 2.8, topH + 1.8, yRel));
+            float topH = lerp(11.0, 34.0, d2);
+            float yRel = worldPos.y - 212.0;
+            float vMask = smoothstep(-1.8, 2.5, yRel) * (1.0 - smoothstep(topH - 3.2, topH + 2.0, yRel));
             density = max(density, d2 * vMask * 1.00);
         }
     }
 
-    // Layer 2: y = 308..324 (high silky stratospheric veil)
-    if (worldPos.y >= 306.5 && worldPos.y <= 326.0) {
-        float2 xz = worldPos.xz - float2(3.40, 1.05) * time;
-        float d2 = evalCloudLayerDensity2D(xz, 0.0055, float2(191.7, 43.2), 0.53, 0.72);
+    // Layer 2: y = 360..378 (High Stratospheric Altocumulus)
+    if (cloudTier >= 2.5 && worldPos.y >= 358.5 && worldPos.y <= 380.0) {
+        float2 xz = worldPos.xz - float2(3.60, 1.12) * time;
+        float d2 = evalCloudLayerDensity2D(xz, 0.0052, float2(191.7, 43.2), 0.52, 0.71);
         if (d2 > 0.05) {
-            float topH = lerp(5.5, 16.0, d2);
-            float yRel = worldPos.y - 308.0;
-            float vMask = smoothstep(-1.2, 1.8, yRel) * (1.0 - smoothstep(topH - 2.2, topH + 1.4, yRel));
-            density = max(density, d2 * vMask * 0.72);
+            float topH = lerp(6.0, 18.0, d2);
+            float yRel = worldPos.y - 360.0;
+            float vMask = smoothstep(-1.4, 2.0, yRel) * (1.0 - smoothstep(topH - 2.4, topH + 1.6, yRel));
+            density = max(density, d2 * vMask * 0.78);
         }
     }
 
     if (density > 0.005) {
-        // Animated swirling 3D cloud vapor puffs inside the cloud volume
         float wisp = fbm2D(worldPos.xz * 0.085 + float2(time * 0.35, -time * 0.22) + worldPos.y * 0.06);
         density = saturate(density * (0.72 + 0.56 * wisp));
     }
     return density;
 }
 
+float evalCloudDensity3D(float3 worldPos, float time) {
+    return evalCloudDensity3DTiered(worldPos, time, 3.0);
+}
+
 // =========================================================================
 // Physically-Based Rayleigh + Mie + Ozone Atmospheric Scattering (Linear HDR!)
 // =========================================================================
 float3 evalSunTransmittance(float sunY) {
-    // Air mass optical depth approximation through Earth's atmosphere + ozone band
     float elev = max(sunY, -0.05);
     float airMass = 1.0 / (max(elev, 0.015) + 0.12 * pow(max(elev * 57.2958 + 3.8, 0.1), -1.253));
     float3 betaR = float3(0.058, 0.135, 0.331);
-    float3 betaO = float3(0.034, 0.038, 0.004); // Ozone gives deep cobalt twilight blue!
+    float3 betaO = float3(0.034, 0.038, 0.004);
     float3 betaM = float3(0.042, 0.042, 0.042);
     return exp(-(betaR + betaO * 0.65 + betaM) * airMass * 0.62);
 }
@@ -232,16 +257,13 @@ float3 evalPhysicalSkyHDR(float3 dir, float3 sunDir) {
     float twilight = smoothstep(-0.18, 0.03, sunDir.y) * (1.0 - smoothstep(0.08, 0.32, sunDir.y));
     float goldenHour = smoothstep(-0.04, 0.08, sunDir.y) * (1.0 - smoothstep(0.18, 0.45, sunDir.y));
 
-    // Optical depth along view ray
     float viewOptical = 1.0 / (up + 0.14);
     float horizonPow = pow(1.0 - up, 3.6);
 
-    // Vibrant airy Image 2 cobalt-azure sky zenith -> crisp pale sky-blue horizon (zero muddy pink!)
     float3 sunTrans = evalSunTransmittance(sunDir.y);
     float3 zenithDay = float3(0.045, 0.24, 0.86) * (0.68 + 0.32 * clamp(sunDir.y * 1.8, 0.0, 1.0));
     float3 horizonDay = lerp(float3(0.34, 0.66, 0.98), float3(1.05, 0.62, 0.26), twilight * 0.65);
 
-    // Deep @jj3maj cobalt-indigo night/twilight sky
     float3 zenithNight = float3(0.008, 0.018, 0.062);
     float3 horizonNight = float3(0.020, 0.036, 0.098);
 
@@ -249,19 +271,16 @@ float3 evalPhysicalSkyHDR(float3 dir, float3 sunDir) {
     float3 horizon = lerp(horizonNight, horizonDay, daylight);
     float3 rayleigh = lerp(zenith, horizon, pow(1.0 - up, 4.0));
 
-    // Pure warm golden-amber glow around the solar azimuth (keeps surrounding sky crisp azure blue!)
     float sunAzimGlow = pow(max(sunDot, 0.0), 3.5) * horizonPow;
     rayleigh += float3(1.45, 0.88, 0.28) * (goldenHour * 0.85 + twilight * 0.65) * sunAzimGlow;
     rayleigh += float3(1.15, 0.46, 0.18) * twilight * 0.22 * horizonPow;
 
-    // Henyey-Greenstein Mie forward scattering (luminous golden solar aureole)
     float g = 0.83;
     float g2 = g * g;
     float miePhase = (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * sunDot, 0.025), 1.5));
     float3 mieColor = lerp(float3(1.05, 0.95, 0.78), float3(1.55, 0.96, 0.32), max(goldenHour, twilight));
     float3 mie = mieColor * sunTrans * (miePhase * 0.34 + pow(max(sunDot, 0.0), 9.0) * 0.26) * daylight;
 
-    // Subtle cool silver moonlight halo when sun is below horizon
     float3 moonDir = normalize(-sunDir);
     float night = smoothstep(0.06, -0.14, sunDir.y);
     float moonDot = max(dot(d, moonDir), 0.0);
@@ -271,13 +290,24 @@ float3 evalPhysicalSkyHDR(float3 dir, float3 sunDir) {
 
     if (d.y < 0.0) {
         float down = clamp(-d.y * 2.4, 0.0, 1.0);
-        // Smooth sunlit atmospheric valley mist below the horizon (no stark dark-blue void disc!)
         float3 groundHazeDay = lerp(float3(0.30, 0.44, 0.54), float3(0.55, 0.44, 0.34), twilight * 0.55);
         float3 groundHazeNight = float3(0.010, 0.016, 0.036);
         float3 groundHaze = lerp(groundHazeNight, groundHazeDay, daylight);
         sky = lerp(horizon * 0.94, groundHaze, pow(down, 0.68));
     }
     return max(sky, float3(0.0, 0.0, 0.0));
+}
+
+// Sunlit aerial perspective horizon color for distant woodland chunks (blends smoothly into physical sky!)
+float3 evalAerialHazeHDR(float3 viewDir, float3 sunDir) {
+    float3 d = normalize(viewDir);
+    float3 skyCol = evalPhysicalSkyHDR(d, sunDir);
+    float daylight = smoothstep(-0.12, 0.14, sunDir.y);
+    float twilight = 1.0 - smoothstep(0.04, 0.40, sunDir.y);
+    float3 sunTrans = evalSunTransmittance(sunDir.y);
+    float sunInscatter = pow(saturate(dot(d, sunDir)), 3.2) * (1.0 - saturate(abs(d.y) * 1.8));
+    float3 warmGlow = lerp(float3(1.18, 1.02, 0.78), float3(1.68, 0.94, 0.42), twilight) * sunTrans;
+    return skyCol + warmGlow * sunInscatter * 0.32 * daylight;
 }
 
 // =========================================================================
@@ -297,18 +327,15 @@ float3 evalDirectPBR(float3 N, float3 V, float3 L, float3 albedo, float roughnes
     float a = r * r;
     float a2 = a * a;
 
-    // GGX Normal Distribution
     float denom = (ndoth * ndoth) * (a2 - 1.0) + 1.0;
     float D = a2 / max(PI * denom * denom, 0.0001);
 
-    // Schlick-GGX Geometry
     float k = (r + 1.0);
     k = (k * k) * 0.125;
     float gv = ndotv / (ndotv * (1.0 - k) + k);
     float gl = ndotl / (ndotl * (1.0 - k) + k);
     float G = gv * gl;
 
-    // Fresnel Schlick
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
     float3 F = F0 + (1.0 - F0) * pow(1.0 - hdotv, 5.0);
 
@@ -320,9 +347,11 @@ float3 evalDirectPBR(float3 N, float3 V, float3 L, float3 albedo, float roughnes
 }
 
 // =========================================================================
-// Rotated 16-Tap Poisson Soft Shadow Maps + Fast Volumetric Lookup
+// Quality-Tiered Rotated Soft Shadow Maps (4-Tap PCF / 8-Tap / 16-Tap Poisson)
+// Inner core taps carry slightly higher weight for razor-crisp sculpted block
+// contact shadows while outer taps produce a silky natural penumbra!
 // =========================================================================
-float sampleCascadePoisson(
+float sampleCascadePCF4(
     Sampler2D shadowMap,
     float4x4 lightVP,
     float3 biasedPos,
@@ -333,7 +362,43 @@ float sampleCascadePoisson(
     float4 lightClip = mul(lightVP, float4(biasedPos, 1.0));
     float3 ndc = lightClip.xyz / lightClip.w;
     float2 uv = ndc.xy * 0.5 + 0.5;
-    if (uv.x < 0.005 || uv.x > 0.995 || uv.y < 0.005 || uv.y > 0.995 || ndc.z < 0.0 || ndc.z > 1.0) {
+    if (uv.x < 0.004 || uv.x > 0.996 || uv.y < 0.004 || uv.y > 0.996 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+
+    float currentDepth = ndc.z - depthBias;
+    float angle = interleavedGradientNoise(screenPos) * 6.2831853;
+    float s = sin(angle);
+    float c = cos(angle);
+    float2x2 rot = float2x2(c, -s, s, c);
+    float2 radius = float2(spreadTexels / 2048.0, spreadTexels / 2048.0);
+
+    static const float2 TAPS4[4] = {
+        float2(-0.68, -0.68), float2( 0.68, -0.68),
+        float2(-0.68,  0.68), float2( 0.68,  0.68)
+    };
+    float lit = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; i++) {
+        float2 offset = mul(rot, TAPS4[i]) * radius;
+        float mapDepth = shadowMap.SampleLevel(uv + offset, 0.0).r;
+        lit += (currentDepth <= mapDepth) ? 0.25 : 0.0;
+    }
+    return lit;
+}
+
+float sampleCascadePoisson8(
+    Sampler2D shadowMap,
+    float4x4 lightVP,
+    float3 biasedPos,
+    float2 screenPos,
+    float spreadTexels,
+    float depthBias
+) {
+    float4 lightClip = mul(lightVP, float4(biasedPos, 1.0));
+    float3 ndc = lightClip.xyz / lightClip.w;
+    float2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.004 || uv.x > 0.996 || uv.y < 0.004 || uv.y > 0.996 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
 
@@ -345,13 +410,73 @@ float sampleCascadePoisson(
     float2 radius = float2(spreadTexels / 2048.0, spreadTexels / 2048.0);
 
     float lit = 0.0;
+    float totalW = 0.0;
+    [unroll]
+    for (int i = 0; i < 8; i++) {
+        float2 tap = POISSON_DISK[i * 2];
+        float w = lerp(1.24, 0.78, saturate(length(tap)));
+        float2 offset = mul(rot, tap) * radius;
+        float mapDepth = shadowMap.SampleLevel(uv + offset, 0.0).r;
+        lit += ((currentDepth <= mapDepth) ? 1.0 : 0.0) * w;
+        totalW += w;
+    }
+    return lit / max(totalW, 0.001);
+}
+
+float sampleCascadePoisson(
+    Sampler2D shadowMap,
+    float4x4 lightVP,
+    float3 biasedPos,
+    float2 screenPos,
+    float spreadTexels,
+    float depthBias
+) {
+    float4 lightClip = mul(lightVP, float4(biasedPos, 1.0));
+    float3 ndc = lightClip.xyz / lightClip.w;
+    float2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.004 || uv.x > 0.996 || uv.y < 0.004 || uv.y > 0.996 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+
+    float currentDepth = ndc.z - depthBias;
+    float angle = interleavedGradientNoise(screenPos) * 6.2831853;
+    float s = sin(angle);
+    float c = cos(angle);
+    float2x2 rot = float2x2(c, -s, s, c);
+    float2 radius = float2(spreadTexels / 2048.0, spreadTexels / 2048.0);
+
+    float lit = 0.0;
+    float totalW = 0.0;
     [unroll]
     for (int i = 0; i < 16; i++) {
-        float2 offset = mul(rot, POISSON_DISK[i]) * radius;
+        float2 tap = POISSON_DISK[i];
+        float w = lerp(1.28, 0.76, saturate(length(tap)));
+        float2 offset = mul(rot, tap) * radius;
         float mapDepth = shadowMap.SampleLevel(uv + offset, 0.0).r;
-        lit += (currentDepth <= mapDepth) ? 1.0 : 0.0;
+        lit += ((currentDepth <= mapDepth) ? 1.0 : 0.0) * w;
+        totalW += w;
     }
-    return lit * (1.0 / 16.0);
+    return lit / max(totalW, 0.001);
+}
+
+float sampleCascadeTiered(
+    Sampler2D shadowMap,
+    float4x4 lightVP,
+    float3 biasedPos,
+    float2 screenPos,
+    float spreadTexels,
+    float depthBias,
+    float shadowTier
+) {
+    if (shadowTier < 0.5) {
+        return 1.0;
+    } else if (shadowTier < 1.5) {
+        return sampleCascadePCF4(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias);
+    } else if (shadowTier < 2.5) {
+        return sampleCascadePoisson8(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias);
+    } else {
+        return sampleCascadePoisson(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias);
+    }
 }
 
 float sampleShadowFast(Sampler2D shadowMap, float4x4 lightVP, float3 worldPos) {
@@ -362,27 +487,92 @@ float sampleShadowFast(Sampler2D shadowMap, float4x4 lightVP, float3 worldPos) {
         return 1.0;
     }
     float mapDepth = shadowMap.SampleLevel(uv, 0.0).r;
-    return (ndc.z - 0.0018 <= mapDepth) ? 1.0 : 0.0;
+    return (ndc.z - 0.0014 <= mapDepth) ? 1.0 : 0.0;
 }
 
 // =========================================================================
-// Volumetric Inside-Cloud Immersion ("por dentro de una nube se vea como nube")
+// Animated Sunlit Underwater Caustics + Beer-Lambert Underwater Vision Fog
+// All animation strictly reads `time` (`input.elapsed_secs`) -> freezes 100% on pause!
+// =========================================================================
+float evalUnderwaterCaustics(float3 worldPos, float3 sunDir, float time) {
+    // Project caustic sheet obliquely along refracted sunlight direction
+    float2 proj = worldPos.xz - sunDir.xz * (worldPos.y / max(sunDir.y, 0.35));
+
+    // Dual-layer animated interference caustic filaments (crisp dancing web!)
+    float2 p1 = proj * 1.45 + float2(time * 0.42, -time * 0.31);
+    float2 p2 = proj * 2.15 + float2(-time * 0.36, time * 0.48) + float2(7.3, 19.1);
+    float n1 = valueNoise2D(p1 + float2(sin(p1.y * 1.4 + time * 0.8), cos(p1.x * 1.4 - time * 0.7)) * 0.35);
+    float n2 = valueNoise2D(p2 + float2(cos(p2.y * 1.6 - time * 0.9), sin(p2.x * 1.5 + time * 0.6)) * 0.35);
+
+    // Ridge folding creates razor-bright caustic web lines!
+    float r1 = 1.0 - abs(n1 * 2.0 - 1.0);
+    float r2 = 1.0 - abs(n2 * 2.0 - 1.0);
+    float web = pow(saturate(r1 * r2 * 1.38), 2.8);
+    float shimmer = pow(saturate((r1 + r2) * 0.5), 4.0) * 0.45;
+    return saturate(web * 1.65 + shimmer);
+}
+
+float3 applyUnderwaterFog(
+    float3 sceneColor,
+    float3 rayDir,
+    float dist,
+    float3 sunDir,
+    float time,
+    float underwaterFactor
+) {
+    if (underwaterFactor <= 0.001) {
+        return sceneColor;
+    }
+
+    float daylight = smoothstep(-0.10, 0.16, sunDir.y);
+    float upBias = saturate(rayDir.y * 0.55 + 0.45);
+    float sunForward = pow(saturate(dot(rayDir, normalize(float3(sunDir.x, max(sunDir.y, 0.25), sunDir.z)))), 4.0);
+
+    // Physical Beer-Lambert water absorption: red attenuates fastest, turquoise-blue penetrates deepest!
+    float3 absorption = exp(-dist * float3(0.24, 0.072, 0.044));
+    float3 absorbedScene = sceneColor * lerp(float3(0.76, 0.95, 1.04), absorption, 0.86);
+
+    // Rich sunlit turquoise-cerulean underwater water-column scattering
+    float3 deepDay = float3(0.010, 0.095, 0.165);
+    float3 shallowDay = float3(0.045, 0.340, 0.440);
+    float3 dayWaterFog = lerp(deepDay, shallowDay, pow(upBias, 1.35));
+    dayWaterFog += float3(0.09, 0.46, 0.52) * sunForward * (0.35 + 0.65 * upBias);
+
+    float3 nightWaterFog = lerp(float3(0.004, 0.018, 0.042), float3(0.012, 0.048, 0.088), upBias);
+    float3 waterFog = lerp(nightWaterFog, dayWaterFog, daylight);
+
+    // Subtle dancing crepuscular underwater light rays shimmering through the water column!
+    float rayWave = valueNoise2D(float2(atan2(rayDir.z, rayDir.x) * 3.8 + time * 0.22, rayDir.y * 2.4 - time * 0.18));
+    float rayBand = smoothstep(0.42, 0.86, rayWave) * smoothstep(-0.15, 0.65, rayDir.y) * daylight;
+    float rayDist = 1.0 - exp(-dist * 0.11);
+    waterFog += float3(0.07, 0.34, 0.38) * rayBand * (0.32 + 0.68 * sunForward) * rayDist;
+
+    float fogT = saturate(1.0 - exp(-dist * 0.082));
+    float3 underwaterCol = lerp(absorbedScene, waterFog, fogT);
+    return lerp(sceneColor, underwaterCol, underwaterFactor);
+}
+
+// =========================================================================
+// Volumetric Inside-Cloud Immersion
 // Smoothly wraps the camera in sunlit swirling cloud vapor whenever inside any cloud deck!
 // =========================================================================
-float3 applyInsideCloudFog(
+float3 applyInsideCloudFogTiered(
     float3 sceneColor,
     float3 camPos,
     float3 rayDir,
     float distToSurface,
     float3 sunDir,
-    float time
+    float time,
+    float cloudTier
 ) {
-    float camD = evalCloudDensity3D(camPos, time);
+    if (cloudTier < 0.5) {
+        return sceneColor;
+    }
+    float camD = evalCloudDensity3DTiered(camPos, time, cloudTier);
     if (camD <= 0.005) {
         return sceneColor;
     }
 
-    // Integrate animated volumetric cloud density over the near 0..28m around the eye
     float maxMarch = min(distToSurface, 28.0);
     float accum = camD * 0.35;
     static const float OFFSETS[4] = { 2.5, 7.0, 14.0, 23.0 };
@@ -390,11 +580,10 @@ float3 applyInsideCloudFog(
     for (int i = 0; i < 4; i++) {
         if (OFFSETS[i] < maxMarch) {
             float3 p = camPos + rayDir * OFFSETS[i];
-            accum += evalCloudDensity3D(p, time) * 0.28;
+            accum += evalCloudDensity3DTiered(p, time, cloudTier) * 0.28;
         }
     }
 
-    // Multi-layer billowing volumetric cloud wisps projected seamlessly across view direction
     float2 dirUvA = float2(atan2(rayDir.z, rayDir.x) * 1.45, rayDir.y * 3.2);
     float2 dirUvB = rayDir.xz * 2.8 + float2(rayDir.y * 2.4, -rayDir.y * 1.6);
     float bNear = fbm2D(dirUvA * 1.6 + float2(time * 0.16, -time * 0.09) + camPos.xz * 0.028);
@@ -405,10 +594,6 @@ float3 applyInsideCloudFog(
     float fogFactor = 1.0 - exp(-accum * (maxMarch * 0.12 + 0.75) * (0.70 + 0.62 * puff));
     fogFactor = saturate(fogFactor * smoothstep(0.01, 0.24, camD));
 
-    // Physically plausible inside-cloud scattering:
-    // - Bright luminous cumulus white above / toward sunlit crown
-    // - Soft cool sky-blue shadow pockets in the dense underside & anti-solar vapor
-    // - Radiant warm silver-gold forward glow only around the sun direction
     float daylight = smoothstep(-0.14, 0.14, sunDir.y);
     float twilight = 1.0 - smoothstep(0.05, 0.35, sunDir.y);
     float sunDot = saturate(dot(rayDir, sunDir));
@@ -419,7 +604,6 @@ float3 applyInsideCloudFog(
     float3 shadowVapor = float3(0.44, 0.54, 0.70);
     float3 brightVapor = float3(1.42, 1.48, 1.54);
     float3 dayMist = lerp(shadowVapor, brightVapor, saturate(0.22 + 0.52 * puff + 0.30 * crownBias));
-    // Subtle sun-tinted forward bloom without washing the whole cloud pink
     float3 sunBeam = lerp(float3(1.35, 1.24, 1.02), sunTrans * float3(1.85, 1.22, 0.72), twilight);
     dayMist += sunBeam * (0.08 + 0.72 * forwardGlow) * (0.45 + 0.55 * puff);
 
@@ -427,4 +611,15 @@ float3 applyInsideCloudFog(
 
     float3 cloudVapor = lerp(nightMist, dayMist, daylight);
     return lerp(sceneColor, cloudVapor, fogFactor * (0.80 + 0.16 * puff));
+}
+
+float3 applyInsideCloudFog(
+    float3 sceneColor,
+    float3 camPos,
+    float3 rayDir,
+    float distToSurface,
+    float3 sunDir,
+    float time
+) {
+    return applyInsideCloudFogTiered(sceneColor, camPos, rayDir, distToSurface, sunDir, time, 3.0);
 }

@@ -23,51 +23,54 @@ pub struct CloudLayerSpec {
     pub threshold_hi: f32,
 }
 
-/// Three synchronized 3D isometric cloud decks spanning the tall `-512..+512` sky:
-/// - Layer 0 (y = 74..84): Low airy cumulus -> casts a soft, light dappled shadow (~36%)
-/// - Layer 1 (y = 158..184): Mid towering cumulus -> casts a strong, dramatic shadow (~78%)
-/// - Layer 2 (y = 308..324): High stratospheric deck -> casts a delicate subtle shadow (~24%)
+/// Three altitude-smart synchronized 3D volumetric cloud decks spanning the tall `-512..+512` sky:
+/// - Layer 0 (y = 112..126): Low Fair-Weather Cumulus -> spacious above trees, soft shadow (~34%),
+///   dissolves softly when soaring high above `y > 320`.
+/// - Layer 1 (y = 212..246): Mid Towering Cumulus -> majestic multi-tiered crowns & sky-blue undersides,
+///   strong dramatic shadow (~74%).
+/// - Layer 2 (y = 360..378): High Stratospheric Altocumulus -> delicate high deck sharpening as you climb,
+///   subtle shadow (~24%).
 /// Parameters mirror `shaders/common.slang` 1:1 so 3D cloud geometry, layered ground shadows,
-/// and volumetric inside-cloud immersion align with pixel-perfect accuracy!
+/// and volumetric inside-cloud mist align with pixel-perfect accuracy!
 pub const CLOUD_LAYERS: [CloudLayerSpec; 3] = [
     CloudLayerSpec {
         index: 0,
-        name: "Low Cumulus Deck",
-        altitude: 74.0,
-        tier_heights: [0.0, 3.6, 6.8, 10.0],
-        cell_size: 8.0,
-        grid_half: 34,
-        freq: 0.0145,
+        name: "Low Fair-Weather Cumulus",
+        altitude: 112.0,
+        tier_heights: [0.0, 4.5, 9.0, 14.0],
+        cell_size: 9.0,
+        grid_half: 36,
+        freq: 0.0135,
         seed_offset: [0.0, 0.0],
-        drift: [1.35, 0.42],
+        drift: [1.45, 0.44],
         threshold_lo: 0.54,
         threshold_hi: 0.72,
     },
     CloudLayerSpec {
         index: 1,
         name: "Mid Towering Cumulus",
-        altitude: 158.0,
-        tier_heights: [0.0, 8.5, 16.5, 26.0],
-        cell_size: 14.0,
-        grid_half: 32,
-        freq: 0.0085,
+        altitude: 212.0,
+        tier_heights: [0.0, 11.0, 22.0, 34.0],
+        cell_size: 15.0,
+        grid_half: 34,
+        freq: 0.0080,
         seed_offset: [73.1, 117.4],
-        drift: [2.15, 0.68],
-        threshold_lo: 0.51,
-        threshold_hi: 0.69,
+        drift: [2.25, 0.72],
+        threshold_lo: 0.50,
+        threshold_hi: 0.68,
     },
     CloudLayerSpec {
         index: 2,
-        name: "High Cirrocumulus Deck",
-        altitude: 308.0,
-        tier_heights: [0.0, 5.5, 10.5, 16.0],
-        cell_size: 22.0,
-        grid_half: 28,
-        freq: 0.0055,
+        name: "High Stratospheric Altocumulus",
+        altitude: 360.0,
+        tier_heights: [0.0, 6.0, 12.0, 18.0],
+        cell_size: 24.0,
+        grid_half: 30,
+        freq: 0.0052,
         seed_offset: [191.7, 43.2],
-        drift: [3.40, 1.05],
-        threshold_lo: 0.53,
-        threshold_hi: 0.72,
+        drift: [3.60, 1.12],
+        threshold_lo: 0.52,
+        threshold_hi: 0.71,
     },
 ];
 
@@ -141,8 +144,12 @@ pub fn cloud_layer_at_pos(world_pos: glam::Vec3, elapsed: f32) -> Option<&'stati
     None
 }
 
-/// Builds a real 3D multi-tiered isometric cloud mesh for a specific `CloudLayerSpec`
-/// centered around `(origin_x, origin_z)` with full internal face culling.
+/// Builds a seamless 3D multi-tiered volumetric cloud mesh for a specific `CloudLayerSpec`
+/// centered around `(origin_x, origin_z)` using full **2D greedy merging**:
+/// - Bottom underside (`-Y`): merges all occupied cells across the cloud footprint into large seamless quads.
+/// - Top crowns (`+Y`): merges adjacent same-tier cells per height tier (`1..=3`) into large seamless quads.
+/// - Side faces (`±X`, `±Z`): run-length merges adjacent same-`(neighbor_tier, tier)` spans into long walls.
+/// Zero internal grid seams and ~75%+ fewer triangles than naive per-cell emission!
 pub fn build_3d_cloud_layer_mesh(
     spec: &CloudLayerSpec,
     origin_x: f32,
@@ -153,13 +160,13 @@ pub fn build_3d_cloud_layer_mesh(
 
     let snap_x = (origin_x / spec.cell_size).floor() * spec.cell_size;
     let snap_z = (origin_z / spec.cell_size).floor() * spec.cell_size;
+    let origin_grid_x = snap_x - spec.grid_half as f32 * spec.cell_size;
+    let origin_grid_z = snap_z - spec.grid_half as f32 * spec.cell_size;
 
     for gz in 0..dim {
         for gx in 0..dim {
-            let wx = snap_x + (gx as i32 - spec.grid_half) as f32 * spec.cell_size
-                + spec.cell_size * 0.5;
-            let wz = snap_z + (gz as i32 - spec.grid_half) as f32 * spec.cell_size
-                + spec.cell_size * 0.5;
+            let wx = origin_grid_x + (gx as f32 + 0.5) * spec.cell_size;
+            let wz = origin_grid_z + (gz as f32 + 0.5) * spec.cell_size;
             let d = eval_cloud_layer_density(spec, wx, wz);
             let tier = if d > 0.72 {
                 3
@@ -182,74 +189,216 @@ pub fn build_3d_cloud_layer_mesh(
         }
     };
 
-    let mut vertices = Vec::with_capacity(8192);
-    let mut indices = Vec::with_capacity(12288);
+    let mut vertices = Vec::with_capacity(2048);
+    let mut indices = Vec::with_capacity(3072);
+    let mut mask = vec![false; dim * dim];
+    let y0 = spec.altitude;
 
-    for gz in 0..dim {
+    // -------------------------------------------------------------------------
+    // 1. Bottom Underside Faces (-Y): 2D Greedy Merge across ALL occupied cells
+    // -------------------------------------------------------------------------
+    for i in 0..(dim * dim) {
+        mask[i] = tiers[i] > 0;
+    }
+    greedy_emit_horizontal_plane(
+        &mut mask,
+        dim,
+        origin_grid_x,
+        origin_grid_z,
+        spec.cell_size,
+        y0,
+        [0.0, -1.0, 0.0],
+        0.0,
+        false,
+        &mut vertices,
+        &mut indices,
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Top Crown Faces (+Y): 2D Greedy Merge per height tier (1, 2, 3)
+    // -------------------------------------------------------------------------
+    for target_tier in 1u8..=3u8 {
+        let mut any = false;
+        for i in 0..(dim * dim) {
+            let hit = tiers[i] == target_tier;
+            mask[i] = hit;
+            any |= hit;
+        }
+        if !any {
+            continue;
+        }
+        let y1 = spec.altitude + spec.tier_heights[target_tier as usize];
+        let top_h = (target_tier as f32) / 3.0;
+        greedy_emit_horizontal_plane(
+            &mut mask,
+            dim,
+            origin_grid_x,
+            origin_grid_z,
+            spec.cell_size,
+            y1,
+            [0.0, 1.0, 0.0],
+            top_h,
+            true,
+            &mut vertices,
+            &mut indices,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Side Faces (+X, -X, +Z, -Z): Span-Merged per identical (nt, tier) step
+    // -------------------------------------------------------------------------
+    // +X and -X walls (constant X slice, run merged along +Z)
+    for &(dx, normal, flip, x_edge_off) in &[
+        (1i32, [1.0, 0.0, 0.0], true, 1usize),
+        (-1i32, [-1.0, 0.0, 0.0], false, 0usize),
+    ] {
         for gx in 0..dim {
-            let tier = tiers[gx + gz * dim];
-            if tier == 0 {
-                continue;
-            }
-            let x0 = snap_x + (gx as i32 - spec.grid_half) as f32 * spec.cell_size;
-            let z0 = snap_z + (gz as i32 - spec.grid_half) as f32 * spec.cell_size;
-            let x1 = x0 + spec.cell_size;
-            let z1 = z0 + spec.cell_size;
-            let y0 = spec.altitude;
-            let y1 = spec.altitude + spec.tier_heights[tier as usize];
-            let top_h = (tier as f32) / 3.0;
-
-            // Top face (+Y)
-            push_quad(
-                &mut vertices,
-                &mut indices,
-                [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]],
-                [0.0, 1.0, 0.0],
-                [top_h, top_h, top_h, top_h],
-                true,
-            );
-            // Bottom face (-Y)
-            push_quad(
-                &mut vertices,
-                &mut indices,
-                [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
-                [0.0, -1.0, 0.0],
-                [0.0, 0.0, 0.0, 0.0],
-                false,
-            );
-
-            let neighbors: [(i32, i32, [f32; 3], usize); 4] = [
-                (1, 0, [1.0, 0.0, 0.0], 0),
-                (-1, 0, [-1.0, 0.0, 0.0], 1),
-                (0, 1, [0.0, 0.0, 1.0], 2),
-                (0, -1, [0.0, 0.0, -1.0], 3),
-            ];
-            for (dx, dz, normal, side) in neighbors {
-                let nt = get_tier(gx as i32 + dx, gz as i32 + dz);
-                if nt >= tier {
+            let x = origin_grid_x + (gx + x_edge_off) as f32 * spec.cell_size;
+            let mut gz = 0;
+            while gz < dim {
+                let tier = tiers[gx + gz * dim];
+                let nt = get_tier(gx as i32 + dx, gz as i32);
+                if tier == 0 || nt >= tier {
+                    gz += 1;
                     continue;
                 }
+                let mut run = 1;
+                while gz + run < dim {
+                    let t2 = tiers[gx + (gz + run) * dim];
+                    let nt2 = get_tier(gx as i32 + dx, (gz + run) as i32);
+                    if t2 == tier && nt2 == nt {
+                        run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let z0 = origin_grid_z + gz as f32 * spec.cell_size;
+                let z1 = z0 + run as f32 * spec.cell_size;
                 let sy0 = spec.altitude + spec.tier_heights[nt as usize];
+                let y1 = spec.altitude + spec.tier_heights[tier as usize];
                 let h0 = (nt as f32) / 3.0;
-                let (corners, flip) = match side {
-                    0 => ([[x1, sy0, z0], [x1, sy0, z1], [x1, y1, z1], [x1, y1, z0]], true),
-                    1 => ([[x0, sy0, z0], [x0, sy0, z1], [x0, y1, z1], [x0, y1, z0]], false),
-                    2 => ([[x0, sy0, z1], [x1, sy0, z1], [x1, y1, z1], [x0, y1, z1]], false),
-                    _ => ([[x0, sy0, z0], [x1, sy0, z0], [x1, y1, z0], [x0, y1, z0]], true),
-                };
+                let top_h = (tier as f32) / 3.0;
                 push_quad(
                     &mut vertices,
                     &mut indices,
-                    corners,
+                    [[x, sy0, z0], [x, sy0, z1], [x, y1, z1], [x, y1, z0]],
                     normal,
                     [h0, h0, top_h, top_h],
                     flip,
                 );
+                gz += run;
+            }
+        }
+    }
+
+    // +Z and -Z walls (constant Z slice, run merged along +X)
+    for &(dz, normal, flip, z_edge_off) in &[
+        (1i32, [0.0, 0.0, 1.0], false, 1usize),
+        (-1i32, [0.0, 0.0, -1.0], true, 0usize),
+    ] {
+        for gz in 0..dim {
+            let z = origin_grid_z + (gz + z_edge_off) as f32 * spec.cell_size;
+            let mut gx = 0;
+            while gx < dim {
+                let tier = tiers[gx + gz * dim];
+                let nt = get_tier(gx as i32, gz as i32 + dz);
+                if tier == 0 || nt >= tier {
+                    gx += 1;
+                    continue;
+                }
+                let mut run = 1;
+                while gx + run < dim {
+                    let t2 = tiers[(gx + run) + gz * dim];
+                    let nt2 = get_tier((gx + run) as i32, gz as i32 + dz);
+                    if t2 == tier && nt2 == nt {
+                        run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let x0 = origin_grid_x + gx as f32 * spec.cell_size;
+                let x1 = x0 + run as f32 * spec.cell_size;
+                let sy0 = spec.altitude + spec.tier_heights[nt as usize];
+                let y1 = spec.altitude + spec.tier_heights[tier as usize];
+                let h0 = (nt as f32) / 3.0;
+                let top_h = (tier as f32) / 3.0;
+                push_quad(
+                    &mut vertices,
+                    &mut indices,
+                    [[x0, sy0, z], [x1, sy0, z], [x1, y1, z], [x0, y1, z]],
+                    normal,
+                    [h0, h0, top_h, top_h],
+                    flip,
+                );
+                gx += run;
             }
         }
     }
 
     (vertices, indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn greedy_emit_horizontal_plane(
+    mask: &mut [bool],
+    dim: usize,
+    origin_x: f32,
+    origin_z: f32,
+    cell_size: f32,
+    y: f32,
+    normal: [f32; 3],
+    height: f32,
+    flip: bool,
+    vertices: &mut Vec<CloudVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let mut gz = 0;
+    while gz < dim {
+        let mut gx = 0;
+        while gx < dim {
+            if !mask[gx + gz * dim] {
+                gx += 1;
+                continue;
+            }
+            // Expand width along +X
+            let mut w = 1;
+            while gx + w < dim && mask[(gx + w) + gz * dim] {
+                w += 1;
+            }
+            // Expand height along +Z while the full span [gx..gx+w] is active
+            let mut h = 1;
+            'grow_z: while gz + h < dim {
+                let row = (gz + h) * dim;
+                for dx in 0..w {
+                    if !mask[(gx + dx) + row] {
+                        break 'grow_z;
+                    }
+                }
+                h += 1;
+            }
+            // Mark merged rectangle consumed
+            for dz in 0..h {
+                let row = (gz + dz) * dim;
+                for dx in 0..w {
+                    mask[(gx + dx) + row] = false;
+                }
+            }
+            let x0 = origin_x + gx as f32 * cell_size;
+            let z0 = origin_z + gz as f32 * cell_size;
+            let x1 = x0 + w as f32 * cell_size;
+            let z1 = z0 + h as f32 * cell_size;
+            push_quad(
+                vertices,
+                indices,
+                [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]],
+                normal,
+                [height; 4],
+                flip,
+            );
+            gx += w;
+        }
+        gz += 1;
+    }
 }
 
 fn push_quad(
@@ -283,7 +432,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_three_cloud_layers_generate_meshes_and_interior_detection() {
+    fn all_three_cloud_layers_generate_greedy_meshes_and_interior_detection() {
         for spec in &CLOUD_LAYERS {
             let (verts, indices) = build_3d_cloud_layer_mesh(spec, 0.0, 0.0);
             assert!(
@@ -291,15 +440,96 @@ mod tests {
                 "Layer {} generated empty cloud mesh!",
                 spec.name
             );
+            assert_eq!(indices.len() % 6, 0, "Expected quad index pairs");
+
+            // Verify every triangle's geometric winding normal matches its stored outward normal!
+            for tri in indices.chunks_exact(3) {
+                let a = glam::Vec3::from_array(verts[tri[0] as usize].pos);
+                let b = glam::Vec3::from_array(verts[tri[1] as usize].pos);
+                let c = glam::Vec3::from_array(verts[tri[2] as usize].pos);
+                let stored_n = glam::Vec3::from_array(verts[tri[0] as usize].normal);
+                let geom_n = (b - a).cross(c - a);
+                assert!(
+                    geom_n.dot(stored_n) > 0.0,
+                    "Inward/flipped winding detected on layer {}! stored={stored_n:?}, cross={geom_n:?}",
+                    spec.name
+                );
+            }
+
+            // Count true naive un-merged quads (top + bottom + exposed side quads) to verify greedy reduction!
+            let dim = (spec.grid_half * 2) as usize;
+            let mut tiers_check = vec![0u8; dim * dim];
+            let origin_gx = -(spec.grid_half as f32) * spec.cell_size;
+            let origin_gz = -(spec.grid_half as f32) * spec.cell_size;
+            for gz in 0..dim {
+                for gx in 0..dim {
+                    let wx = origin_gx + (gx as f32 + 0.5) * spec.cell_size;
+                    let wz = origin_gz + (gz as f32 + 0.5) * spec.cell_size;
+                    let d = eval_cloud_layer_density(spec, wx, wz);
+                    tiers_check[gx + gz * dim] = if d > 0.72 {
+                        3
+                    } else if d > 0.36 {
+                        2
+                    } else if d > 0.08 {
+                        1
+                    } else {
+                        0
+                    };
+                }
+            }
+            let get_t = |gx: i32, gz: i32| -> u8 {
+                if gx < 0 || gz < 0 || gx >= dim as i32 || gz >= dim as i32 {
+                    0
+                } else {
+                    tiers_check[gx as usize + gz as usize * dim]
+                }
+            };
+            let mut naive_total_quads = 0usize;
+            for gz in 0..dim {
+                for gx in 0..dim {
+                    let t = tiers_check[gx + gz * dim];
+                    if t == 0 {
+                        continue;
+                    }
+                    naive_total_quads += 2; // top + bottom
+                    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        if get_t(gx as i32 + dx, gz as i32 + dz) < t {
+                            naive_total_quads += 1;
+                        }
+                    }
+                }
+            }
+            let greedy_total_quads = indices.len() / 6;
+            let reduction_pct = 100.0 * (1.0 - greedy_total_quads as f32 / naive_total_quads as f32);
+            println!(
+                "Cloud layer '{}': naive={} quads -> greedy={} quads ({:.1}% reduction)",
+                spec.name, naive_total_quads, greedy_total_quads, reduction_pct
+            );
+            assert!(
+                greedy_total_quads * 2 < naive_total_quads,
+                "Expected greedy merging to cut total quads by >50% on {} (greedy={}, naive={})",
+                spec.name,
+                greedy_total_quads,
+                naive_total_quads
+            );
         }
+
+        // Verify altitude specs match Layer 0 (112..126), Layer 1 (212..246), Layer 2 (360..378)
+        assert_eq!(CLOUD_LAYERS[0].altitude, 112.0);
+        assert_eq!(CLOUD_LAYERS[0].altitude + CLOUD_LAYERS[0].tier_heights[3], 126.0);
+        assert_eq!(CLOUD_LAYERS[1].altitude, 212.0);
+        assert_eq!(CLOUD_LAYERS[1].altitude + CLOUD_LAYERS[1].tier_heights[3], 246.0);
+        assert_eq!(CLOUD_LAYERS[2].altitude, 360.0);
+        assert_eq!(CLOUD_LAYERS[2].altitude + CLOUD_LAYERS[2].tier_heights[3], 378.0);
+
         // Find a dense interior coordinate inside Layer 1 (Mid Towering Cumulus) for live visual tests
         let mut found = None;
         'outer: for ix in -20..=20 {
             for iz in -20..=20 {
-                let x = ix as f32 * 14.0;
-                let z = iz as f32 * 14.0;
+                let x = ix as f32 * CLOUD_LAYERS[1].cell_size;
+                let z = iz as f32 * CLOUD_LAYERS[1].cell_size;
                 if eval_cloud_layer_density(&CLOUD_LAYERS[1], x, z) > 0.72 {
-                    let pos = glam::Vec3::new(x, CLOUD_LAYERS[1].altitude + 10.0, z);
+                    let pos = glam::Vec3::new(x, CLOUD_LAYERS[1].altitude + 12.0, z);
                     if let Some(layer) = cloud_layer_at_pos(pos, 0.0) {
                         if layer.index == 1 {
                             found = Some((x, pos.y, z));

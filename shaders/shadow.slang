@@ -1,4 +1,4 @@
-// Devand Engine - 2-Cascade Directional Sun Shadow Map Pass (Opaque + Alpha-Cutout Flora)
+// Devand Engine - 2-Cascade Directional Sun Shadow Map Pass (Opaque + 0.125m/0.25m Micro-Voxels + Alpha-Cutout Flora)
 import common;
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> uFrame;
@@ -30,12 +30,12 @@ VSOutput vsShadow(VSInput input) {
     bool isFoliage = (flags & 2u) != 0u;
     bool isCutout  = (flags & 4u) != 0u;
 
-    // Matching gentle stacked sine-wave wind sway so shadows sway smoothly with leaves
+    // Exact 1:1 wind sway match with `voxel.slang` (strictly driven by `uFrame.cameraPos.w` -> freezes on pause!)
     if (isFoliage) {
         float t = uFrame.cameraPos.w;
-        float amp = isCutout ? ((1.0 - input.uv.y) * 0.055) : 0.014;
-        float wave = sin(t * 1.9 + worldPos.x * 0.7 + worldPos.z * 0.5) * 0.65
-                   + sin(t * 3.3 + worldPos.x * 1.3 - worldPos.z * 0.9) * 0.35;
+        float amp = isCutout ? ((1.0 - input.uv.y) * 0.062) : 0.014;
+        float wave = sin(t * 1.9 + worldPos.x * 0.72 + worldPos.z * 0.52) * 0.65
+                   + sin(t * 3.4 + worldPos.x * 1.35 - worldPos.z * 0.92) * 0.35;
         worldPos.x += wave * amp;
         worldPos.z += wave * amp * 0.55;
     }

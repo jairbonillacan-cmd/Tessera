@@ -34,6 +34,8 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "/bloom",
     "/camera",
     "/setblock",
+    "/volume",
+    "/mute",
     "/pos",
     "/clear",
 ];
@@ -58,7 +60,7 @@ impl Default for ChatState {
             history_cursor: None,
         };
         s.push(
-            "Welcome to Tessera (Y: -512..512). Press T or / for chat & commands — try /help",
+            "Welcome to Tessera (Y: -512..=512). E = Inventory · F = Fly · T or / = Chat (/help)",
             ChatTone::System,
         );
         s
@@ -164,15 +166,20 @@ pub fn execute_chat_line(
 
     match cmd.as_str() {
         "/help" => {
-            chat.push("— Tessera Command Reference —", ChatTone::System);
-            chat.push("/tp <x> <y> <z>   Teleport (-512..512, supports ~ relative)", ChatTone::System);
+            chat.push("— Tessera Controls & Command Reference —", ChatTone::System);
+            chat.push(
+                "Keys: F = Fly  |  E / I = Inventory  |  1–9 = Hotbar  |  C/F5 = Camera  |  F3 = HUD",
+                ChatTone::System,
+            );
+            chat.push("/tp <x> <y> <z>   Teleport (-512..=512, supports ~ relative)", ChatTone::System);
             chat.push("/time <dawn|day|noon|sunset|dusk|night>   Set sky time", ChatTone::System);
             chat.push("/sun <elev> [azim]   Set exact sun angles", ChatTone::System);
             chat.push("/daycycle <on|off> [speed]   Toggle day/night cycle", ChatTone::System);
-            chat.push("/fly [on|off]   Toggle flight mode", ChatTone::System);
+            chat.push("/fly [on|off]   Toggle flight mode (or press F)", ChatTone::System);
             chat.push("/clouds <0..1> | /godrays <0..1.5> | /bloom <0..1.2>", ChatTone::System);
             chat.push("/camera <fp|back|front|iso>   Switch camera view", ChatTone::System);
             chat.push("/setblock <x> <y> <z> <block>   Place/remove block", ChatTone::System);
+            chat.push("/volume <0..100> [sfx] | /mute [on|off]   Audio volume & mute", ChatTone::System);
             chat.push("/pos   Show exact XYZ & cloud deck status | /clear", ChatTone::System);
         }
         "/clear" => {
@@ -182,15 +189,19 @@ pub fn execute_chat_line(
         "/pos" => {
             let p = sim.player();
             let pos = p.pos;
-            let zone = if pos.y < 0.0 {
+            let zone = if p.eyes_underwater {
+                "Underwater (Submerged)".to_string()
+            } else if p.in_water {
+                "Swimming in Water".to_string()
+            } else if pos.y < 0.0 {
                 "Deep Underground".to_string()
             } else if let Some(layer) = cloud_layer_at_pos(pos + Vec3::Y * 1.6, elapsed_secs) {
                 format!("INSIDE {} (y={:.0}m)", layer.name, layer.altitude)
-            } else if pos.y > 324.0 {
+            } else if pos.y > 378.0 {
                 "Above Stratospheric Clouds".to_string()
-            } else if pos.y > 184.0 {
+            } else if pos.y > 246.0 {
                 "Above Mid Cumulus Deck".to_string()
-            } else if pos.y > 84.0 {
+            } else if pos.y > 126.0 {
                 "Between Low & Mid Cloud Decks".to_string()
             } else {
                 "Surface Woodland".to_string()
@@ -211,7 +222,7 @@ pub fn execute_chat_line(
             let pz = parse_coord(args[2], cur.z);
             match (px, py, pz) {
                 (Some(x), Some(y), Some(z)) => {
-                    let clamped_y = y.clamp(WORLD_MIN_Y as f32 + 1.0, WORLD_MAX_Y as f32 - 1.0);
+                    let clamped_y = y.clamp(WORLD_MIN_Y as f32, WORLD_MAX_Y as f32);
                     {
                         let mut p = sim.player_mut();
                         p.pos = Vec3::new(x, clamped_y, z);
@@ -376,6 +387,59 @@ pub fn execute_chat_line(
                 chat.push("Usage: /camera <fp|back|front|iso>", ChatTone::Warning);
             }
         }
+        "/volume" => {
+            let Some(first) = args.first() else {
+                chat.push(
+                    format!(
+                        "Audio: Master {:.0}% · SFX {:.0}% · Muted: {}",
+                        settings.master_volume * 100.0,
+                        settings.sfx_volume * 100.0,
+                        if settings.audio_muted { "ON" } else { "OFF" }
+                    ),
+                    ChatTone::System,
+                );
+                return false;
+            };
+            if let Ok(master_pct) = first.parse::<f32>() {
+                settings.master_volume = (master_pct.clamp(0.0, 100.0)) / 100.0;
+                if let Some(sfx_pct) = args.get(1).and_then(|s| s.parse::<f32>().ok()) {
+                    settings.sfx_volume = (sfx_pct.clamp(0.0, 100.0)) / 100.0;
+                }
+                if settings.master_volume > 0.0 {
+                    settings.audio_muted = false;
+                }
+                settings_changed = true;
+                chat.push(
+                    format!(
+                        "Volume set: Master {:.0}% · SFX {:.0}%",
+                        settings.master_volume * 100.0,
+                        settings.sfx_volume * 100.0
+                    ),
+                    ChatTone::Success,
+                );
+            } else {
+                chat.push("Usage: /volume <0..100> [sfx_0..100]", ChatTone::Warning);
+            }
+        }
+        "/mute" => {
+            match args.first().map(|s| s.to_lowercase()).as_deref() {
+                None => settings.audio_muted = !settings.audio_muted,
+                Some("on") | Some("true") | Some("1") => settings.audio_muted = true,
+                Some("off") | Some("false") | Some("0") => settings.audio_muted = false,
+                _ => {
+                    chat.push("Usage: /mute [on|off]", ChatTone::Warning);
+                    return false;
+                }
+            }
+            settings_changed = true;
+            chat.push(
+                format!(
+                    "Audio muted: {}",
+                    if settings.audio_muted { "ON" } else { "OFF" }
+                ),
+                ChatTone::Success,
+            );
+        }
         "/setblock" => {
             if args.len() != 4 {
                 chat.push(
@@ -393,25 +457,44 @@ pub fn execute_chat_line(
                 chat.push("Invalid block coordinates.", ChatTone::Error);
                 return false;
             };
-            let iy = (y.floor() as i32).clamp(WORLD_MIN_Y + 1, WORLD_MAX_Y - 1);
+            let iy = (y.floor() as i32).clamp(WORLD_MIN_Y + 1, WORLD_MAX_Y);
             let pos = IVec3::new(x.floor() as i32, iy, z.floor() as i32);
-            let block = match args[3].to_lowercase().as_str() {
-                "air" => Some(BlockId::AIR),
-                "grass" => Some(BlockId::GRASS),
-                "dirt" => Some(BlockId::DIRT),
-                "stone" => Some(BlockId::STONE),
-                "mossy" | "mossy_stone" => Some(BlockId::MOSSY_STONE),
-                "wood" => Some(BlockId::WOOD),
-                "lantern" | "amber_lantern" => Some(BlockId::AMBER_LANTERN),
-                "branch" | "branch_cluster" => Some(BlockId::BRANCH_CLUSTER),
-                "water" => Some(BlockId::WATER),
-                "path" | "forest_path" => Some(BlockId::FOREST_PATH),
-                _ => None,
+            let key = args[3].to_lowercase();
+            let block = match key.as_str() {
+                "mossy" => Some(BlockId::MOSSY_STONE),
+                "lantern" => Some(BlockId::AMBER_LANTERN),
+                "branch" => Some(BlockId::BRANCH_CLUSTER),
+                "path" => Some(BlockId::FOREST_PATH),
+                "pillar" => Some(BlockId::CARVED_PILLAR),
+                "post" => Some(BlockId::LANTERN_POST),
+                "beam" => Some(BlockId::TIMBER_BEAM),
+                "slab" => Some(BlockId::STONE_SLAB),
+                "plinth" => Some(BlockId::MOSSY_PLINTH),
+                other => BlockId::from_key(other),
             };
             if let Some(b) = block {
-                sim.voxel_world.set_block(pos, b, true);
+                if b.is_micro_voxel() {
+                    sim.voxel_world
+                        .set_micro_voxel(pos, IVec3::ZERO, b, true);
+                } else if let Some(kind) = devand_voxel::FloraKind::from_block_id(b) {
+                    let base = Vec3::new(pos.x as f32 + 0.5, pos.y as f32, pos.z as f32 + 0.5);
+                    let seed = (pos.x as u64).wrapping_mul(73856093)
+                        ^ (pos.z as u64).wrapping_mul(83492791);
+                    let inst = sim.prop_mesh.add_flora_exact(base, kind, seed);
+                    sim.voxel_world
+                        .insert_flora_entry(inst.id, inst.aabb_min, inst.aabb_max, b);
+                    sim.props_dirty = true;
+                } else {
+                    sim.voxel_world.set_block(pos, b, true);
+                }
                 chat.push(
-                    format!("Placed {} at ({}, {}, {})", b.def().display_name, pos.x, pos.y, pos.z),
+                    format!(
+                        "Placed {} at ({}, {}, {})",
+                        b.def().display_name,
+                        pos.x,
+                        pos.y,
+                        pos.z
+                    ),
                     ChatTone::Success,
                 );
             } else {
@@ -465,9 +548,9 @@ pub fn draw_chat_overlay(ctx: &egui::Context, chat: &mut ChatState) -> Option<St
 
     egui::Area::new(egui::Id::new("tessera_chat_console"))
         .movable(false)
-        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -92.0))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -118.0))
         .show(ctx, |ui| {
-            ui.set_width(510.0);
+            ui.set_width(470.0);
 
             if !visible.is_empty() {
                 let bg_alpha = if chat.open { 218 } else { 155 };
@@ -490,7 +573,7 @@ pub fn draw_chat_overlay(ctx: &egui::Context, chat: &mut ChatState) -> Option<St
                     .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.set_width(486.0);
+                        ui.set_width(446.0);
                         for (text, tone, age_secs) in &visible {
                             let fade = if chat.open {
                                 1.0
@@ -533,7 +616,7 @@ pub fn draw_chat_overlay(ctx: &egui::Context, chat: &mut ChatState) -> Option<St
                     .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.set_width(490.0);
+                        ui.set_width(450.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(">")
@@ -543,7 +626,7 @@ pub fn draw_chat_overlay(ctx: &egui::Context, chat: &mut ChatState) -> Option<St
                                     .color(colors::PATINA),
                             );
                             let edit = egui::TextEdit::singleline(&mut chat.input)
-                                .desired_width(455.0)
+                                .desired_width(416.0)
                                 .font(egui::TextStyle::Monospace)
                                 .text_color(colors::HUESO)
                                 .frame(false)
@@ -602,6 +685,16 @@ mod tests {
         assert!(settings.sun_elevation < 15.0);
         assert!(execute_chat_line("/clouds 0.9", &mut chat, &mut sim, &mut settings, 0.0));
         assert!((settings.cloud_shadow_strength - 0.9).abs() < 0.001);
+
+        // Audio volume & mute commands
+        assert!(execute_chat_line("/volume 45 70", &mut chat, &mut sim, &mut settings, 0.0));
+        assert!((settings.master_volume - 0.45).abs() < 0.001);
+        assert!((settings.sfx_volume - 0.70).abs() < 0.001);
+        assert!(!settings.audio_muted);
+        assert!(execute_chat_line("/mute", &mut chat, &mut sim, &mut settings, 0.0));
+        assert!(settings.audio_muted);
+        assert!(execute_chat_line("/mute off", &mut chat, &mut sim, &mut settings, 0.0));
+        assert!(!settings.audio_muted);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

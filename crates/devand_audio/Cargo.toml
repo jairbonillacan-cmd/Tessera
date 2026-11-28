@@ -1,0 +1,12 @@
+[package]
+name = "devand_audio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Studio-grade procedural Foley audio engine and real-time 3D stereo mixer for Devand Engine"
+
+[dependencies]
+cpal = { workspace = true }
+devand_voxel = { workspace = true }
+glam = { workspace = true }
+tracing = { workspace = true }

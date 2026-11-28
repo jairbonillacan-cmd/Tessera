@@ -67,16 +67,22 @@ impl Swapchain {
         };
 
         let extent = if caps.current_extent.width != u32::MAX {
+            if caps.current_extent.width == 0 || caps.current_extent.height == 0 {
+                anyhow::bail!("Swapchain surface is minimized (0x0 current_extent)");
+            }
             caps.current_extent
         } else {
-            vk::Extent2D {
-                width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-                height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+            if caps.max_image_extent.width == 0 || caps.max_image_extent.height == 0 {
+                anyhow::bail!("Swapchain surface is minimized (0x0 max_image_extent)");
             }
-        };
-        let extent = vk::Extent2D {
-            width: extent.width.max(1),
-            height: extent.height.max(1),
+            vk::Extent2D {
+                width: width
+                    .max(1)
+                    .clamp(caps.min_image_extent.width.max(1), caps.max_image_extent.width),
+                height: height
+                    .max(1)
+                    .clamp(caps.min_image_extent.height.max(1), caps.max_image_extent.height),
+            }
         };
 
         let mut image_count = caps.min_image_count + 1;

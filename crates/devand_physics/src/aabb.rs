@@ -119,12 +119,22 @@ pub fn sweep_axis(mover: Aabb, colliders: &[Aabb], axis: usize, delta: f32) -> f
             continue;
         }
         if clamped > 0.0 && mover.max[axis] <= col.min[axis] + eps {
-            let allowed = (col.min[axis] - mover.max[axis] - eps).max(0.0);
+            let gap = col.min[axis] - mover.max[axis];
+            let allowed = if gap <= eps {
+                0.0
+            } else {
+                (gap - eps).max(0.0)
+            };
             if allowed < clamped {
                 clamped = allowed;
             }
         } else if clamped < 0.0 && mover.min[axis] >= col.max[axis] - eps {
-            let allowed = (col.max[axis] - mover.min[axis] + eps).min(0.0);
+            let gap = mover.min[axis] - col.max[axis];
+            let allowed = if gap <= eps {
+                0.0
+            } else {
+                -(gap - eps).max(0.0)
+            };
             if allowed > clamped {
                 clamped = allowed;
             }

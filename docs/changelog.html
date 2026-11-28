@@ -1,0 +1,2229 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#121819">
+  <meta name="description" content="Historial oficial de versiones y notas técnicas de Tessera y Devand Engine.">
+  <title>Bitácora de Versiones | Tessera — Devand</title>
+  <link rel="icon" type="image/png" href="../assets/brand/supervivencia-v2/logos/icono-tessera.png">
+  <link rel="preload" as="image" href="../assets/brand/supervivencia-v2/arte/tessera-la-fractura.png" fetchpriority="high">
+  <style>
+    @layer reset, tokens, base, layout, components, utilities;
+
+    @layer reset {
+      html {
+        box-sizing: border-box;
+        -webkit-text-size-adjust: 100%;
+      }
+
+      html,
+      body,
+      h1,
+      h2,
+      h3,
+      p,
+      ul,
+      ol,
+      figure {
+        margin: 0;
+        padding: 0;
+      }
+
+      header,
+      main,
+      footer,
+      nav,
+      section,
+      article,
+      aside,
+      div,
+      button,
+      input,
+      a,
+      span,
+      li {
+        box-sizing: inherit;
+      }
+
+      img,
+      svg {
+        display: block;
+        max-inline-size: 100%;
+      }
+
+      button,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+    }
+
+    @layer tokens {
+      :root {
+        /* Official Tessera v2 & Devand v2 Brand Palette */
+        --bg-basalto: #121819;
+        --bg-basalto-deep: #0d1213;
+        --bg-dock: #1a2223;
+        --bg-pizarra: #273232;
+        --bg-pizarra-elev: #313f3f;
+        --border-pizarra: #334141;
+        --border-subtle: rgba(165, 217, 194, 0.16);
+
+        --text-hueso: #f1e9d6;
+        --text-body: #d6d3c7;
+        --text-muted: #9da8a3;
+
+        --color-patina: #a5d9c2;
+        --color-patina-bright: #bce6d4;
+        --color-patina-dim: rgba(165, 217, 194, 0.12);
+        --color-bronce: #ba9c77;
+        --color-bronce-dim: rgba(186, 156, 119, 0.14);
+        --color-brasa: #ef966f;
+        --color-brasa-dim: rgba(239, 150, 111, 0.14);
+        --color-incision: #49645a;
+
+        --bg-devand-footer: #090909;
+
+        /* Typography stacks (zero external CDN dependencies) */
+        --font-display: "Cormorant Garamond", "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+        --font-body: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+        --font-mono: "IBM Plex Mono", "Cascadia Mono", "JetBrains Mono", ui-monospace, Consolas, monospace;
+
+        /* Spacing & radii */
+        --container-max: 1120px;
+        --radius-sm: 2px;
+        --radius-md: 4px;
+        --chamfer: 10px;
+        --chamfer-sm: 6px;
+
+        /* Scrollbar tokens (>3:1 contrast against both #0d1213 track and #121819 bg) */
+        --scrollbar-thumb: #627875;
+        --scrollbar-track: var(--bg-basalto-deep);
+
+        /* Browser-native dark UI adaptation */
+        color-scheme: dark;
+        accent-color: var(--color-patina);
+        scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+        scrollbar-width: thin;
+      }
+    }
+
+    /* Legacy WebKit/Blink scrollbar fallback (guarded against scrollbar-color support) */
+    @supports not (scrollbar-color: auto) {
+      :root {
+        scrollbar-width: auto;
+      }
+
+      :root::-webkit-scrollbar {
+        width: 10px;
+        height: 10px;
+      }
+
+      :root::-webkit-scrollbar-thumb {
+        background: var(--scrollbar-thumb);
+      }
+
+      :root::-webkit-scrollbar-track {
+        background: var(--scrollbar-track);
+      }
+    }
+
+    @layer base {
+      html {
+        scroll-behavior: smooth;
+        background-color: var(--bg-basalto);
+        color: var(--text-hueso);
+      }
+
+      body {
+        min-block-size: 100dvh;
+        display: flex;
+        flex-direction: column;
+        font-family: var(--font-body);
+        font-size: 1rem;
+        line-height: 1.6;
+        color: var(--text-body);
+        background-color: var(--bg-basalto);
+        background-image:
+          radial-gradient(circle at 12% 0%, rgba(165, 217, 194, 0.055), transparent 42%),
+          radial-gradient(circle at 90% 18%, rgba(186, 156, 119, 0.045), transparent 38%);
+      }
+
+      ::selection {
+        background-color: var(--color-patina);
+        color: var(--bg-basalto-deep);
+      }
+
+      :where(a:any-link, button, input, [tabindex="-1"]):focus-visible {
+        outline: 2px solid var(--color-patina);
+        outline-offset: 3px;
+      }
+
+      code {
+        font-family: var(--font-mono);
+        font-size: 0.86em;
+        color: var(--color-patina-bright);
+        background-color: rgba(13, 18, 19, 0.78);
+        border: 1px solid var(--border-pizarra);
+        padding-inline: 0.36em;
+        padding-block: 0.08em;
+        border-radius: var(--radius-sm);
+      }
+
+      kbd {
+        display: inline-block;
+        font-family: var(--font-mono);
+        font-size: 0.8em;
+        line-height: 1.25;
+        color: var(--text-hueso);
+        background-color: var(--bg-pizarra);
+        border: 1px solid var(--border-pizarra);
+        border-block-end-width: 2px;
+        border-radius: var(--radius-sm);
+        padding-inline: 0.42em;
+        padding-block: 0.1em;
+      }
+
+      a {
+        color: var(--color-patina);
+        text-decoration-thickness: 1px;
+        text-underline-offset: 0.22em;
+      }
+
+      a:hover {
+        color: var(--color-patina-bright);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+      }
+    }
+
+    @layer layout {
+      .container {
+        inline-size: min(100% - 2rem, var(--container-max));
+        margin-inline: auto;
+      }
+
+      .site-header {
+        position: relative;
+        overflow: clip;
+        background-color: var(--bg-basalto-deep);
+        border-block-end: 1px solid var(--border-pizarra);
+      }
+
+      .hero-backdrop {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        overflow: hidden;
+      }
+
+      .hero-artwork {
+        inline-size: 100%;
+        block-size: 100%;
+        object-fit: cover;
+        object-position: center 34%;
+        opacity: 0.3;
+        filter: saturate(0.88) contrast(1.06);
+      }
+
+      .hero-scrim {
+        position: absolute;
+        inset: 0;
+        background:
+          linear-gradient(102deg, rgba(13, 18, 19, 0.96) 0%, rgba(18, 24, 25, 0.82) 52%, rgba(13, 18, 19, 0.62) 100%),
+          linear-gradient(180deg, rgba(13, 18, 19, 0.5) 0%, rgba(18, 24, 25, 0.25) 45%, var(--bg-basalto) 100%);
+      }
+
+      .hero-incisions {
+        position: absolute;
+        inset-inline-end: -2rem;
+        inset-block-end: -1rem;
+        inline-size: min(460px, 52vw);
+        block-size: auto;
+        opacity: 0.42;
+        pointer-events: none;
+      }
+
+      .header-inner {
+        position: relative;
+        z-index: 1;
+        padding-block: 1.5rem 3rem;
+      }
+
+      .editorial-topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding-block-end: 1rem;
+        margin-block-end: 2.25rem;
+        border-block-end: 1px solid rgba(241, 233, 214, 0.16);
+        font-family: var(--font-mono);
+        font-size: 0.72rem;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--text-muted);
+      }
+
+      .topbar-brand {
+        display: flex;
+        align-items: center;
+        gap: 0.65rem;
+        color: var(--text-hueso);
+      }
+
+      .topbar-dot {
+        inline-size: 6px;
+        block-size: 6px;
+        background-color: var(--color-patina);
+        transform: rotate(45deg);
+      }
+
+      .topbar-nav {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.75rem 1.25rem;
+      }
+
+      .topbar-nav a {
+        color: var(--text-muted);
+        text-decoration: none;
+        min-block-size: 28px;
+        display: inline-flex;
+        align-items: center;
+        transition: color 150ms ease;
+      }
+
+      .topbar-nav a:hover {
+        color: var(--color-patina);
+      }
+
+      .hero-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(250px, 0.65fr);
+        gap: 2rem;
+        align-items: end;
+      }
+
+      .hero-logo {
+        inline-size: min(268px, 68vw);
+        block-size: auto;
+        margin-block-end: 1.4rem;
+      }
+
+      .hero-title {
+        font-family: var(--font-display);
+        font-weight: 500;
+        font-size: clamp(2.15rem, 1.35rem + 3vw, 4.1rem);
+        line-height: 1.02;
+        letter-spacing: -0.015em;
+        color: var(--text-hueso);
+        margin-block-end: 1.15rem;
+      }
+
+      .hero-step-rule {
+        inline-size: 164px;
+        block-size: 14px;
+        margin-block-end: 1rem;
+      }
+
+      .hero-subtitle {
+        max-inline-size: 62ch;
+        color: var(--text-body);
+        font-size: 1.02rem;
+      }
+
+      .hero-telemetry {
+        background-color: rgba(13, 18, 19, 0.86);
+        border: 1px solid var(--border-pizarra);
+        padding: 1.15rem 1.25rem;
+        clip-path: polygon(
+          0 0,
+          calc(100% - var(--chamfer)) 0,
+          100% var(--chamfer),
+          100% 100%,
+          var(--chamfer) 100%,
+          0 calc(100% - var(--chamfer))
+        );
+      }
+
+      .telemetry-eyebrow {
+        font-family: var(--font-mono);
+        font-size: 0.7rem;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--color-patina);
+        margin-block-end: 0.75rem;
+      }
+
+      .telemetry-list {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.75rem 1rem;
+      }
+
+      .telemetry-item dt {
+        font-family: var(--font-mono);
+        font-size: 0.68rem;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        color: var(--text-muted);
+      }
+
+      .telemetry-item dd {
+        margin: 0.12rem 0 0;
+        font-family: var(--font-mono);
+        font-size: 0.92rem;
+        color: var(--text-hueso);
+      }
+
+      .telemetry-item dd.is-patina {
+        color: var(--color-patina);
+      }
+
+      .telemetry-item dd.is-bronce {
+        color: var(--color-bronce);
+      }
+
+      .main-content {
+        flex: 1 0 auto;
+        padding-block: 2rem 4.5rem;
+      }
+
+      @media (max-width: 840px) {
+        .hero-grid {
+          grid-template-columns: 1fr;
+        }
+
+        .editorial-topbar {
+          flex-direction: column;
+          align-items: flex-start;
+        }
+      }
+    }
+
+    @layer components {
+      /* Skip link */
+      .skip-link {
+        position: fixed;
+        inset-block-start: 0.75rem;
+        inset-inline-start: 0.75rem;
+        z-index: 100;
+        background-color: var(--color-patina);
+        color: var(--bg-basalto-deep);
+        font-family: var(--font-mono);
+        font-size: 0.82rem;
+        font-weight: 600;
+        padding: 0.55rem 0.95rem;
+        text-decoration: none;
+        border-radius: var(--radius-sm);
+      }
+
+      /* Filter & Search Control Dock */
+      .controls-dock {
+        position: sticky;
+        inset-block-start: 0.75rem;
+        z-index: 20;
+        background-color: rgba(18, 24, 25, 0.94);
+        backdrop-filter: blur(10px);
+        border: 1px solid var(--border-pizarra);
+        border-radius: var(--radius-sm);
+        padding: 1rem 1.15rem;
+        margin-block-end: 2rem;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
+      }
+
+      .controls-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.85rem 1rem;
+      }
+
+      .search-box {
+        position: relative;
+        flex: 1 1 280px;
+        max-inline-size: 420px;
+        display: flex;
+        align-items: center;
+      }
+
+      .search-icon {
+        position: absolute;
+        inset-inline-start: 0.8rem;
+        inline-size: 16px;
+        block-size: 16px;
+        color: var(--text-muted);
+        pointer-events: none;
+      }
+
+      .search-input {
+        inline-size: 100%;
+        min-block-size: 40px;
+        background-color: var(--bg-basalto-deep);
+        border: 1px solid var(--border-pizarra);
+        border-radius: var(--radius-sm);
+        padding-inline: 2.35rem 4.8rem;
+        padding-block: 0.45rem;
+        color: var(--text-hueso);
+        font-size: 0.92rem;
+        transition: border-color 150ms ease, background-color 150ms ease;
+      }
+
+      .search-input::placeholder {
+        color: var(--text-muted);
+      }
+
+      .search-input:focus {
+        border-color: var(--color-patina);
+        background-color: #090e0f;
+      }
+
+      .search-clear {
+        position: absolute;
+        inset-inline-end: 2.35rem;
+        min-inline-size: 28px;
+        min-block-size: 28px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        color: var(--text-muted);
+        cursor: pointer;
+        font-family: var(--font-mono);
+        font-size: 0.82rem;
+      }
+
+      .search-clear:hover {
+        color: var(--text-hueso);
+        background-color: var(--bg-pizarra);
+      }
+
+      .search-clear[hidden] {
+        display: none;
+      }
+
+      .search-shortcut {
+        position: absolute;
+        inset-inline-end: 0.65rem;
+        pointer-events: none;
+        opacity: 0.78;
+      }
+
+      .filter-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        align-items: center;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        min-block-size: 38px;
+        padding-inline: 0.85rem;
+        padding-block: 0.35rem;
+        background-color: var(--bg-dock);
+        border: 1px solid var(--border-pizarra);
+        border-radius: var(--radius-sm);
+        color: var(--text-body);
+        font-size: 0.84rem;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+      }
+
+      .pill:hover:not([aria-pressed="true"]) {
+        background-color: var(--bg-pizarra);
+        border-color: var(--color-incision);
+        color: var(--text-hueso);
+      }
+
+      .pill[aria-pressed="true"] {
+        background-color: var(--color-patina);
+        border-color: var(--color-patina-bright);
+        color: var(--bg-basalto-deep);
+        font-weight: 600;
+      }
+
+      .pill-count {
+        font-family: var(--font-mono);
+        font-size: 0.72rem;
+        padding-inline: 0.35rem;
+        padding-block: 0.05rem;
+        border-radius: var(--radius-sm);
+        background-color: rgba(13, 18, 19, 0.55);
+        color: var(--text-muted);
+      }
+
+      .pill[aria-pressed="true"] .pill-count {
+        background-color: rgba(18, 24, 25, 0.2);
+        color: var(--bg-basalto-deep);
+      }
+
+      .controls-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.65rem 1rem;
+        margin-block-start: 0.85rem;
+        padding-block-start: 0.75rem;
+        border-block-start: 1px solid rgba(51, 65, 65, 0.65);
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        color: var(--text-muted);
+      }
+
+      .version-jump-list {
+        list-style: none;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+      }
+
+      .version-jump-link {
+        display: inline-flex;
+        align-items: center;
+        min-block-size: 28px;
+        padding-inline: 0.55rem;
+        border: 1px solid var(--border-pizarra);
+        border-radius: var(--radius-sm);
+        background-color: var(--bg-basalto-deep);
+        color: var(--text-muted);
+        text-decoration: none;
+        font-size: 0.74rem;
+        transition: border-color 140ms ease, color 140ms ease;
+      }
+
+      .version-jump-link:hover {
+        border-color: var(--color-patina);
+        color: var(--color-patina);
+      }
+
+      .version-jump-link.is-active-release {
+        border-color: rgba(165, 217, 194, 0.48);
+        color: var(--color-patina);
+      }
+
+      /* Timeline Layout */
+      .timeline {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        gap: 2.25rem;
+        padding-inline-start: 2rem;
+      }
+
+      .timeline::before {
+        content: "";
+        position: absolute;
+        inset-inline-start: 0.55rem;
+        inset-block: 0.5rem;
+        inline-size: 2px;
+        background: linear-gradient(
+          180deg,
+          var(--color-patina) 0%,
+          var(--color-incision) 42%,
+          var(--border-pizarra) 100%
+        );
+      }
+
+      /* Release Card (Container Query powered) */
+      .release-card {
+        position: relative;
+        container-type: inline-size;
+        scroll-margin-block-start: 8.5rem;
+        background-color: var(--bg-dock);
+        border: 1px solid var(--border-pizarra);
+        border-radius: var(--radius-sm);
+      }
+
+      .release-card.is-featured {
+        border-color: rgba(165, 217, 194, 0.45);
+        box-shadow: 0 18px 44px rgba(0, 0, 0, 0.34);
+      }
+
+      .release-card[hidden] {
+        display: none;
+      }
+
+      .release-node {
+        position: absolute;
+        inset-inline-start: -2rem;
+        inset-block-start: 1.85rem;
+        inline-size: 16px;
+        block-size: 16px;
+        margin-inline-start: 0.1rem;
+        background-color: var(--bg-basalto);
+        border: 2px solid var(--color-bronce);
+        transform: rotate(45deg);
+      }
+
+      .release-card.is-featured .release-node {
+        background-color: var(--color-patina);
+        border-color: var(--color-patina-bright);
+        box-shadow: 0 0 0 5px rgba(165, 217, 194, 0.16);
+      }
+
+      .release-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 1rem 1.5rem;
+        padding: 1.5rem 1.75rem 1.35rem;
+        border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+        background: linear-gradient(180deg, rgba(39, 50, 50, 0.62) 0%, rgba(26, 34, 35, 0.2) 100%);
+        border-block-end: 1px solid var(--border-pizarra);
+      }
+
+      .release-card.is-featured .release-head {
+        background: linear-gradient(115deg, rgba(165, 217, 194, 0.11) 0%, rgba(39, 50, 50, 0.58) 46%, rgba(26, 34, 35, 0.3) 100%);
+      }
+
+      .release-badges {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.55rem;
+        margin-block-end: 0.65rem;
+      }
+
+      .version-badge {
+        display: inline-flex;
+        align-items: center;
+        font-family: var(--font-mono);
+        font-size: 0.88rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        padding: 0.24rem 0.72rem;
+        background-color: var(--bg-pizarra);
+        color: var(--text-hueso);
+        border: 1px solid var(--border-pizarra);
+        clip-path: polygon(
+          0 0,
+          calc(100% - var(--chamfer-sm)) 0,
+          100% var(--chamfer-sm),
+          100% 100%,
+          var(--chamfer-sm) 100%,
+          0 calc(100% - var(--chamfer-sm))
+        );
+      }
+
+      .version-badge.is-patina {
+        background-color: var(--color-patina);
+        color: var(--bg-basalto-deep);
+        border-color: var(--color-patina-bright);
+      }
+
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        font-family: var(--font-mono);
+        font-size: 0.73rem;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        padding: 0.22rem 0.6rem;
+        border-radius: var(--radius-sm);
+        border: 1px solid var(--border-pizarra);
+        background-color: var(--bg-basalto-deep);
+        color: var(--color-bronce);
+      }
+
+      .status-pill.is-live {
+        border-color: rgba(239, 150, 111, 0.5);
+        background-color: var(--color-brasa-dim);
+        color: var(--color-brasa);
+      }
+
+      .release-title {
+        font-family: var(--font-display);
+        font-weight: 500;
+        font-size: clamp(1.55rem, 1.2rem + 1.1vw, 2.2rem);
+        line-height: 1.12;
+        color: var(--text-hueso);
+        margin-block-end: 0.35rem;
+      }
+
+      .release-summary {
+        max-inline-size: 68ch;
+        font-size: 0.95rem;
+        color: var(--text-muted);
+      }
+
+      .release-meta {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 0.3rem;
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        color: var(--text-muted);
+        white-space: nowrap;
+      }
+
+      .release-date {
+        color: var(--text-hueso);
+      }
+
+      .release-body {
+        padding: 1.35rem 1.75rem 1.65rem;
+      }
+
+      /* Categorized Changes Grid */
+      .change-groups {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.25rem;
+      }
+
+      @container (max-width: 740px) {
+        .change-groups {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .change-group {
+        background-color: var(--bg-basalto-deep);
+        border: 1px solid var(--border-pizarra);
+        border-radius: var(--radius-sm);
+        padding: 1.05rem 1.15rem;
+      }
+
+      .change-group[hidden] {
+        display: none;
+      }
+
+      .change-group-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding-block-end: 0.65rem;
+        margin-block-end: 0.8rem;
+        border-block-end: 1px solid rgba(51, 65, 65, 0.75);
+      }
+
+      .group-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.55rem;
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
+        font-weight: 600;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--text-hueso);
+      }
+
+      .group-marker {
+        inline-size: 8px;
+        block-size: 8px;
+        flex-shrink: 0;
+        transform: rotate(45deg);
+      }
+
+      .group-marker[data-cat="motor"] {
+        background-color: var(--color-patina);
+      }
+
+      .group-marker[data-cat="audio"] {
+        background-color: transparent;
+        border: 2px solid var(--color-patina-bright);
+      }
+
+      .group-marker[data-cat="fisicas"] {
+        background-color: var(--color-brasa);
+      }
+
+      .group-marker[data-cat="mundo"] {
+        background-color: var(--color-bronce);
+      }
+
+      .group-marker[data-cat="ui"] {
+        background-color: var(--text-hueso);
+      }
+
+      .group-count {
+        font-family: var(--font-mono);
+        font-size: 0.72rem;
+        color: var(--text-muted);
+      }
+
+      .entry-list {
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
+
+      .entry-item {
+        position: relative;
+        padding-inline-start: 1.05rem;
+        font-size: 0.92rem;
+        line-height: 1.56;
+        color: var(--text-body);
+      }
+
+      .entry-item:not(:last-child) {
+        padding-block-end: 0.75rem;
+        border-block-end: 1px solid rgba(51, 65, 65, 0.45);
+      }
+
+      .entry-item::before {
+        content: "";
+        position: absolute;
+        inset-inline-start: 0;
+        inset-block-start: 0.56rem;
+        inline-size: 5px;
+        block-size: 5px;
+        background-color: var(--color-incision);
+      }
+
+      .entry-item[hidden] {
+        display: none;
+      }
+
+      .entry-lead {
+        color: var(--text-hueso);
+        font-weight: 600;
+      }
+
+      .entry-tag {
+        display: inline-block;
+        margin-inline-end: 0.42rem;
+        font-family: var(--font-mono);
+        font-size: 0.67rem;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        padding: 0.08rem 0.38rem;
+        border-radius: var(--radius-sm);
+        vertical-align: 0.06em;
+      }
+
+      .entry-tag.is-nuevo {
+        background-color: var(--color-patina-dim);
+        color: var(--color-patina);
+        border: 1px solid rgba(165, 217, 194, 0.35);
+      }
+
+      .entry-tag.is-mejora {
+        background-color: var(--color-bronce-dim);
+        color: var(--color-bronce);
+        border: 1px solid rgba(186, 156, 119, 0.38);
+      }
+
+      .entry-tag.is-fix {
+        background-color: var(--color-brasa-dim);
+        color: var(--color-brasa);
+        border: 1px solid rgba(239, 150, 111, 0.42);
+      }
+
+      /* Empty state */
+      .empty-state {
+        text-align: center;
+        padding: 3rem 1.5rem;
+        background-color: var(--bg-dock);
+        border: 1px dashed var(--border-pizarra);
+        border-radius: var(--radius-sm);
+      }
+
+      .empty-state[hidden] {
+        display: none;
+      }
+
+      .empty-title {
+        font-family: var(--font-display);
+        font-size: 1.7rem;
+        color: var(--text-hueso);
+        margin-block-end: 0.45rem;
+      }
+
+      .empty-text {
+        color: var(--text-muted);
+        margin-block-end: 1.2rem;
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-block-size: 40px;
+        padding-inline: 1.15rem;
+        background-color: var(--color-patina);
+        color: var(--bg-basalto-deep);
+        border: 1px solid var(--color-patina-bright);
+        border-radius: var(--radius-sm);
+        font-weight: 600;
+        font-size: 0.88rem;
+        cursor: pointer;
+        transition: background-color 140ms ease;
+      }
+
+      .btn-primary:hover {
+        background-color: var(--color-patina-bright);
+      }
+
+      /* Devand Monochrome Footer (#090909) */
+      .devand-footer {
+        background-color: var(--bg-devand-footer);
+        border-block-start: 1px solid #222222;
+        padding-block: 2.5rem;
+        color: #a6a6a6;
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1.5rem 2rem;
+      }
+
+      .footer-brand {
+        display: flex;
+        flex-direction: column;
+        gap: 0.65rem;
+      }
+
+      .devand-logo {
+        inline-size: 152px;
+        block-size: auto;
+        opacity: 0.94;
+      }
+
+      .footer-tagline {
+        font-size: 0.85rem;
+        color: #8c8c8c;
+      }
+
+      .footer-meta {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 0.35rem;
+        font-family: var(--font-mono);
+        font-size: 0.76rem;
+        color: #8c8c8c;
+      }
+
+      .footer-domain {
+        color: #f2f2f2;
+        text-decoration: none;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+      }
+
+      .footer-domain:hover {
+        color: var(--color-patina);
+      }
+
+      @media (max-width: 680px) {
+        .timeline {
+          padding-inline-start: 0;
+        }
+
+        .timeline::before,
+        .release-node {
+          display: none;
+        }
+
+        .release-head,
+        .release-body {
+          padding-inline: 1.1rem;
+        }
+
+        .release-meta {
+          align-items: flex-start;
+        }
+
+        .footer-meta {
+          align-items: flex-start;
+        }
+      }
+
+      @media (pointer: coarse) {
+        .pill,
+        .version-jump-link,
+        .search-clear {
+          min-block-size: 44px;
+        }
+      }
+
+      @media (forced-colors: active) {
+        .pill[aria-pressed="true"],
+        .version-badge.is-patina {
+          forced-color-adjust: none;
+          background-color: Highlight;
+          color: HighlightText;
+          border-color: Highlight;
+        }
+      }
+    }
+
+    @layer utilities {
+      .visually-hidden:where(:not(:focus-within, :active)) {
+        position: absolute !important;
+        clip-path: inset(50%) !important;
+        overflow: hidden !important;
+        width: 1px !important;
+        height: 1px !important;
+        margin: -1px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        white-space: nowrap !important;
+      }
+
+      mark.match {
+        background-color: rgba(165, 217, 194, 0.28);
+        color: var(--text-hueso);
+        padding-inline: 0.12em;
+        border-radius: 2px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Saltar al historial de versiones</a>
+
+  <header class="site-header">
+    <div class="hero-backdrop" aria-hidden="true">
+      <img
+        src="../assets/brand/supervivencia-v2/arte/tessera-la-fractura.png"
+        alt=""
+        width="1536"
+        height="1024"
+        fetchpriority="high"
+        class="hero-artwork"
+      >
+      <div class="hero-scrim"></div>
+      <svg class="hero-incisions" viewBox="0 0 460 217" aria-hidden="true">
+        <g fill="none" stroke="#49645A" stroke-width="2">
+          <polyline points="1,81 116,81 172,25 298,25 325,52 435,52"/>
+          <polyline points="1,137 156,137 219,74 346,74 373,47"/>
+          <polyline points="104,210 151,163 243,163 311,95 457,95"/>
+          <polyline points="262,209 316,155 389,155 441,103"/>
+        </g>
+        <g fill="none" stroke="#A5D9C2" stroke-width="3">
+          <path d="M162 35L172 25"/>
+          <path d="M209 84L219 74"/>
+          <path d="M301 105L311 95"/>
+        </g>
+      </svg>
+    </div>
+
+    <div class="container header-inner">
+      <div class="editorial-topbar">
+        <div class="topbar-brand">
+          <span class="topbar-dot" aria-hidden="true"></span>
+          <span>TESSERA / BITÁCORA DE CAMPO / CHANGELOG</span>
+        </div>
+        <nav class="topbar-nav" aria-label="Navegación rápida">
+          <a href="#v0-4-0-alpha">v0.4.0-alpha</a>
+          <a href="#v0-3-0-alpha">v0.3.0-alpha</a>
+          <a href="#v0-2-0-alpha">v0.2.0-alpha</a>
+          <a href="#v0-1-2-alpha">v0.1.2-alpha</a>
+          <a href="#v0-1-1-alpha">v0.1.1-alpha</a>
+          <a href="#v0-1-0-alpha">v0.1.0-alpha</a>
+          <a href="https://devand.net" rel="noopener noreferrer">DEVAND.NET</a>
+        </nav>
+      </div>
+
+      <div class="hero-grid">
+        <div>
+          <img
+            src="../assets/brand/supervivencia-v2/logos/imagotipo-horizontal.png"
+            alt="Tessera"
+            width="1600"
+            height="299"
+            class="hero-logo"
+          >
+          <h1 id="main-content" tabindex="-1" class="hero-title">
+            Historial oficial<br>de versiones.
+          </h1>
+          <svg class="hero-step-rule" viewBox="0 0 164 14" aria-hidden="true">
+            <polyline points="0,12 46,12 58,2 164,2" fill="none" stroke="#A5D9C2" stroke-width="2"/>
+          </svg>
+          <p class="hero-subtitle">
+            Registro técnico y editorial de cada hito de <strong>Tessera</strong> sobre
+            <span lang="en">Devand Engine</span>: motor gráfico Vulkan 1.4 HDR con presets de calidad y atlas PBR
+            32×32, iluminación real en cuevas, bloques arquitectónicos esculpidos, audio Foley orgánico e identidad
+            visual oficial v2.
+          </p>
+        </div>
+
+        <aside class="hero-telemetry" aria-label="Resumen de compilación">
+          <p class="telemetry-eyebrow">TELEMETRÍA DE RAMA</p>
+          <dl class="telemetry-list">
+            <div class="telemetry-item">
+              <dt>Versión actual</dt>
+              <dd class="is-patina">v0.4.0-alpha</dd>
+            </div>
+            <div class="telemetry-item">
+              <dt>Motor</dt>
+              <dd>Vulkan 1.4 · Presets</dd>
+            </div>
+            <div class="telemetry-item">
+              <dt>Audio</dt>
+              <dd>Foley Orgánico · 32v</dd>
+            </div>
+            <div class="telemetry-item">
+              <dt>Mundo</dt>
+              <dd class="is-bronce">Y -512..=512 · 20 ch</dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-content">
+    <div class="container">
+      <search class="controls-dock" aria-label="Filtrar historial de versiones">
+        <div class="controls-row">
+          <div class="search-box">
+            <label for="changelog-search" class="visually-hidden">Buscar cambios, versiones o teclas</label>
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/>
+              <line x1="20" y1="20" x2="16.2" y2="16.2"/>
+            </svg>
+            <input
+              id="changelog-search"
+              class="search-input"
+              type="search"
+              placeholder="Buscar cuevas, presets, partículas, pilares, Y 512, audio..."
+              aria-describedby="filter-status"
+            >
+            <button
+              type="button"
+              id="clear-search"
+              class="search-clear"
+              aria-label="Limpiar búsqueda"
+              hidden
+            >×</button>
+            <kbd class="search-shortcut" aria-hidden="true">/</kbd>
+          </div>
+
+          <div class="filter-pills" role="group" aria-label="Filtrar por categoría">
+            <button type="button" class="pill" data-category="all" aria-pressed="true">
+              Todos <span class="pill-count" data-count-for="all">0</span>
+            </button>
+            <button type="button" class="pill" data-category="motor" aria-pressed="false">
+              Motor &amp; Gráficos <span class="pill-count" data-count-for="motor">0</span>
+            </button>
+            <button type="button" class="pill" data-category="audio" aria-pressed="false">
+              Audio <span class="pill-count" data-count-for="audio">0</span>
+            </button>
+            <button type="button" class="pill" data-category="fisicas" aria-pressed="false">
+              Físicas &amp; Gameplay <span class="pill-count" data-count-for="fisicas">0</span>
+            </button>
+            <button type="button" class="pill" data-category="mundo" aria-pressed="false">
+              Mundo &amp; Voxels <span class="pill-count" data-count-for="mundo">0</span>
+            </button>
+            <button type="button" class="pill" data-category="ui" aria-pressed="false">
+              UI &amp; Identidad <span class="pill-count" data-count-for="ui">0</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="controls-meta">
+          <p id="filter-status" aria-live="polite" aria-atomic="true">
+            Mostrando todas las versiones y cambios.
+          </p>
+          <ul class="version-jump-list" role="list" aria-label="Saltar a una versión">
+            <li><a class="version-jump-link is-active-release" href="#v0-4-0-alpha">v0.4.0-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-3-0-alpha">v0.3.0-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-2-0-alpha">v0.2.0-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-1-2-alpha">v0.1.2-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-1-1-alpha">v0.1.1-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-1-0-alpha">v0.1.0-alpha</a></li>
+          </ul>
+        </div>
+      </search>
+
+      <div class="timeline" id="timeline">
+        <!-- ==================== v0.4.0-alpha ==================== -->
+        <article class="release-card is-featured" id="v0-4-0-alpha" data-version="v0.4.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge is-patina">v0.4.0-alpha</span>
+                <span class="status-pill is-live">En integración actual</span>
+                <span class="status-pill">Iluminación Real, Bloques Esculpidos &amp; Presets</span>
+              </div>
+              <h2 class="release-title">Cuevas Realmente Oscuras, Bloques Arquitectónicos, Presets y Audio Orgánico</h2>
+              <p class="release-summary">
+                Eliminación total de fugas solares subterráneas, partículas texturizadas PBR <code>32×32</code> sensibles a la
+                luz, modelos en mano a proporción <code>1:1</code> estables al volar rápido, cinco bloques arquitectónicos
+                esculpidos que se rompen en conjunto, límite exacto <code>Y = -512..=512</code>, presets completos de calidad y
+                audio Foley rediseñado más seco y natural.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-27">27 nov 2026</time>
+              <span>Rama de integración activa</span>
+              <span>Devand Engine · Presets + Lighting</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Corrección de fugas de luz subterráneas e iluminación en cuevas:</span>
+                    los chunks subterráneos sin cargar por debajo de la superficie se tratan ahora como roca opaca en
+                    <code>LocalSkyField</code>, logrando cuevas cerradas como <code>Y = -287</code> realmente oscuras
+                    (<code>sky_light = 0.0</code>); el objeto en mano se oscurece coherentemente bajo tierra junto con mejoras
+                    generales de iluminación y <span lang="en">wireframe</span> de selección.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Partículas de ruptura texturizadas PBR <code>32×32</code> e iluminadas en tiempo real:</span>
+                    las astillas al romper bloques ahora muestran las texturas reales del bloque roto desde el atlas PBR
+                    <code>32×32</code> y responden a la luz del entorno, quedando invisibles en oscuridad total sin fuentes de luz.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Modelos 3D en mano a proporción real <code>1:1</code> y anclados a cámara ortonormal:</span>
+                    recalibrada la escala de los objetos sostenidos y fijados directamente a la base ortonormal de cámara
+                    (<code>right</code>, <code>up</code>, <code>view_forward</code>) con balanceo acotado para evitar cualquier
+                    desplazamiento al correr, volar rápido o hacer clic repetido.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Presets completos de calidad gráfica y controles granulares:</span>
+                    soporte nativo para <code>Low</code>, <code>Medium</code>, <code>High</code>, <code>Ultra</code> y
+                    <code>Custom</code>, además de niveles independientes de <span lang="en">Shader Quality</span>
+                    (<code>Fast</code> / <code>Standard</code> / <code>Cinematic</code>), <span lang="en">Shadow Quality</span>
+                    (<code>Off</code>..<code>Ultra</code>), <span lang="en">Cloud Quality</span>
+                    (<code>Off</code>..<code>High</code>), <span lang="en">HDR Bloom</span> y distancia de visión hasta
+                    <code>20</code> chunks.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Bloques arquitectónicos esculpidos que se rompen en conjunto:</span>
+                    sustituidos los diminutos <code>Micro Carved Stones</code> por cinco piezas arquitectónicas de escala
+                    constructiva real — <code>Carved Stone Pillar</code>, <code>Stone Lantern Post</code>,
+                    <code>Timber Crossbeam</code>, <code>Carved Stone Slab</code> y <code>Mossy Ruin Plinth</code> — que se
+                    colocan y destruyen como una sola unidad.
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Límite vertical inclusivo exacto <code>Y = -512..=512</code>:</span>
+                    corregido el techo constructivo y de chunks para incluir exactamente <code>Y = 512</code> (antes tope en
+                    <code>511</code>) manteniendo el lecho irrompible en <code>Y = -512</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Turbo de velocidad al correr volando (<code>~2.6×</code> + FOV dinámico):</span>
+                    mantener <kbd>Ctrl</kbd> (<span lang="en">Sprint</span>) en modo vuelo impulsa la velocidad de
+                    <code>13.5 m/s</code> a <code>35.0 m/s</code> (y ascenso/descenso hasta <code>25.2 m/s</code>) acompañado de
+                    una transición suave de <code>+6.5°</code> en el campo de visión.
+                  </li>
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Colocación automática continua con clic derecho mantenido:</span>
+                    dejar presionado el botón derecho del ratón encadena la colocación de bloques a ritmo fluido para construir
+                    muros, pisos y puentes sin clics repetitivos.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="audio">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="audio" aria-hidden="true"></span>
+                    Audio
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="audio">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Audio Foley rediseñado más orgánico y seco (sin tonos tipo «slot»):</span>
+                    eliminadas todas las campanas, pitidos metálicos y melodías de interfaz; <code>HotbarTick</code>
+                    (<code>~22 ms</code> a <code>1.55 kHz</code>), <code>UiClick</code> (<code>~26 ms</code>),
+                    <code>InventoryOpen</code>/<code>Close</code> (roce suave de tela/pergamino) y <code>CrystalAmber</code>
+                    (golpe seco de hierro y vidrio amortiguado) suenan cálidos y naturales con volúmenes rebalanceados.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Presets gráficos, distancia hasta 20 chunks y controles de audio en Launcher y juego:</span>
+                    renovada la pestaña <em>Settings</em> del Tessera Launcher con presets <code>Low</code>–<code>Ultra</code>
+                    (detección automática de <code>Custom</code>), Shaders, Sombras, Nubes, <span lang="en">HDR Bloom</span>,
+                    distancia <code>4..=20</code> chunks y deslizadores de Volumen Maestro, SFX y Silenciar.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.3.0-alpha ==================== -->
+        <article class="release-card" id="v0-3-0-alpha" data-version="v0.3.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.3.0-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Audio Espacial, Rendimiento &amp; PBR 32×32</span>
+              </div>
+              <h2 class="release-title">Motor de Audio Procedural 3D, Paralelismo Rayon 5.63× y PBR 32×32</h2>
+              <p class="release-summary">
+                Incorporación de <code>devand_audio</code> con síntesis Foley por material y filtro submarino a
+                <code>460 Hz</code>, generación/meshing paralelo <strong>5.63× más rápido</strong> (~<code>0.33 ms/chunk</code>),
+                cero bloqueos <code>vkDeviceWaitIdle()</code>, atlas PBR artesanal <code>32×32</code>, iluminación de rebote
+                solar y astillas 3D táctiles al romper bloques.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-27">27 nov 2026</time>
+              <span>Verificada · RX 9060 XT</span>
+              <span>Devand Engine · Audio + PBR 32²</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="audio">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="audio" aria-hidden="true"></span>
+                    Audio
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="audio">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Motor de audio procedural espacial <code>devand_audio</code>:</span>
+                    mezclador estéreo en tiempo real sobre <code>cpal</code> con <strong>32 voces</strong>, limitador suave
+                    <code>tanh</code>, paneo 3D <span lang="en">equal-power</span>, atenuación por distancia, anillo de
+                    comandos sin bloqueos y respaldo silencioso automático en entornos sin dispositivo de salida.
+                  </li>
+                  <li class="entry-item" data-category="audio">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Síntesis Foley distinta para cada cubo y material:</span>
+                    banco procedural de 3 variantes por evento cubriendo los 18 ítems del inventario (pasto, tierra, piedra,
+                    madera, follaje, cristal ámbar y agua) para rotura/colocación de bloques y micro-voxels, pasos sincronizados
+                    a la superficie bajo los pies, salto, aterrizaje, chapoteo y brazada de natación.
+                  </li>
+                  <li class="entry-item" data-category="audio">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Filtro submarino en vivo (<code>460 Hz</code>) y congelación total en pausa:</span>
+                    filtro paso-bajo Butterworth de 2 polos (<code>18 kHz</code> ↔ <code>460 Hz</code>, &gt;95 % de atenuación
+                    por encima de <code>2.2 kHz</code>) con murmullo sumergido; al pulsar <kbd>ESC</kbd> se congela y silencia
+                    el audio del mundo mientras los clics de interfaz siguen activos.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Cero bloqueos GPU <code>vkDeviceWaitIdle()</code> en ejecución:</span>
+                    eliminadas todas las esperas totales de la GPU al subir/descargar chunks, editar flora/árboles o recentrar
+                    nubes; sustituidas por una cola diferida de destrucción de buffers Vulkan por número de serie de frame.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Shadow cascade ortho frustum culling ajustado:</span>
+                    las cascadas CSM cercana (<code>24 m</code>) y lejana (<code>148 m</code>) ahora descartan chunks mediante
+                    frustum ortográfico en espacio de luz (con margen de viento de <code>0.25 m</code>), reduciendo llamadas de
+                    dibujo sin perder proyectores solares fuera de pantalla.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Atlas PBR artesanal elevado a <code>32×32</code>:</span>
+                    duplicada la resolución de las 20 capas × 3 canales PBR (Albedo sRGB, normales micro-biseladas desde altura
+                    por Sobel y mapa Roughness/Metallic/AO/Emissive con 6 niveles mip): ladrillos con mortero hundido, grietas
+                    musgosas, corteza de roble, anillos de madera, linterna forjada con reflejos y flora botánica nítida.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Iluminación Ground-Bounce GI, brillo húmedo en orillas y neblina solar:</span>
+                    rebote hemisférico cálido esmeralda/ocre bajo voladizos y copas (manteniendo cuevas cerradas oscuras),
+                    oscurecimiento y brillo húmedo PBR (<code>roughness → 0.14</code>) en orillas y lechos sumergidos, y neblina
+                    aérea <code>evalAerialHazeHDR</code> fundiendo los chunks lejanos con el horizonte.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Astillas 3D táctiles al romper bloques y micro-voxels:</span>
+                    ráfagas breves de 10–14 fragmentos 3D con gravedad (<code>0.35–0.55 s</code>) movidos exclusivamente por
+                    <code>world_elapsed</code> para congelarse por completo en pausa, manteniendo los orbes ambientales
+                    desactivados por defecto.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Generación y meshing en paralelo con <code>rayon</code> (<strong>5.63× más rápido</strong>):</span>
+                    carga Zstd y generación por lotes paralelizadas; 36 chunks <code>32³</code> detallados pasan de
+                    <code>63.66 ms</code> a <code>11.30 ms</code> con paridad exacta de vértices, y 52 chunks en streaming se
+                    mallan en <code>17.36 ms</code> (~<code>0.33 ms/chunk</code>).
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Caché <code>3×3×3</code> de vecindario y presupuesto por frame:</span>
+                    <code>ChunkNeighborhood</code> elimina ~67,000 búsquedas en <code>HashMap</code> por chunk en luz solar y
+                    AO, mientras <code>take_dirty_meshes(Some(14))</code> evita picos de fotogramas durante vuelos rápidos.
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Bus de eventos de sonido y astillas en simulación:</span>
+                    añadidos <code>SimSoundEvent</code> y <code>BreakChipEvent</code> en <code>tessera_sim</code> para despachar
+                    con precisión física cada rotura, colocación, pisada, salto, aterrizaje, chapoteo y brazada.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Ajustes de audio y comandos <code>/volume</code> y <code>/mute</code>:</span>
+                    deslizadores de <em>Volumen Maestro</em>, <em>Volumen SFX</em> y casilla <em>Silenciar Audio</em> integrados
+                    en el menú de opciones (persistidos en <code>settings.ron</code> con compatibilidad retroactiva), comandos
+                    rápidos en chat y sonidos táctiles en clics de menú, hotbar e inventario (<kbd>E</kbd>).
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.2.0-alpha ==================== -->
+        <article class="release-card" id="v0-2-0-alpha" data-version="v0.2.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.2.0-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Motor &amp; Gameplay Overhaul</span>
+              </div>
+              <h2 class="release-title">Revisión mayor de Motor, Físicas, Micro-Voxels e Interfaz</h2>
+              <p class="release-summary">
+                Salto arquitectónico centrado en fluidez real de juego: pausa absoluta sin temblor en el aire,
+                micro-voxels de <code>0.125 m</code>, destrucción sin tirones, agua con natación y vista submarina,
+                nubes sin rejilla, modelos 3D en mano e inventario completo de 9 slots.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-27">27 nov 2026</time>
+              <span>24/24 tests · RX 9060 XT</span>
+              <span>Devand Engine · Vulkan 1.4</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Nubes volumétricas sin patrón de rejilla y adaptadas por altura:</span>
+                    aplicado <span lang="en">2D Greedy Merging</span> por nivel de altura con escritura de profundidad y
+                    <span lang="en">backface culling</span> para erradicar por completo las líneas internas de sobredibujo;
+                    capas reorganizadas por altitud (<code>Y 112..126</code>, <code>Y 212..246</code>, <code>Y 360..378</code>)
+                    sincronizadas 1:1 con sombras reales y desvanecimiento suave en niebla interior.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Agua mejorada y visión submarina real:</span>
+                    ondas normales animadas de 3 octavas, reflejos Fresnel del cielo, destellos especulares HDR, espuma en
+                    orillas, cáusticas solares danzando sobre bloques sumergidos y niebla exponencial turquesa con refracción
+                    sutil en postproceso al sumergir la cámara.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Sombras CSM más nítidas:</span>
+                    cascada cercana más ajustada alrededor del foco visual, sesgo mejorado por normal y pendiente (sin
+                    <span lang="en">shadow acne</span> ni <span lang="en">peter-panning</span> en bloques de <code>1 m</code> ni
+                    micro-voxels de <code>0.125 m</code>/<code>0.25 m</code>), penumbra Poisson de 16 muestras y oscurecimiento
+                    de contacto en grietas.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Modelos 3D reales en mano:</span>
+                    reemplazados los cubos planos por modelos 3D multiparte en primera y tercera persona — linterna de ámbar con
+                    armazón metálico y núcleo emisivo HDR, bloques esculpidos con bisel y relieve, bloque de agua cristalino,
+                    flora en miniatura y cúmulos escalonados de micro-voxels.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Ajuste</span>
+                    <span class="entry-lead">Orbes flotantes temporales desactivados:</span>
+                    deshabilitado el pase de partículas flotantes de prueba para mantener el paisaje y el cielo limpios.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Pausa real total sin temblor en el aire:</span>
+                    pausar con <kbd>ESC</kbd> congela el reloj del mundo (<code>world_elapsed</code>) deteniendo nubes, agua,
+                    viento del follaje, partículas y ciclo día/noche; además captura un <code>paused_alpha</code> fijo que
+                    elimina el temblor de pantalla al pausar en pleno salto.
+                  </li>
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Caminata suave sin saltitos:</span>
+                    eliminado el rebote vertical brusco del balanceo de cámara y reforzado el sondeo de suelo en el motor
+                    Swept-AABB para atravesar uniones de bloques y chunks con <code>pos.y</code> estrictamente estable.
+                  </li>
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Regreso del vuelo con <kbd>F</kbd>:</span>
+                    restaurada la alternancia rápida de vuelo mediante <kbd>F</kbd> (<code>KeyAction::Fly</code>) con ascenso
+                    (<kbd>Space</kbd>), descenso (<kbd>Shift</kbd>) y turbo (<kbd>Sprint</kbd>), sin interferir nunca con el
+                    salto continuo manteniendo <kbd>Space</kbd> en tierra.
+                  </li>
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Físicas completas de natación:</span>
+                    entrada amortiguada al caer al agua, arrastre hidrodinámico, flotabilidad natural, desplazamiento libre en
+                    3D al nadar sumergido, ascenso sostenido con <kbd>Space</kbd>, buceo con <kbd>Sneak</kbd> e impulso limpio
+                    para salir a bloques de orilla.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Destrucción instantánea sin lag de ramas, hojas y flora:</span>
+                    los árboles y la vegetación de suelo ahora se agrupan en cubetas espaciales con mallas en caché; romper una
+                    rama, hoja, matojo de hierba, helecho, campanilla u hongo rojo actualiza únicamente su cubeta local en tiempo
+                    sub-milisegundo sin remallar el mundo entero.
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Micro-voxels de <code>0.125 m</code> (<code>1/8 m</code>) sin romper bloques de <code>1 m</code>:</span>
+                    capa dispersa de alta precisión <code>8×8×8</code> por bloque con raycast jerárquico exacto, colocación y
+                    rotura individual sobre bloques estándar o micro-voxels existentes, mallado con culling entre vecinos y
+                    pedestal de exhibición junto a la plaza inicial.
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Catálogo ampliado de bloques, flora y micro-voxels:</span>
+                    incorporados los ítems de flora rompible/colocable y cinco materiales micro-voxel dedicados
+                    (<code>Micro Piedra</code>, <code>Micro Roble</code>, <code>Micro Ladrillo</code>, <code>Micro Ámbar</code> y
+                    <code>Micro Musgo</code>) listos para el inventario.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Menú principal 100% independiente:</span>
+                    <code>MainMenu</code> y <code>DevandIntro</code> nunca renderizan ni escuchan <kbd>F3</kbd>, HUD, hotbar,
+                    inventario ni chat, garantizando una presentación limpia incluso con <code>--debug-hud</code> activo.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Inventario completo (<kbd>E</kbd>) y hotbar de 9 slots:</span>
+                    nueva ventana modal con estética Tessera v2, pestañas por categoría, buscador en tiempo real y asignación
+                    directa a los 9 espacios de la barra rápida (<kbd>1</kbd>–<kbd>9</kbd> o rueda del ratón).
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Insignia superior derecha <code>Tessera - versión</code>:</span>
+                    indicador sutil en Basalto y Pátina visible únicamente durante partida activa y oculto automáticamente al
+                    desplegar el panel derecho de <kbd>F3</kbd>.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Página interactiva de Changelog, pestaña en Launcher y copia preservada:</span>
+                    estrenada esta web editorial autónoma (<code>docs/changelog.html</code>), <code>CHANGELOG.md</code>,
+                    pestaña dedicada <code>Changelog</code> en el Launcher y preservación intacta de la compilación jugable
+                    anterior en el Escritorio (<code>Desktop\Tessera</code>).
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.1.2-alpha ==================== -->
+        <article class="release-card" id="v0-1-2-alpha" data-version="v0.1.2-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.1.2-alpha</span>
+                <span class="status-pill">Commit 763d419</span>
+              </div>
+              <h2 class="release-title">Mundo Vertical ±512, Nubes de 3 Capas, Chat e Identidad v2</h2>
+              <p class="release-summary">
+                Expansión vertical del mundo a 1024 bloques de altura, sistema atmosférico de tres capas de nubes con
+                sombras diferenciadas, consola de comandos en partida y despliegue integral de la identidad visual oficial
+                Devand v2 y Tessera v2.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-27">27 nov 2026</time>
+              <span>Hash <code>763d419</code></span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Mundo vertical <code>Y = -512..+512</code>:</span>
+                    ampliado el rango vertical jugable a 1024 metros totales con generación, carga y límites coherentes para
+                    subsuelo profundo y cumbres de gran altitud.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">3 capas de nubes isométricas con sombras y niebla interior:</span>
+                    introducidas tres cubiertas nubosas a distinta altitud con atenuación de sombra diferenciada sobre el terreno
+                    y efecto envolvente de vapor volumétrico al atravesarlas.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Chat y consola de comandos (<kbd>T</kbd> / <kbd>/</kbd>):</span>
+                    añadido el sistema de chat in-game con historial, autocompletado de comandos y utilidades rápidas de prueba.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Identidad gráfica oficial Devand v2 &amp; Tessera v2:</span>
+                    paleta Basalto/Pizarra/Hueso/Pátina/Bronce/Brasa y logotipos oficiales integrados en la intro de
+                    <code>devand.net</code>, menú del cliente, launcher e íconos de ventana del sistema operativo.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.1.1-alpha ==================== -->
+        <article class="release-card" id="v0-1-1-alpha" data-version="v0.1.1-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.1.1-alpha</span>
+                <span class="status-pill">Commit 457c5c0</span>
+              </div>
+              <h2 class="release-title">Salto Continuo Responsivo y Árboles Micro-Voxel 0.25 m</h2>
+              <p class="release-summary">
+                Corrección clave en la respuesta del salto sostenido e incorporación de árboles esculpidos en sub-voxels de
+                <code>0.25 m</code> limpios de artefactos visuales y completamente interactivos.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-27">27 nov 2026</time>
+              <span>Hash <code>457c5c0</code></span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Salto continuo corregido al mantener <kbd>Space</kbd>:</span>
+                    revisada la detección de salto mantenido para encadenar saltos inmediatos y predecibles al tocar suelo sin
+                    perder impulsos.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Árboles esculpidos en micro-voxels de <code>0.25 m</code>:</span>
+                    generación orgánica de troncos, ramas y copas sin Z-fighting y totalmente talables y rompibles con selección
+                    individual precisa.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.1.0-alpha ==================== -->
+        <article class="release-card" id="v0-1-0-alpha" data-version="v0.1.0-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.1.0-alpha</span>
+                <span class="status-pill">Commit 198dbdf</span>
+              </div>
+              <h2 class="release-title">Fundación de Devand Engine y Primer Prototipo de Tessera</h2>
+              <p class="release-summary">
+                Cimentación completa del ecosistema en Rust: motor Vulkan 1.4 HDR con shaders Slang, mallado voxel greedy
+                <code>32³</code>, iluminación con sombras CSM + AgX + Bloom, cámara en primera/tercera persona y launcher
+                nativo en <code>iced</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-27">27 nov 2026</time>
+              <span>Hash <code>198dbdf</code></span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Pipeline Vulkan 1.4 HDR 16F + 4× MSAA y shaders Slang:</span>
+                    arquitectura gráfica escrita desde cero en Rust (<code>devand_rhi</code> y <code>devand_render</code>) con
+                    shaders Slang compilados a SPIR-V.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Sombras CSM Poisson, AgX y Bloom Dual-Kawase:</span>
+                    cadena de iluminación PBR con mapas de sombras en cascada, mapeo tonal cinematográfico AgX y resplandor
+                    HDR multicapa.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead"><span lang="en">Binary Greedy Meshing</span> en chunks <code>32³</code>:</span>
+                    motor voxel de alto rendimiento con almacenamiento por paleta, oclusión ambiental por vértice y guardado
+                    comprimido en Zstd.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Simulación fija a 60 Hz y cámara 3ra persona frontal/trasera:</span>
+                    colisiones Swept-AABB deterministas y modos de cámara en primera persona y tercera persona con avatar
+                    articulado.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Telemetría <kbd>F3</kbd> completa y Launcher nativo <code>iced</code>:</span>
+                    panel de diagnóstico en vivo para GPU, chunks y cámara, junto a un lanzador de escritorio con gestor de
+                    mundos, configuración y consola en tiempo real.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <section class="empty-state" id="empty-state" hidden aria-label="Sin resultados">
+        <h2 class="empty-title">Sin coincidencias en la bitácora</h2>
+        <p class="empty-text">
+          Ningún cambio coincide con los filtros o el texto introducido. Prueba con otro término o restablece los filtros.
+        </p>
+        <button type="button" id="reset-filters" class="btn-primary">Restablecer filtros</button>
+      </section>
+    </div>
+  </main>
+
+  <footer class="devand-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img
+          src="../assets/brand/devand/devand-isologo-blanco.png"
+          alt="Devand"
+          width="1924"
+          height="334"
+          loading="lazy"
+          class="devand-logo"
+        >
+        <p class="footer-tagline">
+          Tessera &amp; Devand Engine — Arquitectura voxel en Rust y Vulkan 1.4.
+        </p>
+      </div>
+      <div class="footer-meta">
+        <a class="footer-domain" href="https://devand.net" rel="noopener noreferrer">devand.net</a>
+        <span>Identidad oficial Tessera v2 · Devand v2</span>
+        <span>Documento independiente · 0 dependencias externas</span>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      const searchInput = document.getElementById('changelog-search');
+      const clearBtn = document.getElementById('clear-search');
+      const resetBtn = document.getElementById('reset-filters');
+      const statusEl = document.getElementById('filter-status');
+      const emptyState = document.getElementById('empty-state');
+      const pillButtons = Array.from(document.querySelectorAll('.pill[data-category]'));
+      const releaseCards = Array.from(document.querySelectorAll('.release-card'));
+      const allItems = Array.from(document.querySelectorAll('.entry-item'));
+      const allGroups = Array.from(document.querySelectorAll('.change-group'));
+
+      let activeCategory = 'all';
+      let announceTimer = null;
+
+      // Normalize Spanish diacritics so searching "fisicas" matches "Físicas"
+      const normalize = (value) =>
+        value
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .trim();
+
+      // Pre-cache searchable text per entry and version
+      const itemIndex = new Map();
+      for (const item of allItems) {
+        const card = item.closest('.release-card');
+        const version = card ? card.dataset.version || '' : '';
+        const text = normalize(`${version} ${item.textContent || ''}`);
+        itemIndex.set(item, text);
+      }
+
+      function updateCategoryCounts(queryTokens) {
+        const counts = { all: 0, motor: 0, audio: 0, fisicas: 0, mundo: 0, ui: 0 };
+        for (const item of allItems) {
+          const searchable = itemIndex.get(item) || '';
+          const matchesQuery = queryTokens.every((tok) => searchable.includes(tok));
+          if (!matchesQuery) continue;
+          const cat = item.dataset.category;
+          counts.all += 1;
+          if (cat && Object.prototype.hasOwnProperty.call(counts, cat)) {
+            counts[cat] += 1;
+          }
+        }
+        for (const [cat, count] of Object.entries(counts)) {
+          const badge = document.querySelector(`[data-count-for="${cat}"]`);
+          if (badge) badge.textContent = String(count);
+        }
+      }
+
+      function applyFilters({ immediateAnnounce = false } = {}) {
+        const rawQuery = searchInput.value;
+        const normalizedQuery = normalize(rawQuery);
+        const queryTokens = normalizedQuery ? normalizedQuery.split(/\s+/) : [];
+
+        clearBtn.hidden = rawQuery.length === 0;
+        updateCategoryCounts(queryTokens);
+
+        let visibleItems = 0;
+        let visibleReleases = 0;
+
+        for (const item of allItems) {
+          const catMatches = activeCategory === 'all' || item.dataset.category === activeCategory;
+          const searchable = itemIndex.get(item) || '';
+          const queryMatches = queryTokens.every((tok) => searchable.includes(tok));
+          const show = catMatches && queryMatches;
+          item.hidden = !show;
+          if (show) visibleItems += 1;
+        }
+
+        for (const group of allGroups) {
+          const groupVisible = Array.from(group.querySelectorAll('.entry-item')).filter((el) => !el.hidden).length;
+          group.hidden = groupVisible === 0;
+          const countEl = group.querySelector('.group-count');
+          if (countEl) {
+            countEl.textContent = groupVisible === 1 ? '1 cambio' : `${groupVisible} cambios`;
+          }
+        }
+
+        for (const card of releaseCards) {
+          const anyGroupVisible = Array.from(card.querySelectorAll('.change-group')).some((g) => !g.hidden);
+          card.hidden = !anyGroupVisible;
+          if (anyGroupVisible) visibleReleases += 1;
+        }
+
+        emptyState.hidden = visibleItems > 0;
+
+        const summaryText =
+          visibleItems === 0
+            ? 'Sin resultados para los filtros actuales.'
+            : `Mostrando ${visibleItems} ${visibleItems === 1 ? 'cambio' : 'cambios'} en ${visibleReleases} ${
+                visibleReleases === 1 ? 'versión' : 'versiones'
+              }.`;
+
+        // Debounce live-region announcements while typing to avoid screen-reader spam
+        if (announceTimer !== null) {
+          window.clearTimeout(announceTimer);
+          announceTimer = null;
+        }
+        if (immediateAnnounce) {
+          statusEl.textContent = summaryText;
+        } else {
+          announceTimer = window.setTimeout(() => {
+            statusEl.textContent = summaryText;
+            announceTimer = null;
+          }, 220);
+        }
+      }
+
+      for (const pill of pillButtons) {
+        pill.addEventListener('click', () => {
+          activeCategory = pill.dataset.category || 'all';
+          for (const btn of pillButtons) {
+            btn.setAttribute('aria-pressed', btn === pill ? 'true' : 'false');
+          }
+          applyFilters({ immediateAnnounce: true });
+        });
+      }
+
+      searchInput.addEventListener('input', () => {
+        applyFilters({ immediateAnnounce: false });
+      });
+
+      // IME-safe Enter handling + Escape clear in search input
+      searchInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          if (event.isComposing || event.keyCode === 229) {
+            return;
+          }
+          applyFilters({ immediateAnnounce: true });
+        } else if (event.key === 'Escape' && searchInput.value.length > 0) {
+          event.preventDefault();
+          searchInput.value = '';
+          applyFilters({ immediateAnnounce: true });
+        }
+      });
+
+      clearBtn.addEventListener('click', () => {
+        searchInput.value = '';
+        applyFilters({ immediateAnnounce: true });
+        searchInput.focus();
+      });
+
+      resetBtn.addEventListener('click', () => {
+        searchInput.value = '';
+        activeCategory = 'all';
+        for (const btn of pillButtons) {
+          btn.setAttribute('aria-pressed', btn.dataset.category === 'all' ? 'true' : 'false');
+        }
+        applyFilters({ immediateAnnounce: true });
+        searchInput.focus();
+      });
+
+      // "/" keyboard shortcut focuses search when not already typing
+      document.addEventListener('keydown', (event) => {
+        if (
+          event.key === '/' &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          document.activeElement !== searchInput &&
+          !(document.activeElement instanceof HTMLInputElement) &&
+          !(document.activeElement instanceof HTMLTextAreaElement)
+        ) {
+          event.preventDefault();
+          searchInput.focus();
+          searchInput.select();
+        }
+      });
+
+      // Initial counts & state
+      applyFilters({ immediateAnnounce: true });
+    })();
+  </script>
+</body>
+</html>

@@ -1,4 +1,5 @@
 // Devand Engine - Physically-Based HDR Atmospheric Sky Dome + Blazing Solar Disk + Moon + Cirrus + Stars
+// Transitions cleanly into deep luminous turquoise water column when camera is submerged underwater!
 import common;
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameUniforms> uFrame;
@@ -23,6 +24,7 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     farWorld /= farWorld.w;
     float3 dir = normalize(farWorld.xyz - uFrame.cameraPos.xyz);
     float3 sunDir = normalize(uFrame.sunDir.xyz);
+    float t = uFrame.cameraPos.w;
 
     float3 col = evalPhysicalSkyHDR(dir, sunDir);
 
@@ -31,16 +33,17 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float daylight = smoothstep(-0.08, 0.08, sunDir.y);
     float3 sunTrans = evalSunTransmittance(sunDir.y);
 
-    // Check if a 3D cloud is directly in front of the sun disk to modulate solar glare naturally
+    float cloudTier = uFrame.qualityParams.z;
     float cloudOccl = 1.0;
-    if (sunDir.y > 0.04) {
-        cloudOccl = sampleRealCloudShadow(
+    if (sunDir.y > 0.04 && cloudTier >= 0.5) {
+        cloudOccl = sampleRealCloudShadowTiered(
             uFrame.cameraPos.xyz,
             sunDir,
-            uFrame.cameraPos.w,
+            t,
             uFrame.cloudParams.x,
             uFrame.cloudParams.y,
-            uFrame.cloudParams.z
+            uFrame.cloudParams.z,
+            cloudTier
         );
     }
 
@@ -57,10 +60,10 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float moonDisk = smoothstep(0.9992, 0.99955, moonDot) * night;
     col += float3(2.4, 2.8, 3.6) * moonDisk;
 
-    // Delicate wispy high-altitude cirrus streaks (Image 2 airy blue sky!)
-    if (dir.y > 0.03) {
-        float t = 195.0 / dir.y;
-        float2 skyUV = (dir.xz * t + float2(uFrame.cameraPos.w * 0.75, uFrame.cameraPos.w * 0.18)) * 0.0042;
+    // Delicate wispy high-altitude cirrus streaks (freezes 100% on pause; hidden when Clouds = Off!)
+    if (dir.y > 0.03 && cloudTier >= 0.5) {
+        float ct = 195.0 / dir.y;
+        float2 skyUV = (dir.xz * ct + float2(t * 0.75, t * 0.18)) * 0.0042;
         float streak1 = fbm2D(float2(skyUV.x * 0.48, skyUV.y * 2.5));
         float streak2 = fbm2D(float2(skyUV.x * 1.15 + 11.3, skyUV.y * 4.2));
         float cirrus = smoothstep(0.54, 0.84, streak1 * 0.72 + streak2 * 0.28)
@@ -74,15 +77,15 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         float2 starCell = floor(dir.xz / (dir.y + 0.35) * 165.0);
         float starVal = hash21(starCell);
         if (starVal > 0.9942) {
-            float twinkle = 0.55 + 0.45 * sin(uFrame.cameraPos.w * 3.2 + starVal * 720.0);
+            float twinkle = 0.55 + 0.45 * sin(t * 3.2 + starVal * 720.0);
             float3 starTint = lerp(float3(0.85, 0.92, 1.0), float3(1.0, 0.88, 0.72), frac(starVal * 97.0));
             col += starTint * night * twinkle * 2.6;
         }
     }
 
-    // Volumetric inside-cloud mist envelops the sky smoothly when flying inside any cloud deck!
-    col = applyInsideCloudFog(col, uFrame.cameraPos.xyz, dir, 500.0, sunDir, uFrame.cameraPos.w);
+    // Volumetric inside-cloud mist + deep turquoise underwater backdrop!
+    col = applyInsideCloudFogTiered(col, uFrame.cameraPos.xyz, dir, 500.0, sunDir, t, cloudTier);
+    col = applyUnderwaterFog(col, dir, 120.0, sunDir, t, uFrame.postParams.w);
 
-    // Pure Linear HDR output (Bloom & AgX Tonemapping happen in post.slang!)
     return float4(col, 1.0);
 }

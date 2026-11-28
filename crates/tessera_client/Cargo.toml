@@ -6,6 +6,7 @@ authors.workspace = true
 
 [dependencies]
 devand_core = { workspace = true }
+devand_audio = { workspace = true }
 devand_voxel = { workspace = true }
 devand_physics = { workspace = true }
 devand_render = { workspace = true }
