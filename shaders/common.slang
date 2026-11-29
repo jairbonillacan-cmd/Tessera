@@ -23,8 +23,10 @@ struct FrameUniforms {
     float4 skyHorizon;          // rgb = horizon tint, w = fog end distance
     float4 params;              // x = point light count, y = AO strength, z = god rays strength, w = exposure
     float4 cloudParams;         // x = base cloud altitude (112.0), y = wind speed (1.45), z = cloud shadow strength, w = near cascade split
-    float4 postParams;          // x = bloom strength, y = sharpen strength, z = time of day factor, w = underwaterFactor (0..1)
+    float4 postParams;          // x = bloom strength, y = 1.0 / SHADOW_MAP_SIZE, z = time of day factor, w = underwaterFactor (0..1)
     float4 qualityParams;       // x = shaderTier (0..2), y = shadowTier (0..4), z = cloudTier (0..3), w = playerSkyLight (0..1)
+    float4 miningBoxMin;        // xyz = targeted block AABB min, w = mining progress (0..1; 0 = inactive)
+    float4 miningBoxMax;        // xyz = targeted block AABB max, w = hit strike pulse (0..1)
     PointLight lights[MAX_POINT_LIGHTS];
 };
 
@@ -134,7 +136,8 @@ float evalCloudLayerShadow(
     float lo,
     float hi,
     float spread,
-    float shadowOpacity
+    float shadowOpacity,
+    bool softFilter
 ) {
     // Only cloud decks strictly ABOVE `worldPos.y` cast shadows onto `worldPos`!
     if (worldPos.y >= alt + 1.0) {
@@ -143,11 +146,12 @@ float evalCloudLayerShadow(
     float t = (alt - worldPos.y) / max(sunDir.y, 0.14);
     float2 hitXZ = worldPos.xz + sunDir.xz * t - drift * time;
 
-    float c = evalCloudLayerDensity2D(hitXZ, freq, seedOff, lo, hi) * 0.40;
-    c += evalCloudLayerDensity2D(hitXZ + float2( spread,  0.0), freq, seedOff, lo, hi) * 0.15;
-    c += evalCloudLayerDensity2D(hitXZ + float2(-spread,  0.0), freq, seedOff, lo, hi) * 0.15;
-    c += evalCloudLayerDensity2D(hitXZ + float2( 0.0,  spread), freq, seedOff, lo, hi) * 0.15;
-    c += evalCloudLayerDensity2D(hitXZ + float2( 0.0, -spread), freq, seedOff, lo, hi) * 0.15;
+    float c = evalCloudLayerDensity2D(hitXZ, freq, seedOff, lo, hi);
+    if (softFilter) {
+        c = c * 0.50
+          + evalCloudLayerDensity2D(hitXZ + float2( spread,  0.5 * spread), freq, seedOff, lo, hi) * 0.25
+          + evalCloudLayerDensity2D(hitXZ + float2(-spread, -0.5 * spread), freq, seedOff, lo, hi) * 0.25;
+    }
     return 1.0 - c * shadowOpacity;
 }
 
@@ -163,23 +167,24 @@ float sampleRealCloudShadowTiered(
     if (cloudTier < 0.5 || sunDir.y <= 0.03 || strength <= 0.001) {
         return 1.0;
     }
+    bool softBase = (cloudTier >= 2.5);
     // Layer 0 (y = 94..112.2): Low Fair-Weather Cumulus -> soft ~34% shadow
     float s0 = evalCloudLayerShadow(
         worldPos, sunDir, time,
-        94.0, 0.0135, float2(0.0, 0.0), float2(1.45, 0.44), 0.48, 0.69, 6.0, 0.34
+        94.0, 0.0135, float2(0.0, 0.0), float2(1.45, 0.44), 0.48, 0.69, 6.0, 0.34, softBase
     );
     // Layer 1 (y = 212..246): Mid Towering Cumulus -> dramatic ~74% shadow
     float s1 = (cloudTier >= 1.5)
         ? evalCloudLayerShadow(
             worldPos, sunDir, time,
-            212.0, 0.0080, float2(73.1, 117.4), float2(2.25, 0.72), 0.50, 0.68, 10.5, 0.74
+            212.0, 0.0080, float2(73.1, 117.4), float2(2.25, 0.72), 0.50, 0.68, 10.5, 0.74, false
         )
         : 1.0;
     // Layer 2 (y = 360..378): High Stratospheric Altocumulus -> delicate ~24% shadow
     float s2 = (cloudTier >= 2.5)
         ? evalCloudLayerShadow(
             worldPos, sunDir, time,
-            360.0, 0.0052, float2(191.7, 43.2), float2(3.60, 1.12), 0.52, 0.71, 15.0, 0.24
+            360.0, 0.0052, float2(191.7, 43.2), float2(3.60, 1.12), 0.52, 0.71, 15.0, 0.24, false
         )
         : 1.0;
     float combined = clamp(s0 * s1 * s2, 0.14, 1.0);
@@ -390,7 +395,8 @@ float sampleCascadePCF4(
     float3 biasedPos,
     float2 screenPos,
     float spreadTexels,
-    float depthBias
+    float depthBias,
+    float invShadowRes
 ) {
     float4 lightClip = mul(lightVP, float4(biasedPos, 1.0));
     float3 ndc = lightClip.xyz / lightClip.w;
@@ -404,7 +410,7 @@ float sampleCascadePCF4(
     float s = sin(angle);
     float c = cos(angle);
     float2x2 rot = float2x2(c, -s, s, c);
-    float2 radius = float2(spreadTexels / 2048.0, spreadTexels / 2048.0);
+    float2 radius = float2(spreadTexels * invShadowRes, spreadTexels * invShadowRes);
 
     static const float2 TAPS4[4] = {
         float2(-0.68, -0.68), float2( 0.68, -0.68),
@@ -426,7 +432,8 @@ float sampleCascadePoisson8(
     float3 biasedPos,
     float2 screenPos,
     float spreadTexels,
-    float depthBias
+    float depthBias,
+    float invShadowRes
 ) {
     float4 lightClip = mul(lightVP, float4(biasedPos, 1.0));
     float3 ndc = lightClip.xyz / lightClip.w;
@@ -440,7 +447,7 @@ float sampleCascadePoisson8(
     float s = sin(angle);
     float c = cos(angle);
     float2x2 rot = float2x2(c, -s, s, c);
-    float2 radius = float2(spreadTexels / 2048.0, spreadTexels / 2048.0);
+    float2 radius = float2(spreadTexels * invShadowRes, spreadTexels * invShadowRes);
 
     float lit = 0.0;
     float totalW = 0.0;
@@ -462,7 +469,8 @@ float sampleCascadePoisson(
     float3 biasedPos,
     float2 screenPos,
     float spreadTexels,
-    float depthBias
+    float depthBias,
+    float invShadowRes
 ) {
     float4 lightClip = mul(lightVP, float4(biasedPos, 1.0));
     float3 ndc = lightClip.xyz / lightClip.w;
@@ -476,7 +484,7 @@ float sampleCascadePoisson(
     float s = sin(angle);
     float c = cos(angle);
     float2x2 rot = float2x2(c, -s, s, c);
-    float2 radius = float2(spreadTexels / 2048.0, spreadTexels / 2048.0);
+    float2 radius = float2(spreadTexels * invShadowRes, spreadTexels * invShadowRes);
 
     float lit = 0.0;
     float totalW = 0.0;
@@ -499,16 +507,17 @@ float sampleCascadeTiered(
     float2 screenPos,
     float spreadTexels,
     float depthBias,
-    float shadowTier
+    float shadowTier,
+    float invShadowRes
 ) {
     if (shadowTier < 0.5) {
         return 1.0;
     } else if (shadowTier < 1.5) {
-        return sampleCascadePCF4(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias);
+        return sampleCascadePCF4(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias, invShadowRes);
     } else if (shadowTier < 2.5) {
-        return sampleCascadePoisson8(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias);
+        return sampleCascadePoisson8(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias, invShadowRes);
     } else {
-        return sampleCascadePoisson(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias);
+        return sampleCascadePoisson(shadowMap, lightVP, biasedPos, screenPos, spreadTexels, depthBias, invShadowRes);
     }
 }
 

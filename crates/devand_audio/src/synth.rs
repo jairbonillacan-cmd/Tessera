@@ -25,10 +25,12 @@ pub enum SoundId {
     HotbarTick,
     InventoryOpen,
     InventoryClose,
+    ItemPickup,
+    ItemDrop,
 }
 
 impl SoundId {
-    pub const COUNT: usize = SoundMaterial::COUNT * 7 + 7;
+    pub const COUNT: usize = SoundMaterial::COUNT * 7 + 9;
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -47,6 +49,8 @@ impl SoundId {
             Self::HotbarTick => SoundMaterial::COUNT * 7 + 4,
             Self::InventoryOpen => SoundMaterial::COUNT * 7 + 5,
             Self::InventoryClose => SoundMaterial::COUNT * 7 + 6,
+            Self::ItemPickup => SoundMaterial::COUNT * 7 + 7,
+            Self::ItemDrop => SoundMaterial::COUNT * 7 + 8,
         }
     }
 
@@ -89,6 +93,8 @@ impl SoundId {
         list.push(Self::HotbarTick);
         list.push(Self::InventoryOpen);
         list.push(Self::InventoryClose);
+        list.push(Self::ItemPickup);
+        list.push(Self::ItemDrop);
         debug_assert_eq!(list.len(), Self::COUNT);
         list
     }
@@ -402,6 +408,8 @@ fn synthesize_clip(id: SoundId, sample_rate: u32, seed: u64) -> SoundClip {
         SoundId::HotbarTick => synth_hotbar_tick(sample_rate, &mut rng),
         SoundId::InventoryOpen => synth_inventory_toggle(sample_rate, true, &mut rng),
         SoundId::InventoryClose => synth_inventory_toggle(sample_rate, false, &mut rng),
+        SoundId::ItemPickup => synth_item_pickup(sample_rate, &mut rng),
+        SoundId::ItemDrop => synth_item_drop(sample_rate, &mut rng),
     };
 
     if room_wet > 0.0 {
@@ -1369,4 +1377,72 @@ fn synth_inventory_toggle(
         add_body_thump(&mut buf, sr, 0.018, 0.048, 128.0, 68.0, 72.0, 0.24);
         (buf, 0.46, 0.0, 2_600.0)
     }
+}
+
+fn synth_item_pickup(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f32) {
+    let sr = sample_rate as f32;
+    let p_var = rng.range(0.96, 1.05);
+    // Crisp, cheerful Minecraft-inspired upward bubble pop (~75 ms)
+    let mut buf = new_buf(sample_rate, 0.078);
+    add_soft_gurgle(
+        &mut buf,
+        sr,
+        0.002,
+        0.064,
+        420.0 * p_var,
+        880.0 * p_var,
+        0.82,
+    );
+    add_soft_gurgle(
+        &mut buf,
+        sr,
+        0.008,
+        0.050,
+        840.0 * p_var,
+        1_680.0 * p_var,
+        0.34,
+    );
+    add_noise_texture(
+        &mut buf,
+        sr,
+        0.0,
+        0.024,
+        FilterKind::BandPass,
+        1_550.0 * p_var,
+        1.1,
+        0.001,
+        140.0,
+        0.24,
+        rng,
+    );
+    (buf, 0.62, 0.03, 3_600.0)
+}
+
+fn synth_item_drop(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f32) {
+    let sr = sample_rate as f32;
+    let p_var = rng.range(0.95, 1.06);
+    // Soft airy toss swoosh + gentle wooden/cloth release thump (~95 ms)
+    let mut buf = new_buf(sample_rate, 0.095);
+    add_swept_noise(
+        &mut buf,
+        sr,
+        0.0,
+        0.085,
+        1_120.0 * p_var,
+        420.0 * p_var,
+        0.95,
+        0.64,
+        rng,
+    );
+    add_body_thump(
+        &mut buf,
+        sr,
+        0.006,
+        0.056,
+        180.0 * p_var,
+        95.0 * p_var,
+        62.0,
+        0.48,
+    );
+    (buf, 0.50, 0.03, 2_750.0)
 }

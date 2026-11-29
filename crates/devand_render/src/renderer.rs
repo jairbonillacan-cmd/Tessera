@@ -1,7 +1,8 @@
 use crate::atlas::{build_pbr_texture_suite, TILE_SIZE};
 use crate::avatar::{
-    build_animated_avatar, build_first_person_held_item_locked, AvatarRenderState, AvatarVertex,
-    FirstPersonItemState, AVATAR_MAX_VERTICES,
+    build_animated_avatar, build_dropped_items_mesh, build_first_person_held_item_locked,
+    AvatarRenderState, AvatarVertex, DroppedItemVisual, FirstPersonItemState, AVATAR_MAX_VERTICES,
+    DROPPED_ITEM_MAX_VERTICES,
 };
 use crate::chips::{BreakChipSystem, MAX_CHIP_VERTICES};
 use crate::clouds::{
@@ -32,7 +33,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
 
-const FRAMES_IN_FLIGHT: usize = 2;
+const FRAMES_IN_FLIGHT: usize = 3;
 const HDR_COLOR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const ATMOSPHERIC_PARTICLE_COUNT: u32 = 320;
 
@@ -113,6 +114,7 @@ struct FrameSync {
     desc_set: vk::DescriptorSet,
     line_vbuf: GpuBuffer,
     avatar_vbuf: GpuBuffer,
+    item_vbuf: GpuBuffer,
     chip_vbuf: GpuBuffer,
     has_timestamps: bool,
     last_submitted_serial: u64,
@@ -129,6 +131,8 @@ pub struct RenderSceneInput<'a> {
     pub bloom_strength: f32,
     pub render_distance_chunks: u32,
     pub wireframe_selection: Option<(Vec3, Vec3)>,
+    pub mining_target_box: Option<(Vec3, Vec3, f32, f32)>,
+    pub dropped_items: &'a [DroppedItemVisual],
     pub avatar: Option<AvatarRenderState>,
     pub fp_held_item: Option<FirstPersonItemState>,
     pub extra_lights: &'a [EmitterLight],
@@ -195,6 +199,7 @@ pub struct TesseraRenderer {
     egui_pass: EguiVulkanPass,
     pending_resize: Option<(u32, u32)>,
     pending_vsync: Option<bool>,
+    pending_render_scale: Option<f32>,
     minimized: bool,
     camera_underwater: bool,
     show_orbs: bool,
@@ -212,12 +217,20 @@ impl TesseraRenderer {
         width: u32,
         height: u32,
         vsync: bool,
+        render_scale: f32,
         workspace_root: &Path,
         shaders_dir: &Path,
     ) -> Result<Self> {
         let enable_validation = cfg!(debug_assertions);
         let ctx = VulkanContext::new(display_handle, window_handle, enable_validation)?;
-        let swapchain = Swapchain::new(&ctx, width, height, vsync, vk::SwapchainKHR::null())?;
+        let swapchain = Swapchain::new(
+            &ctx,
+            width,
+            height,
+            vsync,
+            render_scale,
+            vk::SwapchainKHR::null(),
+        )?;
 
         let cmd_pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(ctx.graphics_queue_family)
@@ -613,6 +626,13 @@ impl TesseraRenderer {
                 MemoryLocation::CpuToGpu,
                 "player_avatar",
             )?;
+            let item_vbuf = GpuBuffer::new(
+                &ctx,
+                (std::mem::size_of::<AvatarVertex>() * DROPPED_ITEM_MAX_VERTICES) as vk::DeviceSize,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                MemoryLocation::CpuToGpu,
+                "dropped_items",
+            )?;
             let chip_vbuf = GpuBuffer::new(
                 &ctx,
                 (std::mem::size_of::<VoxelVertex>() * MAX_CHIP_VERTICES) as vk::DeviceSize,
@@ -716,6 +736,7 @@ impl TesseraRenderer {
                 desc_set,
                 line_vbuf,
                 avatar_vbuf,
+                item_vbuf,
                 chip_vbuf,
                 has_timestamps: false,
                 last_submitted_serial: 0,
@@ -770,6 +791,7 @@ impl TesseraRenderer {
             egui_pass,
             pending_resize: None,
             pending_vsync: None,
+            pending_render_scale: None,
             minimized: false,
             camera_underwater: false,
             show_orbs: false,
@@ -872,6 +894,17 @@ impl TesseraRenderer {
     pub fn set_vsync(&mut self, vsync: bool) {
         if vsync != self.swapchain.vsync {
             self.pending_vsync = Some(vsync);
+        }
+    }
+
+    pub fn set_render_scale(&mut self, scale: f32) {
+        let clamped = if scale.is_finite() {
+            scale.clamp(0.45, 1.0)
+        } else {
+            1.0
+        };
+        if (clamped - self.swapchain.render_scale).abs() > 0.005 {
+            self.pending_render_scale = Some(clamped);
         }
     }
 
@@ -1070,6 +1103,18 @@ impl TesseraRenderer {
         );
     }
 
+    /// Spawns 5 tiny textured micro-chips popping off a block face on each Story mining strike.
+    pub fn spawn_mining_hit_sparks(
+        &mut self,
+        world_pos: Vec3,
+        normal: Vec3,
+        face_tiles: [u8; 6],
+        sky_light: f32,
+    ) {
+        self.break_chips
+            .spawn_mining_hit_sparks(world_pos, normal, face_tiles, sky_light);
+    }
+
     /// Backwards-compatible legacy break-chip helper (delegates to textured `VoxelVertex` chips
     /// lit with `self.player_sky_light` so chips stay authentically dark inside unlit caves).
     pub fn spawn_break_chips(&mut self, world_pos: Vec3, color_rgb: [f32; 3], is_micro: bool) {
@@ -1150,55 +1195,75 @@ impl TesseraRenderer {
         }
 
         let opaque_regions = props.build_opaque_regions();
-        self.prop_opaque_regions.reserve(opaque_regions.len());
-        for r in opaque_regions {
+        let cutout_regions = props.build_cutout_regions();
+
+        let mut items: Vec<(&[u8], vk::BufferUsageFlags, &str)> =
+            Vec::with_capacity((opaque_regions.len() + cutout_regions.len()) * 2);
+        let mut op_meta: Vec<(Vec3, Vec3, u32)> = Vec::with_capacity(opaque_regions.len());
+        let mut cut_meta: Vec<(Vec3, Vec3, u32)> = Vec::with_capacity(cutout_regions.len());
+
+        for r in &opaque_regions {
             if r.indices.is_empty() || r.vertices.is_empty() {
                 continue;
             }
+            items.push((
+                bytemuck::cast_slice(&r.vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                "props_opaque_region_vtx",
+            ));
+            items.push((
+                bytemuck::cast_slice(&r.indices),
+                vk::BufferUsageFlags::INDEX_BUFFER,
+                "props_opaque_region_idx",
+            ));
+            op_meta.push((r.min, r.max, r.indices.len() as u32));
+        }
+        for r in &cutout_regions {
+            if r.indices.is_empty() || r.vertices.is_empty() {
+                continue;
+            }
+            items.push((
+                bytemuck::cast_slice(&r.vertices),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                "props_cutout_region_vtx",
+            ));
+            items.push((
+                bytemuck::cast_slice(&r.indices),
+                vk::BufferUsageFlags::INDEX_BUFFER,
+                "props_cutout_region_idx",
+            ));
+            cut_meta.push((r.min, r.max, r.indices.len() as u32));
+        }
+
+        let buffers = GpuBuffer::new_device_local_batch(&self.ctx, &items)?;
+        let mut bufs = buffers.into_iter();
+
+        self.prop_opaque_regions.reserve(op_meta.len());
+        for (min, max, index_count) in op_meta {
+            let vertex_buffer = bufs.next().unwrap();
+            let index_buffer = bufs.next().unwrap();
             self.prop_opaque_regions.push(GpuPropRegion {
-                min: r.min,
-                max: r.max,
+                min,
+                max,
                 mesh: GpuMesh {
-                    vertex_buffer: GpuBuffer::new_device_local_with_data(
-                        &self.ctx,
-                        bytemuck::cast_slice(&r.vertices),
-                        vk::BufferUsageFlags::VERTEX_BUFFER,
-                        "props_opaque_region_vtx",
-                    )?,
-                    index_buffer: GpuBuffer::new_device_local_with_data(
-                        &self.ctx,
-                        bytemuck::cast_slice(&r.indices),
-                        vk::BufferUsageFlags::INDEX_BUFFER,
-                        "props_opaque_region_idx",
-                    )?,
-                    index_count: r.indices.len() as u32,
+                    vertex_buffer,
+                    index_buffer,
+                    index_count,
                 },
             });
         }
 
-        let cutout_regions = props.build_cutout_regions();
-        self.prop_cutout_regions.reserve(cutout_regions.len());
-        for r in cutout_regions {
-            if r.indices.is_empty() || r.vertices.is_empty() {
-                continue;
-            }
+        self.prop_cutout_regions.reserve(cut_meta.len());
+        for (min, max, index_count) in cut_meta {
+            let vertex_buffer = bufs.next().unwrap();
+            let index_buffer = bufs.next().unwrap();
             self.prop_cutout_regions.push(GpuPropRegion {
-                min: r.min,
-                max: r.max,
+                min,
+                max,
                 mesh: GpuMesh {
-                    vertex_buffer: GpuBuffer::new_device_local_with_data(
-                        &self.ctx,
-                        bytemuck::cast_slice(&r.vertices),
-                        vk::BufferUsageFlags::VERTEX_BUFFER,
-                        "props_cutout_region_vtx",
-                    )?,
-                    index_buffer: GpuBuffer::new_device_local_with_data(
-                        &self.ctx,
-                        bytemuck::cast_slice(&r.indices),
-                        vk::BufferUsageFlags::INDEX_BUFFER,
-                        "props_cutout_region_idx",
-                    )?,
-                    index_count: r.indices.len() as u32,
+                    vertex_buffer,
+                    index_buffer,
+                    index_count,
                 },
             });
         }
@@ -1206,61 +1271,108 @@ impl TesseraRenderer {
     }
 
     pub fn upload_chunk_mesh(&mut self, mesh: ChunkMesh) -> Result<()> {
-        if let Some(old) = self.chunk_meshes.remove(&mesh.chunk_coord) {
-            self.retire_chunk_mesh(old);
-        }
-        if mesh.indices.is_empty() && mesh.water_indices.is_empty() {
+        self.upload_chunk_meshes_batch(vec![mesh])
+    }
+
+    pub fn upload_chunk_meshes_batch(&mut self, meshes: Vec<ChunkMesh>) -> Result<()> {
+        if meshes.is_empty() {
             return Ok(());
         }
 
-        let solid_mesh = if !mesh.indices.is_empty() && !mesh.vertices.is_empty() {
-            Some(GpuMesh {
-                vertex_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
+        struct ChunkPlan {
+            coord: IVec3,
+            emitters: Vec<EmitterLight>,
+            solid_indices: u32,
+            water_indices: u32,
+        }
+
+        let mut non_empty: Vec<ChunkMesh> = Vec::with_capacity(meshes.len());
+        for mesh in meshes {
+            if let Some(old) = self.chunk_meshes.remove(&mesh.chunk_coord) {
+                self.retire_chunk_mesh(old);
+            }
+            if !mesh.indices.is_empty() || !mesh.water_indices.is_empty() {
+                non_empty.push(mesh);
+            }
+        }
+        if non_empty.is_empty() {
+            return Ok(());
+        }
+
+        let mut items: Vec<(&[u8], vk::BufferUsageFlags, &str)> =
+            Vec::with_capacity(non_empty.len() * 4);
+        let mut plans: Vec<ChunkPlan> = Vec::with_capacity(non_empty.len());
+
+        for mesh in &non_empty {
+            let solid_indices = if !mesh.indices.is_empty() && !mesh.vertices.is_empty() {
+                items.push((
                     bytemuck::cast_slice(&mesh.vertices),
                     vk::BufferUsageFlags::VERTEX_BUFFER,
                     "chunk_vtx",
-                )?,
-                index_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
+                ));
+                items.push((
                     bytemuck::cast_slice(&mesh.indices),
                     vk::BufferUsageFlags::INDEX_BUFFER,
                     "chunk_idx",
-                )?,
-                index_count: mesh.indices.len() as u32,
-            })
-        } else {
-            None
-        };
-
-        let water_mesh = if !mesh.water_indices.is_empty() && !mesh.water_vertices.is_empty() {
-            Some(GpuMesh {
-                vertex_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
+                ));
+                mesh.indices.len() as u32
+            } else {
+                0
+            };
+            let water_indices = if !mesh.water_indices.is_empty() && !mesh.water_vertices.is_empty()
+            {
+                items.push((
                     bytemuck::cast_slice(&mesh.water_vertices),
                     vk::BufferUsageFlags::VERTEX_BUFFER,
                     "chunk_water_vtx",
-                )?,
-                index_buffer: GpuBuffer::new_device_local_with_data(
-                    &self.ctx,
+                ));
+                items.push((
                     bytemuck::cast_slice(&mesh.water_indices),
                     vk::BufferUsageFlags::INDEX_BUFFER,
                     "chunk_water_idx",
-                )?,
-                index_count: mesh.water_indices.len() as u32,
-            })
-        } else {
-            None
-        };
+                ));
+                mesh.water_indices.len() as u32
+            } else {
+                0
+            };
+            plans.push(ChunkPlan {
+                coord: mesh.chunk_coord,
+                emitters: mesh.emitters.clone(),
+                solid_indices,
+                water_indices,
+            });
+        }
 
-        self.chunk_meshes.insert(
-            mesh.chunk_coord,
-            GpuChunkMesh {
-                mesh: solid_mesh,
-                water_mesh,
-                emitters: mesh.emitters,
-            },
-        );
+        let buffers = GpuBuffer::new_device_local_batch(&self.ctx, &items)?;
+        let mut bufs = buffers.into_iter();
+        for plan in plans {
+            let solid_mesh = if plan.solid_indices > 0 {
+                Some(GpuMesh {
+                    vertex_buffer: bufs.next().unwrap(),
+                    index_buffer: bufs.next().unwrap(),
+                    index_count: plan.solid_indices,
+                })
+            } else {
+                None
+            };
+            let water_mesh = if plan.water_indices > 0 {
+                Some(GpuMesh {
+                    vertex_buffer: bufs.next().unwrap(),
+                    index_buffer: bufs.next().unwrap(),
+                    index_count: plan.water_indices,
+                })
+            } else {
+                None
+            };
+            self.chunk_meshes.insert(
+                plan.coord,
+                GpuChunkMesh {
+                    mesh: solid_mesh,
+                    water_mesh,
+                    emitters: plan.emitters,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -1310,7 +1422,10 @@ impl TesseraRenderer {
         if self.minimized {
             return Ok(());
         }
-        if self.pending_resize.is_none() && self.pending_vsync.is_none() {
+        if self.pending_resize.is_none()
+            && self.pending_vsync.is_none()
+            && self.pending_render_scale.is_none()
+        {
             return Ok(());
         }
         // Query live surface capabilities first so a minimized (0,0) surface never thrashes swapchains!
@@ -1336,12 +1451,23 @@ impl TesseraRenderer {
             .take()
             .unwrap_or((self.swapchain.extent.width, self.swapchain.extent.height));
         let vsync = self.pending_vsync.take().unwrap_or(self.swapchain.vsync);
+        let render_scale = self
+            .pending_render_scale
+            .take()
+            .unwrap_or(self.swapchain.render_scale);
         if w == 0 || h == 0 {
             self.minimized = true;
             return Ok(());
         }
         self.ctx.wait_idle();
-        let new_swapchain = Swapchain::new(&self.ctx, w, h, vsync, self.swapchain.handle)?;
+        let new_swapchain = Swapchain::new(
+            &self.ctx,
+            w,
+            h,
+            vsync,
+            render_scale,
+            self.swapchain.handle,
+        )?;
         let old = std::mem::replace(&mut self.swapchain, new_swapchain);
         old.destroy(&self.ctx);
         self.update_post_descriptors();
@@ -1556,13 +1682,26 @@ impl TesseraRenderer {
                 effective_cloud_shadow,
                 near_radius - 2.5,
             ],
-            post_params: [effective_bloom, 0.48, tod_factor, underwater_factor],
+            post_params: [
+                effective_bloom,
+                1.0 / (SHADOW_MAP_SIZE as f32),
+                tod_factor,
+                underwater_factor,
+            ],
             quality_params: [
                 self.shader_tier as f32,
                 self.shadow_tier as f32,
                 self.cloud_tier as f32,
                 self.player_sky_light,
             ],
+            mining_box_min: input
+                .mining_target_box
+                .map(|(bmin, _, progress, _)| [bmin.x, bmin.y, bmin.z, progress.clamp(0.0, 1.0)])
+                .unwrap_or([0.0; 4]),
+            mining_box_max: input
+                .mining_target_box
+                .map(|(_, bmax, _, pulse)| [bmax.x, bmax.y, bmax.z, pulse.clamp(0.0, 1.0)])
+                .unwrap_or([0.0; 4]),
             lights: [crate::uniforms::PointLightGpu::zeroed(); crate::uniforms::MAX_POINT_LIGHTS],
         };
         let active_lights = pack_point_lights(input.camera.eye, &all_emitters, &mut ubo.lights);
@@ -1634,10 +1773,26 @@ impl TesseraRenderer {
             }
         };
 
+        let item_vtx_count = {
+            let verts = build_dropped_items_mesh(input.dropped_items);
+            if !verts.is_empty() {
+                let max_verts = (self.frames[f_idx].item_vbuf.size as usize)
+                    / std::mem::size_of::<AvatarVertex>();
+                let count = verts.len().min(max_verts);
+                self.frames[f_idx]
+                    .item_vbuf
+                    .write_bytes(bytemuck::cast_slice(&verts[..count]));
+                count as u32
+            } else {
+                0
+            }
+        };
+
         let cmd = self.frames[f_idx].cmd_buffer;
         let scene_set = self.frames[f_idx].desc_set;
         let line_vbuf_handle = self.frames[f_idx].line_vbuf.handle;
         let avatar_vbuf_handle = self.frames[f_idx].avatar_vbuf.handle;
+        let item_vbuf_handle = self.frames[f_idx].item_vbuf.handle;
         let chip_vbuf_handle = self.frames[f_idx].chip_vbuf.handle;
         let q_base = (f_idx * 2) as u32;
 
@@ -1884,6 +2039,7 @@ impl TesseraRenderer {
 
                 // Cast crisp real-time animated sun shadow from the 3rd-Person / Isometric explorer!
                 // Never cast shadows from the 1st-person foreground viewmodel (`input.avatar.is_none()`).
+                let mut bound_avatar_shadow = false;
                 if input.avatar.is_some() && avatar_vtx_count > 0 {
                     if !pushed_prop_origin {
                         self.ctx.device.cmd_push_constants(
@@ -1893,16 +2049,43 @@ impl TesseraRenderer {
                             0,
                             bytemuck::bytes_of(&zero_push),
                         );
+                        pushed_prop_origin = true;
                     }
                     self.ctx.device.cmd_bind_pipeline(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
                         self.avatar_shadow_pipeline,
                     );
+                    bound_avatar_shadow = true;
                     self.ctx
                         .device
                         .cmd_bind_vertex_buffers(cmd, 0, &[avatar_vbuf_handle], &[0]);
                     self.ctx.device.cmd_draw(cmd, avatar_vtx_count, 1, 0, 0);
+                    draw_calls += 1;
+                }
+
+                // Cast crisp near-cascade spinning ground shadows from physical 3D dropped items!
+                if cascade_idx < 0.5 && item_vtx_count > 0 {
+                    if !pushed_prop_origin {
+                        self.ctx.device.cmd_push_constants(
+                            cmd,
+                            self.scene_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytemuck::bytes_of(&zero_push),
+                        );
+                    }
+                    if !bound_avatar_shadow {
+                        self.ctx.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.avatar_shadow_pipeline,
+                        );
+                    }
+                    self.ctx
+                        .device
+                        .cmd_bind_vertex_buffers(cmd, 0, &[item_vbuf_handle], &[0]);
+                    self.ctx.device.cmd_draw(cmd, item_vtx_count, 1, 0, 0);
                     draw_calls += 1;
                 }
 
@@ -1931,9 +2114,9 @@ impl TesseraRenderer {
                 vk::ImageAspectFlags::COLOR,
             );
 
-            let hdr_color_att = if self.swapchain.msaa_samples != vk::SampleCountFlags::TYPE_1 {
+            let hdr_color_att = if let Some(ref msaa_hdr) = self.swapchain.msaa_hdr_color {
                 [vk::RenderingAttachmentInfo::default()
-                    .image_view(self.swapchain.msaa_hdr_color.view)
+                    .image_view(msaa_hdr.view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .resolve_mode(vk::ResolveModeFlags::AVERAGE)
                     .resolve_image_view(self.swapchain.hdr_resolved.view)
@@ -1968,18 +2151,30 @@ impl TesseraRenderer {
                         stencil: 0,
                     },
                 });
+            let scene_area = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.swapchain.scene_extent,
+            };
             let main_area = vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent: self.swapchain.extent,
             };
             let main_render = vk::RenderingInfo::default()
-                .render_area(main_area)
+                .render_area(scene_area)
                 .layer_count(1)
                 .color_attachments(&hdr_color_att)
                 .depth_attachment(&depth_att);
 
             self.ctx.device.cmd_begin_rendering(cmd, &main_render);
-            let viewport = vk::Viewport {
+            let scene_viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: self.swapchain.scene_extent.width as f32,
+                height: self.swapchain.scene_extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let main_viewport = vk::Viewport {
                 x: 0.0,
                 y: 0.0,
                 width: self.swapchain.extent.width as f32,
@@ -1987,8 +2182,8 @@ impl TesseraRenderer {
                 min_depth: 0.0,
                 max_depth: 1.0,
             };
-            self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            self.ctx.device.cmd_set_scissor(cmd, 0, &[main_area]);
+            self.ctx.device.cmd_set_viewport(cmd, 0, &[scene_viewport]);
+            self.ctx.device.cmd_set_scissor(cmd, 0, &[scene_area]);
             self.ctx.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -2154,6 +2349,31 @@ impl TesseraRenderer {
                 draw_calls += 1;
             }
 
+            // 2c-ii. Physical 3D Dropped Item Entities & Pickup Zip Animations (world depth [0.0, 1.0])
+            if item_vtx_count > 0 {
+                self.ctx.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.avatar_pipeline,
+                );
+                let item_push = ChunkPush {
+                    chunk_origin: [0.0, 0.0, 0.0, 0.0],
+                };
+                self.ctx.device.cmd_push_constants(
+                    cmd,
+                    self.scene_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&item_push),
+                );
+                self.ctx
+                    .device
+                    .cmd_bind_vertex_buffers(cmd, 0, &[item_vbuf_handle], &[0]);
+                self.ctx.device.cmd_draw(cmd, item_vtx_count, 1, 0, 0);
+                rendered_tris += (item_vtx_count / 3) as usize;
+                draw_calls += 1;
+            }
+
             // 2d. Articulated Voxel Explorer (TP/Iso) OR First-Person Camera-Locked 1:1 Held Item
             if avatar_vtx_count > 0 {
                 if is_fp_held_item {
@@ -2162,7 +2382,7 @@ impl TesseraRenderer {
                     let fp_viewport = vk::Viewport {
                         min_depth: 0.0,
                         max_depth: 0.02,
-                        ..viewport
+                        ..scene_viewport
                     };
                     self.ctx.device.cmd_set_viewport(cmd, 0, &[fp_viewport]);
                 }
@@ -2188,7 +2408,7 @@ impl TesseraRenderer {
                 rendered_tris += (avatar_vtx_count / 3) as usize;
                 draw_calls += 1;
                 if is_fp_held_item {
-                    self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
+                    self.ctx.device.cmd_set_viewport(cmd, 0, &[scene_viewport]);
                 }
             }
 
@@ -2553,7 +2773,7 @@ impl TesseraRenderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.post_pipeline,
             );
-            self.ctx.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            self.ctx.device.cmd_set_viewport(cmd, 0, &[main_viewport]);
             self.ctx.device.cmd_set_scissor(cmd, 0, &[main_area]);
             self.ctx.device.cmd_bind_descriptor_sets(
                 cmd,
@@ -2571,12 +2791,12 @@ impl TesseraRenderer {
                     } else {
                         0.0
                     },
-                    0.30,
+                    if self.shader_tier == 0 { 0.0 } else { 0.30 },
                     underwater_factor,
                 ],
                 texel: [
-                    1.0 / self.swapchain.extent.width.max(1) as f32,
-                    1.0 / self.swapchain.extent.height.max(1) as f32,
+                    1.0 / self.swapchain.scene_extent.width.max(1) as f32,
+                    1.0 / self.swapchain.scene_extent.height.max(1) as f32,
                     input.elapsed_secs,
                     0.0,
                 ],
@@ -2725,6 +2945,7 @@ impl TesseraRenderer {
             f.uniform_buffer.destroy(&self.ctx);
             f.line_vbuf.destroy(&self.ctx);
             f.avatar_vbuf.destroy(&self.ctx);
+            f.item_vbuf.destroy(&self.ctx);
             f.chip_vbuf.destroy(&self.ctx);
             unsafe {
                 self.ctx.device.destroy_semaphore(f.image_available, None);

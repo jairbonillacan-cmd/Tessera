@@ -681,7 +681,7 @@ impl LauncherApp {
             .stderr(Stdio::piped());
 
         #[cfg(target_os = "macos")]
-        if let Some(sdk_info) = configure_macos_vulkan_env(&mut cmd) {
+        if let Some(sdk_info) = configure_macos_vulkan_env(&mut cmd, &root_dir) {
             self.log(format!("[Vulkan/macOS] {sdk_info}"));
         }
 
@@ -1577,16 +1577,18 @@ fn checkbox_style(status: checkbox::Status) -> checkbox::Style {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn has_macos_vulkan_files(root: &Path) -> bool {
+    root.join("lib/libvulkan.1.dylib").is_file()
+        || root.join("share/vulkan/icd.d/MoltenVK_icd.json").is_file()
+        || root.join("etc/vulkan/icd.d/MoltenVK_icd.json").is_file()
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn detect_macos_vulkan_sdk_in(
     env_sdk: Option<&str>,
     home_dir: Option<&Path>,
     system_prefixes: &[&Path],
 ) -> Option<PathBuf> {
-    let has_vulkan_files = |root: &Path| {
-        root.join("lib/libvulkan.1.dylib").is_file()
-            || root.join("share/vulkan/icd.d/MoltenVK_icd.json").is_file()
-    };
-
     if let Some(sdk) = env_sdk.filter(|s| !s.trim().is_empty()) {
         let p = PathBuf::from(sdk);
         if p.is_dir() {
@@ -1600,7 +1602,7 @@ fn detect_macos_vulkan_sdk_in(
             let mut candidates: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path().join("macOS"))
-                .filter(|p| p.is_dir() && has_vulkan_files(p))
+                .filter(|p| p.is_dir() && has_macos_vulkan_files(p))
                 .collect();
             candidates.sort();
             if let Some(latest) = candidates.pop() {
@@ -1610,7 +1612,7 @@ fn detect_macos_vulkan_sdk_in(
     }
 
     for prefix in system_prefixes {
-        if has_vulkan_files(prefix) {
+        if has_macos_vulkan_files(prefix) {
             return Some(prefix.to_path_buf());
         }
     }
@@ -1618,33 +1620,69 @@ fn detect_macos_vulkan_sdk_in(
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn detect_macos_vulkan_sdk_for_workspace(
+    workspace_root: Option<&Path>,
+    env_sdk: Option<&str>,
+    home_dir: Option<&Path>,
+    system_prefixes: &[&Path],
+) -> Option<PathBuf> {
+    if let Some(root) = workspace_root {
+        let local = root.join("tools").join("vulkan");
+        if local.is_dir() && has_macos_vulkan_files(&local) {
+            return Some(local);
+        }
+    }
+    detect_macos_vulkan_sdk_in(env_sdk, home_dir, system_prefixes)
+}
+
 #[cfg(target_os = "macos")]
-fn configure_macos_vulkan_env(cmd: &mut Command) -> Option<String> {
+fn configure_macos_vulkan_env(cmd: &mut Command, root_dir: &Path) -> Option<String> {
     let env_sdk = std::env::var("VULKAN_SDK").ok();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let system_prefixes = [Path::new("/usr/local"), Path::new("/opt/homebrew")];
-    let sdk_root =
-        detect_macos_vulkan_sdk_in(env_sdk.as_deref(), home.as_deref(), &system_prefixes)?;
+    let local_sdk = root_dir.join("tools").join("vulkan");
+    let sdk_root = detect_macos_vulkan_sdk_for_workspace(
+        Some(root_dir),
+        env_sdk.as_deref(),
+        home.as_deref(),
+        &system_prefixes,
+    )?;
 
-    if env_sdk.as_deref().map_or(true, |v| v.trim().is_empty()) {
+    let using_local_sdk = sdk_root == local_sdk;
+    if using_local_sdk || env_sdk.as_deref().map_or(true, |v| v.trim().is_empty()) {
         cmd.env("VULKAN_SDK", &sdk_root);
     }
 
     let mut configured = vec![format!("SDK={}", sdk_root.display())];
 
     let lib_dir = sdk_root.join("lib");
-    if lib_dir.is_dir() && std::env::var_os("DYLD_LIBRARY_PATH").is_none() {
-        cmd.env("DYLD_LIBRARY_PATH", &lib_dir);
-        configured.push(format!("DYLD_LIBRARY_PATH={}", lib_dir.display()));
+    // Use DYLD_FALLBACK_LIBRARY_PATH (never DYLD_LIBRARY_PATH) so Apple's ImageIO
+    // never loads non-system image dylibs over system frameworks on macOS.
+    if lib_dir.is_dir() {
+        let existing = std::env::var("DYLD_FALLBACK_LIBRARY_PATH").ok();
+        let new_dyld = match existing.filter(|v| !v.is_empty()) {
+            Some(prev) if !prev.split(':').any(|p| Path::new(p) == lib_dir) => {
+                format!("{}:{prev}", lib_dir.display())
+            }
+            Some(prev) => prev,
+            None => lib_dir.display().to_string(),
+        };
+        cmd.env("DYLD_FALLBACK_LIBRARY_PATH", &new_dyld);
+        configured.push(format!("DYLD_FALLBACK_LIBRARY_PATH={new_dyld}"));
     }
 
-    if std::env::var_os("VK_ICD_FILENAMES").is_none()
-        && std::env::var_os("VK_DRIVER_FILES").is_none()
+    if using_local_sdk
+        || (std::env::var_os("VK_ICD_FILENAMES").is_none()
+            && std::env::var_os("VK_DRIVER_FILES").is_none())
     {
         let icd_candidates = [
             sdk_root.join("share/vulkan/icd.d/MoltenVK_icd.json"),
+            sdk_root.join("etc/vulkan/icd.d/MoltenVK_icd.json"),
             PathBuf::from("/usr/local/share/vulkan/icd.d/MoltenVK_icd.json"),
+            PathBuf::from("/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json"),
             PathBuf::from("/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json"),
+            PathBuf::from("/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json"),
         ];
         if let Some(icd) = icd_candidates.into_iter().find(|p| p.is_file()) {
             cmd.env("VK_ICD_FILENAMES", &icd);
@@ -1653,7 +1691,7 @@ fn configure_macos_vulkan_env(cmd: &mut Command) -> Option<String> {
     }
 
     let layers_dir = sdk_root.join("share/vulkan/explicit_layer.d");
-    if layers_dir.is_dir() && std::env::var_os("VK_LAYER_PATH").is_none() {
+    if layers_dir.is_dir() && (using_local_sdk || std::env::var_os("VK_LAYER_PATH").is_none()) {
         cmd.env("VK_LAYER_PATH", &layers_dir);
     }
 
@@ -1685,6 +1723,33 @@ mod tests {
         std::fs::create_dir_all(&env_dir).unwrap();
         let env_detected = detect_macos_vulkan_sdk_in(env_dir.to_str(), Some(&base), &[]);
         assert_eq!(env_detected, Some(env_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_vulkan_sdk_for_workspace_prefers_local_tools_vulkan() {
+        let base = std::env::temp_dir().join(format!(
+            "tessera_launcher_workspace_sdk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let local_icd = base.join("workspace/tools/vulkan/share/vulkan/icd.d");
+        let home_icd = base.join("home/VulkanSDK/1.4.309.0/macOS/share/vulkan/icd.d");
+        let env_dir = base.join("env_sdk");
+        std::fs::create_dir_all(&local_icd).unwrap();
+        std::fs::create_dir_all(&home_icd).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::write(local_icd.join("MoltenVK_icd.json"), "{}").unwrap();
+        std::fs::write(home_icd.join("MoltenVK_icd.json"), "{}").unwrap();
+
+        let detected = detect_macos_vulkan_sdk_for_workspace(
+            Some(&base.join("workspace")),
+            env_dir.to_str(),
+            Some(&base.join("home")),
+            &[],
+        );
+        assert_eq!(detected, Some(base.join("workspace/tools/vulkan")));
 
         let _ = std::fs::remove_dir_all(&base);
     }

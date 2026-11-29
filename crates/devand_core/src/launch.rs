@@ -16,6 +16,8 @@ pub struct LaunchOptions {
     pub sun_elev_override: Option<f32>,
     pub camera_mode_override: Option<u32>, // 0=FP, 1=TPBack, 2=TPFront, 3=Iso
     pub hold_slot_override: Option<usize>,
+    pub capture_frames: Option<u32>,
+    pub spawn_demo_drops: bool,
 }
 
 impl LaunchOptions {
@@ -97,6 +99,14 @@ impl LaunchOptions {
                     opts.hold_slot_override = args[i + 1].parse().ok();
                     i += 2;
                 }
+                "--capture-frames" if i + 1 < args.len() => {
+                    opts.capture_frames = args[i + 1].parse().ok();
+                    i += 2;
+                }
+                "--spawn-demo-drops" => {
+                    opts.spawn_demo_drops = true;
+                    i += 1;
+                }
                 _ => {
                     i += 1;
                 }
@@ -143,6 +153,13 @@ impl LaunchOptions {
         if let Some(rd) = self.render_distance {
             out.push("--render-distance".to_string());
             out.push(rd.to_string());
+        }
+        if let Some(cf) = self.capture_frames {
+            out.push("--capture-frames".to_string());
+            out.push(cf.to_string());
+        }
+        if self.spawn_demo_drops {
+            out.push("--spawn-demo-drops".to_string());
         }
         out
     }

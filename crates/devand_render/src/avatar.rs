@@ -2543,6 +2543,74 @@ fn wrap_angle(mut a: f32) -> f32 {
     a
 }
 
+/// Vertex budget for batched 3D PBR dropped item entities on the ground + pickup zip animations.
+pub const DROPPED_ITEM_MAX_VERTICES: usize = 24_576;
+
+/// Visual transform & stack size of a single 3D dropped item rendered via `avatar_pipeline`.
+#[derive(Debug, Clone, Copy)]
+pub struct DroppedItemVisual {
+    pub block: BlockId,
+    pub count: u32,
+    pub world_pos: Vec3,
+    pub yaw_rad: f32,
+    pub scale: f32,
+}
+
+/// Builds a batched 3D PBR vertex mesh for all visible dropped items (spinning & bobbing mini-blocks,
+/// sculpted sub-voxel composites, glowing hanging mini-lanterns, and crossed alpha-cutout flora).
+/// Renders Minecraft-inspired multi-item visual stacks:
+/// - `1` -> 1 mini-item
+/// - `2..=15` -> 2 clustered copies
+/// - `16..=31` -> 3 clustered copies
+/// - `32+` -> 4 clustered copies
+pub fn build_dropped_items_mesh(items: &[DroppedItemVisual]) -> Vec<AvatarVertex> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    const STACK_OFFSETS: [(Vec3, f32); 4] = [
+        (Vec3::ZERO, 0.0),
+        (Vec3::new(0.068, 0.022, -0.052), 0.38),
+        (Vec3::new(-0.062, 0.044, 0.048), -0.44),
+        (Vec3::new(0.015, 0.072, 0.062), 0.72),
+    ];
+
+    let mut out = Vec::with_capacity((items.len() * 144).min(DROPPED_ITEM_MAX_VERTICES));
+    for item in items {
+        if item.block.is_air() || item.count == 0 || item.scale <= 0.01 {
+            continue;
+        }
+        let copies: usize = match item.count {
+            0..=1 => 1,
+            2..=15 => 2,
+            16..=31 => 3,
+            _ => 4,
+        };
+        let scale_clamped = item.scale.clamp(0.05, 1.5);
+        let base_scale = 0.27 * scale_clamped;
+        let spin_rot = Mat4::from_rotation_y(item.yaw_rad);
+
+        for &(raw_off, yaw_off) in STACK_OFFSETS.iter().take(copies) {
+            if out.len() + 900 > DROPPED_ITEM_MAX_VERTICES {
+                return out;
+            }
+            let world_off = spin_rot.transform_vector3(raw_off * scale_clamped);
+            let center = item.world_pos + world_off;
+            let xf = Mat4::from_translation(center) * Mat4::from_rotation_y(item.yaw_rad + yaw_off);
+
+            if item.block == BlockId::AMBER_LANTERN {
+                let lantern_scale = base_scale * 0.92;
+                let bail_xf = xf * Mat4::from_translation(Vec3::Y * (0.58 * lantern_scale));
+                push_textured_hanging_lantern(&mut out, bail_xf, lantern_scale);
+            } else if item.block.is_flora() {
+                push_textured_flora_sprite(&mut out, xf, item.block, base_scale * 1.32);
+            } else {
+                push_textured_held_block(&mut out, xf, item.block, base_scale);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3099,5 +3167,72 @@ mod tests {
             pinch_gap < 0.030 && min_hand_to_pinch < 0.020 && min_flora_to_pinch < 0.19,
             "Pinched flora stem must sit tightly between index & thumb tips (pinch_gap={pinch_gap:.4}, hand_dist={min_hand_to_pinch:.4}, flora_dist={min_flora_to_pinch:.4})"
         );
+    }
+
+    #[test]
+    fn dropped_items_mesh_builds_single_stacks_composites_lanterns_and_flora() {
+        let v1 = build_dropped_items_mesh(&[DroppedItemVisual {
+            block: BlockId::STONE,
+            count: 1,
+            world_pos: Vec3::new(0.0, 16.25, 0.0),
+            yaw_rad: 0.4,
+            scale: 1.0,
+        }]);
+        let v8 = build_dropped_items_mesh(&[DroppedItemVisual {
+            block: BlockId::STONE,
+            count: 8,
+            world_pos: Vec3::new(0.0, 16.25, 0.0),
+            yaw_rad: 0.4,
+            scale: 1.0,
+        }]);
+        let v24 = build_dropped_items_mesh(&[DroppedItemVisual {
+            block: BlockId::STONE,
+            count: 24,
+            world_pos: Vec3::new(0.0, 16.25, 0.0),
+            yaw_rad: 0.4,
+            scale: 1.0,
+        }]);
+        let v64 = build_dropped_items_mesh(&[DroppedItemVisual {
+            block: BlockId::STONE,
+            count: 64,
+            world_pos: Vec3::new(0.0, 16.25, 0.0),
+            yaw_rad: 0.4,
+            scale: 1.0,
+        }]);
+        assert_eq!(v1.len(), 36, "Single cube drop should emit 36 vertices");
+        assert_eq!(v8.len(), 72, "Stack of 8 should emit 2 visual cubes (72 verts)");
+        assert_eq!(v24.len(), 108, "Stack of 24 should emit 3 visual cubes (108 verts)");
+        assert_eq!(v64.len(), 144, "Stack of 64 should emit 4 visual cubes (144 verts)");
+
+        let mixed = build_dropped_items_mesh(&[
+            DroppedItemVisual {
+                block: BlockId::AMBER_LANTERN,
+                count: 1,
+                world_pos: Vec3::new(1.0, 16.25, 0.0),
+                yaw_rad: 0.2,
+                scale: 1.0,
+            },
+            DroppedItemVisual {
+                block: BlockId::CARVED_PILLAR,
+                count: 18,
+                world_pos: Vec3::new(2.0, 16.25, 0.0),
+                yaw_rad: 1.1,
+                scale: 1.0,
+            },
+            DroppedItemVisual {
+                block: BlockId::BLUEBELL,
+                count: 3,
+                world_pos: Vec3::new(3.0, 16.25, 0.0),
+                yaw_rad: 2.0,
+                scale: 1.0,
+            },
+        ]);
+        assert!(!mixed.is_empty());
+        assert_eq!(mixed.len() % 3, 0);
+        assert!(mixed.len() <= DROPPED_ITEM_MAX_VERTICES);
+        for v in &mixed {
+            assert!(v.pos.iter().all(|c| c.is_finite()));
+            assert!(v.normal.iter().all(|c| c.is_finite()));
+        }
     }
 }

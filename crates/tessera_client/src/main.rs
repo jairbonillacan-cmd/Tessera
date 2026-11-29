@@ -23,7 +23,9 @@ use devand_core::world_meta::{
 };
 use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME, SIM_TICK_HZ, STUDIO_NAME};
 use devand_physics::{controller::CameraMatrices, CameraMode, MoveInput};
-use devand_render::{AvatarRenderState, FirstPersonItemState, RenderSceneInput, TesseraRenderer};
+use devand_render::{
+    AvatarRenderState, DroppedItemVisual, FirstPersonItemState, RenderSceneInput, TesseraRenderer,
+};
 use devand_voxel::{BlockId, EmitterLight};
 use glam::{Mat4, Vec3};
 use inventory::{InventoryState, HOTBAR_SIZE};
@@ -46,7 +48,18 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 const RMB_PLACE_REPEAT_SECS: f32 = 0.18;
 const LMB_MINE_SWING_SECS: f32 = 0.22;
+const FREEPLAY_BREAK_REPEAT_SECS: f32 = 0.16;
+const PICKUP_ZIP_SECS: f32 = 0.14;
 const TRACKPAD_SCROLL_STEP_PX: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy)]
+struct ActivePickupAnim {
+    block: BlockId,
+    count: u32,
+    from_pos: Vec3,
+    bob_phase: f32,
+    elapsed: f32,
+}
 
 /// Accumulates smooth continuous pixel-scroll deltas (macOS trackpad / Magic Mouse)
 /// and returns signed discrete hotbar steps (`+1` per `24 px` upward, `-1` per `24 px` downward).
@@ -119,7 +132,66 @@ fn build_skin_turntable_camera(
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_vulkan_icd_and_layers(
+    root_dir: &std::path::Path,
+) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
+    let local_sdk = root_dir.join("tools").join("vulkan");
+    if !local_sdk.is_dir() {
+        return None;
+    }
+    let icd_candidates = [
+        local_sdk.join("share/vulkan/icd.d/MoltenVK_icd.json"),
+        local_sdk.join("etc/vulkan/icd.d/MoltenVK_icd.json"),
+    ];
+    let icd = icd_candidates.into_iter().find(|p| p.is_file())?;
+    let layers_dir = local_sdk.join("share/vulkan/explicit_layer.d");
+    let layers = layers_dir.is_dir().then_some(layers_dir);
+    Some((local_sdk, icd, layers))
+}
+
+/// Ensures macOS Vulkan loader discovers the workspace-local `tools/vulkan` MoltenVK ICD and
+/// validation layers even if `tessera_client` is launched directly with an empty environment.
+/// Must be called once at the very beginning of `main()` before any worker threads are spawned.
+#[cfg(target_os = "macos")]
+fn ensure_macos_local_vulkan_env(root_dir: &std::path::Path) {
+    let Some((sdk, icd, layers_opt)) = resolve_macos_vulkan_icd_and_layers(root_dir) else {
+        return;
+    };
+    let has_valid_icd = std::env::var_os("VK_ICD_FILENAMES")
+        .is_some_and(|v| std::path::Path::new(&v).is_file())
+        || std::env::var_os("VK_DRIVER_FILES")
+            .is_some_and(|v| std::path::Path::new(&v).is_file());
+    if !has_valid_icd {
+        // SAFETY: Called strictly at single-threaded process startup in `main()` prior to
+        // initializing tracing, rayon, audio, or winit.
+        unsafe {
+            std::env::set_var("VK_ICD_FILENAMES", &icd);
+        }
+    }
+    let has_valid_sdk =
+        std::env::var_os("VULKAN_SDK").is_some_and(|v| std::path::Path::new(&v).is_dir());
+    if !has_valid_sdk {
+        unsafe {
+            std::env::set_var("VULKAN_SDK", &sdk);
+        }
+    }
+    if let Some(layers) = layers_opt {
+        let has_valid_layers =
+            std::env::var_os("VK_LAYER_PATH").is_some_and(|v| std::path::Path::new(&v).is_dir());
+        if !has_valid_layers {
+            unsafe {
+                std::env::set_var("VK_LAYER_PATH", &layers);
+            }
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let paths = AppPaths::discover();
+    #[cfg(target_os = "macos")]
+    ensure_macos_local_vulkan_env(&paths.root_dir);
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -127,7 +199,6 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let paths = AppPaths::discover();
     paths.ensure_runtime_dirs()?;
 
     let launch = LaunchOptions::from_env();
@@ -286,6 +357,38 @@ fn main() -> anyhow::Result<()> {
     // Pre-stream immediate chunks around any overridden spawn location
     sim.stream_chunks_around_player(96);
 
+    if launch.spawn_demo_drops {
+        if cli_game_mode.is_none() {
+            sim.set_game_mode(GameMode::Story);
+        }
+        let (p_pos, look) = {
+            let p = sim.player();
+            (p.pos, p.look_direction())
+        };
+        let mut fwd_xz = Vec3::new(look.x, 0.0, look.z);
+        if fwd_xz.length_squared() < 1e-4 {
+            fwd_xz = Vec3::NEG_Z;
+        } else {
+            fwd_xz = fwd_xz.normalize();
+        }
+        let right_xz = fwd_xz.cross(Vec3::Y).normalize_or_zero();
+        let showcase = [
+            (BlockId::STONE, 1u32, -1.05_f32, 2.05_f32),
+            (BlockId::WOOD, 8u32, -0.52_f32, 2.35_f32),
+            (BlockId::CARVED_PILLAR, 24u32, 0.0_f32, 2.55_f32),
+            (BlockId::AMBER_LANTERN, 1u32, 0.52_f32, 2.35_f32),
+            (BlockId::BLUEBELL, 3u32, 1.05_f32, 2.05_f32),
+        ];
+        for (block, count, side, dist) in showcase {
+            let pos = Vec3::new(
+                p_pos.x + fwd_xz.x * dist + right_xz.x * side,
+                p_pos.y + 0.55,
+                p_pos.z + fwd_xz.z * dist + right_xz.z * side,
+            );
+            sim.spawn_dropped_item_at(block, count, pos, Vec3::ZERO, 30.0);
+        }
+    }
+
     let open_skin_menu = cli_args.iter().any(|a| a == "--open-skin-menu");
     let open_skin_painter = cli_args.iter().any(|a| a == "--open-skin-painter");
     let open_skin_library = cli_args.iter().any(|a| a == "--open-skin-library");
@@ -416,6 +519,8 @@ fn main() -> anyhow::Result<()> {
         cursor_locked: false,
         pending_screenshot: None,
         auto_capture_path: launch.capture_path.map(PathBuf::from),
+        capture_frames_target: launch.capture_frames.unwrap_or(24).max(2),
+        pickup_anims: Vec::with_capacity(16),
         trigger_break_pending: cli_trigger_break,
         trigger_break_active: false,
         buoyant_wood_demo,
@@ -423,9 +528,15 @@ fn main() -> anyhow::Result<()> {
         mining_preview_swung: false,
         rendered_frames: 0,
         day_cycle_angle: 0.45,
+        water_ambience_timer: 1.0,
+        cached_water_ambience: (0.0, 0.0, 0.0),
+        init_error: None,
     };
 
     event_loop.run_app(&mut app)?;
+    if let Some(err) = app.init_error {
+        anyhow::bail!("Failed to initialize graphics: {err}");
+    }
     Ok(())
 }
 
@@ -470,6 +581,8 @@ struct TesseraApp {
     cursor_locked: bool,
     pending_screenshot: Option<PathBuf>,
     auto_capture_path: Option<PathBuf>,
+    capture_frames_target: u32,
+    pickup_anims: Vec<ActivePickupAnim>,
     trigger_break_pending: bool,
     trigger_break_active: bool,
     buoyant_wood_demo: bool,
@@ -477,6 +590,9 @@ struct TesseraApp {
     mining_preview_swung: bool,
     rendered_frames: u32,
     day_cycle_angle: f32,
+    water_ambience_timer: f32,
+    cached_water_ambience: (f32, f32, f32),
+    init_error: Option<String>,
 }
 
 impl TesseraApp {
@@ -535,6 +651,7 @@ impl TesseraApp {
     fn sync_renderer_quality(&mut self) {
         if let Some(r) = &mut self.renderer {
             r.set_vsync(self.settings.vsync);
+            r.set_render_scale(self.settings.render_scale);
             r.set_quality_tiers(
                 self.settings.shader_quality.as_tier_u32(),
                 self.settings.shadow_quality.as_tier_u32(),
@@ -633,10 +750,28 @@ impl TesseraApp {
                 SimSoundEvent::SwimStroke { pos } => {
                     self.audio.play_swim_stroke(pos);
                 }
+                SimSoundEvent::ItemPickup { pos, stack_count } => {
+                    let bonus = (stack_count.saturating_sub(1).min(16) as f32) * 0.012;
+                    self.audio.play_item_pickup(pos, bonus);
+                }
+                SimSoundEvent::ItemDrop { pos } => {
+                    self.audio.play_item_drop(pos);
+                }
             }
         }
 
+        for anim in self.sim.drain_pickup_anims() {
+            self.pickup_anims.push(ActivePickupAnim {
+                block: anim.block,
+                count: anim.count,
+                from_pos: anim.from_pos,
+                bob_phase: anim.bob_phase,
+                elapsed: 0.0,
+            });
+        }
+
         let chips = self.sim.drain_break_chips();
+        let sparks = self.sim.drain_hit_sparks();
         if let Some(renderer) = &mut self.renderer {
             for chip in chips {
                 renderer.spawn_block_shatter_fluid(
@@ -650,6 +785,14 @@ impl TesseraApp {
                     chip.restitution,
                     chip.density,
                     chip.water_surface_y,
+                );
+            }
+            for spark in sparks {
+                renderer.spawn_mining_hit_sparks(
+                    spark.pos,
+                    spark.normal,
+                    spark.face_tiles,
+                    spark.sky_light,
                 );
             }
         }
@@ -1088,7 +1231,14 @@ impl TesseraApp {
                     }
                 }
                 if self.lmb_held {
-                    if self.sim.step_mining(clamped_dt) {
+                    if self.sim.game_mode().is_freeplay() {
+                        self.lmb_repeat_timer -= clamped_dt;
+                        if self.lmb_repeat_timer <= 0.0 {
+                            self.lmb_repeat_timer = FREEPLAY_BREAK_REPEAT_SECS;
+                            self.sim.player_mut().trigger_arm_swing();
+                            let _ = self.sim.step_mining(clamped_dt);
+                        }
+                    } else if self.sim.step_mining(clamped_dt) {
                         self.sim.player_mut().trigger_arm_swing();
                         self.lmb_repeat_timer = LMB_MINE_SWING_SECS;
                     } else if self.sim.mining_progress() > 0.01 {
@@ -1102,6 +1252,12 @@ impl TesseraApp {
             } else {
                 self.clear_mouse_buttons();
             }
+
+            // Advance transient item-pickup zip animations strictly while Playing (freezes on pause!)
+            self.pickup_anims.retain_mut(|anim| {
+                anim.elapsed += clamped_dt;
+                anim.elapsed < PICKUP_ZIP_SECS
+            });
 
             // CLI deterministic mining-progress preview (applied after clear_mouse_buttons so auto-capture preserves the ring!)
             if let Some(preview) = self.mining_preview {
@@ -1152,8 +1308,8 @@ impl TesseraApp {
                 }
                 self.sim.props_dirty = false;
             }
-            for mesh in dirty_meshes {
-                if let Err(e) = renderer.upload_chunk_mesh(mesh) {
+            if !dirty_meshes.is_empty() {
+                if let Err(e) = renderer.upload_chunk_meshes_batch(dirty_meshes) {
                     error!("Chunk GPU upload error: {e:#}");
                 }
             }
@@ -1177,9 +1333,13 @@ impl TesseraApp {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(ppp);
+        let effective_ppp = (ppp * self.egui_ctx.zoom_factor()).max(0.5);
         raw_input.screen_rect = Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
-            egui::vec2(swap_w.max(1) as f32 / ppp, swap_h.max(1) as f32 / ppp),
+            egui::vec2(
+                swap_w.max(1) as f32 / effective_ppp,
+                swap_h.max(1) as f32 / effective_ppp,
+            ),
         ));
         self.brand.ensure_loaded(&self.egui_ctx, &self.paths.assets_dir);
         let mut actions = Vec::new();
@@ -1211,7 +1371,7 @@ impl TesseraApp {
                 let ready = if self.ui_state.screen == ScreenState::DevandIntro {
                     self.ui_state.intro_elapsed >= 1.9 && self.rendered_frames >= 12
                 } else {
-                    self.rendered_frames >= 24
+                    self.rendered_frames >= self.capture_frames_target
                 };
                 if ready {
                     active_capture = Some(auto_path.clone());
@@ -1459,12 +1619,76 @@ impl TesseraApp {
             );
             self.audio
                 .set_music_state(in_menu, self.settings.sun_elevation);
+            self.water_ambience_timer += clamped_dt;
             let (w_prox, w_flow, w_pan) = match self.ui_state.screen {
-                ScreenState::Playing => self.sim.sample_water_ambience(camera.eye, listener_right),
+                ScreenState::Playing => {
+                    if self.water_ambience_timer >= 0.10 {
+                        self.water_ambience_timer = 0.0;
+                        self.cached_water_ambience =
+                            self.sim.sample_water_ambience(camera.eye, listener_right);
+                    }
+                    self.cached_water_ambience
+                }
                 ScreenState::MainMenu | ScreenState::DevandIntro => (0.22, 0.12, 0.20),
                 ScreenState::Paused => (0.0, 0.0, 0.0),
             };
             self.audio.set_water_ambience(w_prox, w_flow, w_pan);
+
+            let mut dropped_visuals: Vec<DroppedItemVisual> = Vec::new();
+            if !skin_turntable_open {
+                let player_waist = {
+                    let p = self.sim.player();
+                    p.prev_pos.lerp(p.pos, alpha) + Vec3::Y * 0.85
+                };
+                dropped_visuals.reserve(self.sim.dropped_items().len() + self.pickup_anims.len());
+                for d in self.sim.dropped_items() {
+                    let interp = d.prev_pos.lerp(d.pos, alpha);
+                    let bob = (render_elapsed * 2.6 + d.bob_phase).sin() * 0.035 + 0.045;
+                    let yaw_rad = render_elapsed * 1.05 + d.bob_phase;
+                    let despawn_scale = (300.0 - d.age).clamp(0.0, 1.0);
+                    let world_pos = interp + Vec3::Y * bob;
+                    dropped_visuals.push(DroppedItemVisual {
+                        block: d.block,
+                        count: d.count,
+                        world_pos,
+                        yaw_rad,
+                        scale: despawn_scale,
+                    });
+                    if d.block == BlockId::AMBER_LANTERN || d.block == BlockId::LANTERN_POST {
+                        extra_lights.push(EmitterLight {
+                            world_pos: world_pos + Vec3::Y * 0.08,
+                            color: Vec3::new(1.0, 0.56, 0.16),
+                            radius: 8.5,
+                        });
+                    }
+                }
+                for anim in &self.pickup_anims {
+                    let u = (anim.elapsed / PICKUP_ZIP_SECS).clamp(0.0, 1.0);
+                    let ease = u * u;
+                    let world_pos = anim.from_pos.lerp(player_waist, ease);
+                    let yaw_rad = render_elapsed * 2.4 + anim.bob_phase;
+                    dropped_visuals.push(DroppedItemVisual {
+                        block: anim.block,
+                        count: anim.count,
+                        world_pos,
+                        yaw_rad,
+                        scale: 1.0 - 0.55 * ease,
+                    });
+                }
+            }
+
+            let mining_target_box = if !skin_turntable_open && self.sim.mining_progress() > 0.005 {
+                self.sim.aimed_hit.map(|h| {
+                    (
+                        h.selection_min,
+                        h.selection_max,
+                        self.sim.mining_progress(),
+                        self.sim.mining_hit_pulse(),
+                    )
+                })
+            } else {
+                None
+            };
 
             let scene_input = RenderSceneInput {
                 camera,
@@ -1477,6 +1701,8 @@ impl TesseraApp {
                 bloom_strength: self.settings.bloom_strength,
                 render_distance_chunks: self.settings.render_distance,
                 wireframe_selection,
+                mining_target_box,
+                dropped_items: &dropped_visuals,
                 avatar,
                 fp_held_item,
                 extra_lights: &extra_lights,
@@ -1508,21 +1734,41 @@ impl TesseraApp {
 
         self.handle_ui_actions(actions, event_loop);
 
-        // 5. Optional precision frame limiter when VSync is OFF and a specific FPS cap is selected
-        if !self.settings.vsync {
-            if let FpsLimit::Cap(cap) = self.settings.fps_limit {
-                if cap > 0 {
-                    let target = Duration::from_secs_f64(1.0 / cap as f64);
-                    let spent = frame_start.elapsed();
-                    if spent < target {
-                        let remaining = target - spent;
-                        if remaining > Duration::from_millis(2) {
-                            std::thread::sleep(remaining - Duration::from_millis(1));
-                        }
-                        while frame_start.elapsed() < target {
-                            std::hint::spin_loop();
-                        }
+        // 5. Frame limiter: cap paused screens at 30 FPS to keep thermals low, or apply user FPS cap when VSync is OFF
+        let effective_cap = if self.ui_state.screen == ScreenState::Paused
+            && self.auto_capture_path.is_none()
+        {
+            let user_cap = if !self.settings.vsync {
+                match self.settings.fps_limit {
+                    FpsLimit::Cap(cap) if cap > 0 => cap,
+                    _ => 30,
+                }
+            } else {
+                30
+            };
+            Some((user_cap.min(30), false))
+        } else if !self.settings.vsync {
+            match self.settings.fps_limit {
+                FpsLimit::Cap(cap) if cap > 0 => Some((cap, true)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((cap, spin_wait)) = effective_cap {
+            let target = Duration::from_secs_f64(1.0 / cap as f64);
+            let spent = frame_start.elapsed();
+            if spent < target {
+                let remaining = target - spent;
+                if spin_wait {
+                    if remaining > Duration::from_millis(2) {
+                        std::thread::sleep(remaining - Duration::from_millis(1));
                     }
+                    while frame_start.elapsed() < target {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    std::thread::sleep(remaining);
                 }
             }
         }
@@ -1547,23 +1793,49 @@ impl ApplicationHandler for TesseraApp {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
 
-        let window = Arc::new(
-            event_loop
-                .create_window(attrs)
-                .expect("Failed to create window"),
-        );
+        let window = match event_loop.create_window(attrs) {
+            Ok(win) => Arc::new(win),
+            Err(e) => {
+                error!("Failed to create window: {e:#}");
+                eprintln!("[Tessera] Failed to create window: {e:#}");
+                self.init_error = Some(format!("Failed to create window: {e:#}"));
+                event_loop.exit();
+                return;
+            }
+        };
         let phys = window.inner_size();
 
-        let mut renderer = TesseraRenderer::new(
-            window.display_handle().unwrap().as_raw(),
-            window.window_handle().unwrap().as_raw(),
+        let (display_handle, window_handle) =
+            match (window.display_handle(), window.window_handle()) {
+                (Ok(dh), Ok(wh)) => (dh.as_raw(), wh.as_raw()),
+                (Err(e), _) | (_, Err(e)) => {
+                    error!("Failed to acquire native window handles: {e:#}");
+                    eprintln!("[Tessera] Failed to acquire native window handles: {e:#}");
+                    self.init_error = Some(format!("Native window handle error: {e:#}"));
+                    event_loop.exit();
+                    return;
+                }
+            };
+
+        let mut renderer = match TesseraRenderer::new(
+            display_handle,
+            window_handle,
             phys.width.max(1),
             phys.height.max(1),
             self.settings.vsync,
+            self.settings.render_scale,
             &self.paths.root_dir,
             &self.paths.shaders_dir,
-        )
-        .expect("Failed to initialize Vulkan 1.3/1.4 renderer");
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                error!("Failed to initialize Vulkan 1.3/1.4 renderer: {e:#}");
+                eprintln!("[Tessera] Failed to initialize Vulkan 1.3/1.4 renderer: {e:#}");
+                self.init_error = Some(format!("Failed to initialize Vulkan 1.3/1.4 renderer: {e:#}"));
+                event_loop.exit();
+                return;
+            }
+        };
         renderer.set_quality_tiers(
             self.settings.shader_quality.as_tier_u32(),
             self.settings.shadow_quality.as_tier_u32(),
@@ -1627,10 +1899,11 @@ impl ApplicationHandler for TesseraApp {
                     r.request_resize(size.width, size.height);
                 }
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                // Keep macOS Retina 2x <-> 1x monitor moves crisp and 1:1 with Vulkan physical backing pixels.
-                self.egui_ctx
-                    .set_pixels_per_point((scale_factor as f32).max(0.5));
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // `egui_winit::on_window_event` already updates `native_pixels_per_point`.
+                // Avoid calling `egui_ctx.set_pixels_per_point(scale_factor)`, which mutates
+                // `zoom_factor` relative to the previous frame's native PPP and double-scales
+                // Retina 2x UI to 4x on macOS startup / monitor moves.
                 if let (Some(win), Some(r)) = (&self.window, &mut self.renderer) {
                     let phys = win.inner_size();
                     r.request_resize(phys.width, phys.height);
@@ -1639,7 +1912,7 @@ impl ApplicationHandler for TesseraApp {
             WindowEvent::Focused(false) => {
                 self.turntable_dragging = false;
                 self.clear_mouse_buttons();
-                if self.ui_state.screen == ScreenState::Playing {
+                if self.ui_state.screen == ScreenState::Playing && self.auto_capture_path.is_none() {
                     self.enter_pause();
                 } else {
                     self.keys_down.clear();
@@ -1826,6 +2099,18 @@ impl ApplicationHandler for TesseraApp {
                             self.request_fly_toggle();
                         } else if self.matches_action(ControlAction::Jump, code) {
                             self.jump_just_pressed = true;
+                        } else if !(self.keys_down.contains(&KeyCode::SuperLeft)
+                            || self.keys_down.contains(&KeyCode::SuperRight))
+                            && self.matches_action(ControlAction::DropItem, code)
+                        {
+                            let entire_stack = self.keys_down.contains(&KeyCode::ControlLeft)
+                                || self.keys_down.contains(&KeyCode::ControlRight);
+                            let block = self.selected_block();
+                            if self.sim.drop_held_item(block, entire_stack) {
+                                self.sim.player_mut().trigger_arm_swing();
+                                self.sync_inventory_survival();
+                                self.dispatch_sim_events();
+                            }
                         } else {
                             let new_slot = match code {
                                 KeyCode::Digit1 => Some(0),
@@ -1898,7 +2183,11 @@ impl ApplicationHandler for TesseraApp {
                     match button {
                         MouseButton::Left => {
                             self.lmb_held = true;
-                            self.lmb_repeat_timer = LMB_MINE_SWING_SECS;
+                            self.lmb_repeat_timer = if self.sim.game_mode().is_freeplay() {
+                                FREEPLAY_BREAK_REPEAT_SECS
+                            } else {
+                                LMB_MINE_SWING_SECS
+                            };
                             self.sim.player_mut().trigger_arm_swing();
                             if self.sim.step_mining(0.016) {
                                 self.sync_inventory_survival();
@@ -2149,5 +2438,27 @@ mod tests {
         // Larger flick steps proportionally
         assert_eq!(consume_pixel_scroll(&mut accum, 50.0), 2);
         assert!((accum - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn macos_local_vulkan_resolver_finds_icd_and_layers_in_tools() {
+        let base = std::env::temp_dir().join(format!(
+            "tessera_client_local_vk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let icd_dir = base.join("tools/vulkan/share/vulkan/icd.d");
+        let layers_dir = base.join("tools/vulkan/share/vulkan/explicit_layer.d");
+        std::fs::create_dir_all(&icd_dir).unwrap();
+        std::fs::create_dir_all(&layers_dir).unwrap();
+        let icd_file = icd_dir.join("MoltenVK_icd.json");
+        std::fs::write(&icd_file, "{}").unwrap();
+
+        let resolved = resolve_macos_vulkan_icd_and_layers(&base);
+        assert_eq!(
+            resolved,
+            Some((base.join("tools/vulkan"), icd_file, Some(layers_dir)))
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

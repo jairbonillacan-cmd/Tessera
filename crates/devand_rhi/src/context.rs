@@ -58,6 +58,19 @@ pub fn choose_msaa_samples(supported_color_and_depth: vk::SampleCountFlags) -> v
     }
 }
 
+/// On macOS Apple Silicon (Retina HiDPI TBDR via MoltenVK), prefer 1x scene rendering
+/// to avoid 4x HDR16F MSAA memory/resolve overhead; discrete desktop GPUs use up to 4x MSAA.
+pub fn choose_platform_msaa_samples(
+    supported_color_and_depth: vk::SampleCountFlags,
+    is_macos: bool,
+) -> vk::SampleCountFlags {
+    if is_macos {
+        vk::SampleCountFlags::TYPE_1
+    } else {
+        choose_msaa_samples(supported_color_and_depth)
+    }
+}
+
 /// Returns ordered candidate paths for `libvulkan.1.dylib` on macOS (used when Finder launches
 /// omit `DYLD_LIBRARY_PATH`).
 pub fn macos_vulkan_loader_candidates(
@@ -87,11 +100,45 @@ pub fn macos_vulkan_loader_candidates(
     out
 }
 
+/// Walks ancestors of `start_dir` looking for a workspace-local `tools/vulkan/lib/libvulkan.1.dylib`.
+pub fn find_workspace_vulkan_loader(start_dir: &std::path::Path) -> Option<PathBuf> {
+    for dir in start_dir.ancestors() {
+        let candidate = dir
+            .join("tools")
+            .join("vulkan")
+            .join("lib")
+            .join("libvulkan.1.dylib");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn load_macos_fallback_entry(default_err: ash::LoadingError) -> Result<ash::Entry> {
     let sdk_env = std::env::var("VULKAN_SDK").ok();
     let home_env = std::env::var("HOME").ok();
-    for candidate in macos_vulkan_loader_candidates(sdk_env.as_deref(), home_env.as_deref()) {
+    let mut candidates = Vec::new();
+    if let Some(local) = std::env::current_dir()
+        .ok()
+        .and_then(|d| find_workspace_vulkan_loader(&d))
+    {
+        candidates.push(local);
+    }
+    if let Some(local) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().and_then(find_workspace_vulkan_loader))
+    {
+        if !candidates.contains(&local) {
+            candidates.push(local);
+        }
+    }
+    candidates.extend(macos_vulkan_loader_candidates(
+        sdk_env.as_deref(),
+        home_env.as_deref(),
+    ));
+    for candidate in candidates {
         if candidate.is_file() {
             match unsafe { ash::Entry::load_from(&candidate) } {
                 Ok(entry) => {
@@ -365,9 +412,10 @@ impl VulkanContext {
             let timestamp_period_ns = props.limits.timestamp_period;
             let supports_timestamps = timestamp_period_ns > 0.0
                 && families[gfx_idx as usize].timestamp_valid_bits > 0;
-            let scene_msaa_samples = choose_msaa_samples(
+            let scene_msaa_samples = choose_platform_msaa_samples(
                 props.limits.framebuffer_color_sample_counts
                     & props.limits.framebuffer_depth_sample_counts,
+                cfg!(target_os = "macos"),
             );
 
             let mut score = match props.device_type {
@@ -626,6 +674,24 @@ mod tests {
             choose_msaa_samples(vk::SampleCountFlags::TYPE_1),
             vk::SampleCountFlags::TYPE_1
         );
+        assert_eq!(
+            choose_platform_msaa_samples(
+                vk::SampleCountFlags::TYPE_1
+                    | vk::SampleCountFlags::TYPE_2
+                    | vk::SampleCountFlags::TYPE_4,
+                true,
+            ),
+            vk::SampleCountFlags::TYPE_1
+        );
+        assert_eq!(
+            choose_platform_msaa_samples(
+                vk::SampleCountFlags::TYPE_1
+                    | vk::SampleCountFlags::TYPE_2
+                    | vk::SampleCountFlags::TYPE_4,
+                false,
+            ),
+            vk::SampleCountFlags::TYPE_4
+        );
     }
 
     #[test]
@@ -641,5 +707,22 @@ mod tests {
         assert!(paths
             .iter()
             .any(|p| p == &PathBuf::from("/opt/homebrew/lib/libvulkan.1.dylib")));
+    }
+
+    #[test]
+    fn workspace_vulkan_loader_walks_ancestors_to_tools_vulkan() {
+        let base = std::env::temp_dir().join(format!(
+            "devand_rhi_workspace_vk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let loader = base.join("tools/vulkan/lib/libvulkan.1.dylib");
+        let nested = base.join("target/release");
+        std::fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&loader, b"").unwrap();
+
+        assert_eq!(find_workspace_vulkan_loader(&nested), Some(loader));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

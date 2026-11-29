@@ -53,44 +53,88 @@ impl GpuBuffer {
         usage: vk::BufferUsageFlags,
         name: &str,
     ) -> Result<Self> {
-        let size = bytes.len().max(16) as vk::DeviceSize;
+        let mut buffers = Self::new_device_local_batch(ctx, &[(bytes, usage, name)])?;
+        Ok(buffers.pop().expect("single batch upload yields one buffer"))
+    }
+
+    /// Uploads multiple vertex/index buffers in ONE combined staging allocation and ONE
+    /// `immediate_submit()` fence wait, avoiding N*2 CPU/GPU pipeline stalls during chunk streaming.
+    pub fn new_device_local_batch(
+        ctx: &VulkanContext,
+        items: &[(&[u8], vk::BufferUsageFlags, &str)],
+    ) -> Result<Vec<Self>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut offsets: Vec<(vk::DeviceSize, vk::DeviceSize)> = Vec::with_capacity(items.len());
+        let mut total_staging: vk::DeviceSize = 0;
+        for (bytes, _, _) in items {
+            let aligned_off = (total_staging + 15) & !15;
+            let len = bytes.len() as vk::DeviceSize;
+            offsets.push((aligned_off, len));
+            total_staging = aligned_off + len.max(16);
+        }
+
         let mut staging = Self::new(
             ctx,
-            size,
+            total_staging.max(16),
             vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::CpuToGpu,
-            "staging_upload",
+            "staging_upload_batch",
         )?;
-        staging.write_bytes(bytes);
-
-        let dst = match Self::new(
-            ctx,
-            size,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-            name,
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                staging.destroy(ctx);
-                return Err(e);
+        if let Some(alloc) = &mut staging.allocation {
+            if let Some(slice) = alloc.mapped_slice_mut() {
+                for ((bytes, _, _), &(off, len)) in items.iter().zip(&offsets) {
+                    if len > 0 {
+                        let o = off as usize;
+                        slice[o..o + bytes.len()].copy_from_slice(bytes);
+                    }
+                }
             }
-        };
+        }
+
+        let mut dsts: Vec<Self> = Vec::with_capacity(items.len());
+        for (bytes, usage, name) in items {
+            let size = bytes.len().max(16) as vk::DeviceSize;
+            match Self::new(
+                ctx,
+                size,
+                *usage | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+                name,
+            ) {
+                Ok(d) => dsts.push(d),
+                Err(e) => {
+                    staging.destroy(ctx);
+                    for d in dsts {
+                        d.destroy(ctx);
+                    }
+                    return Err(e);
+                }
+            }
+        }
 
         let submit_res = ctx.immediate_submit(|cmd| {
-            let region = vk::BufferCopy::default().size(bytes.len() as vk::DeviceSize);
-            unsafe {
-                ctx.device
-                    .cmd_copy_buffer(cmd, staging.handle, dst.handle, &[region]);
+            for ((dst, _), &(off, len)) in dsts.iter().zip(items).zip(&offsets) {
+                if len > 0 {
+                    let region = vk::BufferCopy::default().src_offset(off).size(len);
+                    unsafe {
+                        ctx.device
+                            .cmd_copy_buffer(cmd, staging.handle, dst.handle, &[region]);
+                    }
+                }
             }
         });
 
         staging.destroy(ctx);
         if let Err(e) = submit_res {
-            dst.destroy(ctx);
+            for d in dsts {
+                d.destroy(ctx);
+            }
             return Err(e);
         }
-        Ok(dst)
+        Ok(dsts)
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) {
@@ -142,6 +186,8 @@ impl GpuImage {
         let mut usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
         if sampled {
             usage |= vk::ImageUsageFlags::SAMPLED;
+        } else {
+            usage |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
         }
 
         let info = vk::ImageCreateInfo::default()
@@ -304,6 +350,8 @@ impl GpuImage {
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
         if sampled {
             usage |= vk::ImageUsageFlags::SAMPLED;
+        } else {
+            usage |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
         }
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)

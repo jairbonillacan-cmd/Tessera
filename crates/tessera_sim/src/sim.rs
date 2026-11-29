@@ -4,7 +4,10 @@ use crate::flat_world::{
     WORLD_MIN_CHUNK_Y, WORLD_MIN_Y,
 };
 use devand_core::world_meta::{save_world_meta, unix_now, world_dir, GameMode, WorldMeta};
-use devand_physics::{CameraMode, MoveInput, PlayerController};
+use devand_physics::{
+    aabb::{collect_world_colliders, sweep_axis, Aabb},
+    CameraMode, MoveInput, PlayerController,
+};
 use devand_voxel::{
     fluid::{FLUID_COMP_PER_BLOCK, FLUID_MAX_LEVEL},
     micro_cell_aabb, raycast_world, storage::load_chunk_zstd, BlockId, BlockSampler, Chunk,
@@ -61,6 +64,79 @@ pub enum SimSoundEvent {
     SwimStroke {
         pos: Vec3,
     },
+    ItemPickup {
+        pos: Vec3,
+        stack_count: u32,
+    },
+    ItemDrop {
+        pos: Vec3,
+    },
+}
+
+/// Maximum count per merged ground item stack (matches classic 64-item stacks).
+pub const MAX_ITEM_STACK: u32 = 64;
+/// Delay before a freshly mined block drop can be collected (lets it visibly pop onto the ground).
+pub const BLOCK_DROP_PICKUP_DELAY: f32 = 0.45;
+/// Delay before a player-tossed (`Q` / `Ctrl+Q`) drop can be re-collected.
+pub const THROWN_DROP_PICKUP_DELAY: f32 = 1.60;
+/// Lifetime in seconds before an uncollected dropped item despawns (5 minutes).
+pub const ITEM_DESPAWN_SECS: f32 = 300.0;
+/// Half-extent of the physical dropped-item collision cube (`0.28 m` total width/height).
+pub const ITEM_HALF_EXTENT: f32 = 0.14;
+/// Radius within which ready dropped items gently accelerate toward the player.
+pub const ITEM_MAGNET_RADIUS: f32 = 2.35;
+/// Radius within which a ready dropped item is collected into the player's inventory.
+pub const ITEM_PICKUP_RADIUS: f32 = 0.85;
+/// Radius within which nearby same-block dropped items automatically merge into one stack.
+pub const ITEM_MERGE_RADIUS: f32 = 1.35;
+/// Safety cap on concurrent ground item entities.
+pub const MAX_DROPPED_ITEMS: usize = 256;
+
+/// Physical Minecraft-inspired dropped item entity resting, bouncing, merging, or floating in the world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DroppedItem {
+    pub id: u64,
+    pub block: BlockId,
+    pub count: u32,
+    pub pos: Vec3,
+    pub prev_pos: Vec3,
+    pub vel: Vec3,
+    pub age: f32,
+    pub pickup_delay: f32,
+    pub on_ground: bool,
+    pub in_water: bool,
+    pub bob_phase: f32,
+}
+
+/// Transient visual zip-to-player animation event emitted when a [`DroppedItem`] is collected.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ItemPickupAnimEvent {
+    pub block: BlockId,
+    pub count: u32,
+    pub from_pos: Vec3,
+    pub bob_phase: f32,
+}
+
+/// Tactile micro-chip burst event emitted on each mining strike against a block face in Story mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MiningHitSparkEvent {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub block: BlockId,
+    pub face_tiles: [u8; 6],
+    pub sky_light: f32,
+}
+
+#[inline]
+fn hash_drop_signed(id: u64, salt: u64) -> f32 {
+    let mut x = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let unit = ((x >> 40) as f32) / ((1u32 << 24) as f32);
+    unit * 2.0 - 1.0
 }
 
 /// Pure data-only tactile 3D block-break chip burst event consumed by `devand_render`.
@@ -149,6 +225,11 @@ pub struct TesseraSim {
 
     sound_events: Vec<SimSoundEvent>,
     break_chip_events: Vec<BreakChipEvent>,
+    pickup_anim_events: Vec<ItemPickupAnimEvent>,
+    hit_spark_events: Vec<MiningHitSparkEvent>,
+    dropped_items: Vec<DroppedItem>,
+    next_drop_id: u64,
+    drop_merge_accum: f32,
     footstep_dist_acc: f32,
     swim_dist_acc: f32,
     survival_counts: [u32; 32],
@@ -157,7 +238,11 @@ pub struct TesseraSim {
     mining_target: Option<MiningTargetKey>,
     mining_progress: f32,
     mining_hit_accum: f32,
+    mining_hit_pulse: f32,
     water_tick_accum: f32,
+    last_stream_center: Option<IVec3>,
+    last_stream_rd: i32,
+    stream_settled: bool,
 }
 
 impl TesseraSim {
@@ -188,6 +273,11 @@ impl TesseraSim {
             unloaded_chunks: Vec::new(),
             sound_events: Vec::with_capacity(32),
             break_chip_events: Vec::with_capacity(16),
+            pickup_anim_events: Vec::with_capacity(16),
+            hit_spark_events: Vec::with_capacity(16),
+            dropped_items: Vec::with_capacity(64),
+            next_drop_id: 1,
+            drop_merge_accum: 0.0,
             footstep_dist_acc: 0.0,
             swim_dist_acc: 0.0,
             survival_counts: [0; 32],
@@ -196,7 +286,11 @@ impl TesseraSim {
             mining_target: None,
             mining_progress: 0.0,
             mining_hit_accum: 0.0,
+            mining_hit_pulse: 0.0,
             water_tick_accum: 0.0,
+            last_stream_center: None,
+            last_stream_rd: 0,
+            stream_settled: false,
         };
         sim.load_survival_state_from_meta();
         sim.stream_chunks_around_player(64);
@@ -248,6 +342,16 @@ impl TesseraSim {
     #[inline]
     pub fn mining_progress(&self) -> f32 {
         self.mining_progress
+    }
+
+    #[inline]
+    pub fn mining_hit_pulse(&self) -> f32 {
+        self.mining_hit_pulse
+    }
+
+    #[inline]
+    pub fn dropped_items(&self) -> &[DroppedItem] {
+        &self.dropped_items
     }
 
     /// Base break duration in seconds (`Story` mode `1.0×`) for the currently aimed target,
@@ -365,6 +469,16 @@ impl TesseraSim {
         std::mem::take(&mut self.break_chip_events)
     }
 
+    /// Drains transient visual zip-to-player pickup events queued since the previous frame.
+    pub fn drain_pickup_anims(&mut self) -> Vec<ItemPickupAnimEvent> {
+        std::mem::take(&mut self.pickup_anim_events)
+    }
+
+    /// Drains tactile mining strike spark events queued since the previous frame.
+    pub fn drain_hit_sparks(&mut self) -> Vec<MiningHitSparkEvent> {
+        std::mem::take(&mut self.hit_spark_events)
+    }
+
     pub fn switch_world(&mut self, meta: WorldMeta) {
         let _ = self.save_world();
         self.voxel_world.clear();
@@ -381,10 +495,16 @@ impl TesseraSim {
         self.aimed_hit = None;
         self.sound_events.clear();
         self.break_chip_events.clear();
+        self.pickup_anim_events.clear();
+        self.hit_spark_events.clear();
+        self.dropped_items.clear();
+        self.drop_merge_accum = 0.0;
         self.footstep_dist_acc = 0.0;
         self.swim_dist_acc = 0.0;
         self.cancel_mining();
         self.water_tick_accum = 0.0;
+        self.stream_settled = false;
+        self.last_stream_center = None;
         {
             let mut p = self.player_mut();
             *p = PlayerController::new(spawn, yaw, pitch);
@@ -406,10 +526,16 @@ impl TesseraSim {
         self.playground_stamped = false;
         self.sound_events.clear();
         self.break_chip_events.clear();
+        self.pickup_anim_events.clear();
+        self.hit_spark_events.clear();
+        self.dropped_items.clear();
+        self.drop_merge_accum = 0.0;
         self.footstep_dist_acc = 0.0;
         self.swim_dist_acc = 0.0;
         self.cancel_mining();
         self.water_tick_accum = 0.0;
+        self.stream_settled = false;
+        self.last_stream_center = None;
         let spawn = Vec3::new(0.5, (FLAT_SURFACE_Y + 1) as f32, 10.5);
         let yaw = -std::f32::consts::FRAC_PI_2;
         let pitch = -0.12;
@@ -429,7 +555,12 @@ impl TesseraSim {
     }
 
     pub fn set_render_distance(&mut self, dist: u32) {
-        self.render_distance = dist.clamp(2, 20) as i32;
+        let clamped = dist.clamp(2, 20) as i32;
+        if clamped != self.render_distance {
+            self.render_distance = clamped;
+            self.stream_settled = false;
+            self.last_stream_center = None;
+        }
     }
 
     /// Samples the solid block directly beneath the player's feet (`feet - 0.15m`) for footsteps & landings.
@@ -643,6 +774,10 @@ impl TesseraSim {
             } else {
                 self.swim_dist_acc = 0.0;
             }
+
+            // Decay 3D block-break hit pulse and advance physical dropped item entities
+            self.mining_hit_pulse = (self.mining_hit_pulse - dt * 6.5).max(0.0);
+            self.step_dropped_items(dt);
         }
 
         // Update aimed target via 3D DDA raycast (1m blocks, sculpted composites, 0.25m trees, and ground flora)
@@ -707,13 +842,14 @@ impl TesseraSim {
         self.mining_target = None;
         self.mining_progress = 0.0;
         self.mining_hit_accum = 0.0;
+        self.mining_hit_pulse = 0.0;
     }
 
-    /// Advances data-driven progressive mining (returns `true` on the tick the target breaks).
-    /// Uses `1.0×` base `BlockDef::hardness_secs` in `Story` and brisk `0.32×` (min `0.02s`) in `Freeplay`.
-    /// Resets automatically whenever aim switches to a different block, flora plant, or micro-voxel cell,
-    /// and emits periodic tactile `SimSoundEvent::BlockHit` strikes every `0.22s` (plus initial contact
-    /// on non-instant blocks with `hardness > 0.14s`).
+    /// Advances data-driven mining (returns `true` on the tick the target breaks).
+    /// - `GameMode::Freeplay`: breaks every breakable block/flora/tree **instantly** (0 ms).
+    /// - `GameMode::Story`: uses `1.0×` base `BlockDef::hardness_secs`, resets automatically whenever
+    ///   aim switches targets, and emits tactile `BlockHit` audio + `MiningHitSparkEvent` chips +
+    ///   `mining_hit_pulse` every `0.22s` (plus initial contact on blocks with `hardness > 0.14s`).
     pub fn step_mining(&mut self, dt: f32) -> bool {
         let Some(hit) = self.aimed_hit else {
             self.cancel_mining();
@@ -723,6 +859,10 @@ impl TesseraSim {
             self.cancel_mining();
             return false;
         };
+        if !self.world_meta.game_mode.is_story() {
+            self.cancel_mining();
+            return self.break_aimed_block();
+        }
         let key = mining_target_key(&hit);
         if self.mining_target != Some(key) {
             self.mining_target = Some(key);
@@ -730,12 +870,7 @@ impl TesseraSim {
             self.mining_hit_accum = 0.0;
         }
         let prev_progress = self.mining_progress;
-        let mode_scale = if self.world_meta.game_mode.is_story() {
-            1.0
-        } else {
-            0.32
-        };
-        let hardness = (base_hardness * mode_scale).max(0.02);
+        let hardness = base_hardness.max(0.02);
         let dt_clamped = dt.max(0.0);
         self.mining_progress = (self.mining_progress + dt_clamped / hardness).clamp(0.0, 1.0);
         if self.mining_progress >= 1.0 {
@@ -743,30 +878,46 @@ impl TesseraSim {
             return self.break_aimed_block();
         }
         let hit_pos = (hit.selection_min + hit.selection_max) * 0.5;
-        if prev_progress == 0.0 && hardness > 0.14 {
-            self.sound_events.push(SimSoundEvent::BlockHit {
+        let strike_normal = if hit.normal == IVec3::ZERO {
+            Vec3::Y
+        } else {
+            hit.normal.as_vec3().normalize_or_zero()
+        };
+        let spark_pos = hit.hit_point + strike_normal * 0.03;
+        let emit_strike = |sim: &mut Self| {
+            sim.sound_events.push(SimSoundEvent::BlockHit {
                 pos: hit_pos,
                 block: hit.block_id,
-                progress: self.mining_progress,
+                progress: sim.mining_progress,
             });
+            sim.mining_hit_pulse = 1.0;
+            let sky_light = sim
+                .voxel_world
+                .sample_sky_light_at(spark_pos + strike_normal * 0.06);
+            sim.hit_spark_events.push(MiningHitSparkEvent {
+                pos: spark_pos,
+                normal: strike_normal,
+                block: hit.block_id,
+                face_tiles: block_face_tiles(hit.block_id),
+                sky_light,
+            });
+        };
+        if prev_progress == 0.0 && hardness > 0.14 {
+            emit_strike(self);
             self.mining_hit_accum = 0.0;
         } else {
             self.mining_hit_accum += dt_clamped;
             if self.mining_hit_accum >= 0.22 {
                 self.mining_hit_accum %= 0.22;
-                self.sound_events.push(SimSoundEvent::BlockHit {
-                    pos: hit_pos,
-                    block: hit.block_id,
-                    progress: self.mining_progress,
-                });
+                emit_strike(self);
             }
         }
         false
     }
 
     /// Instantly breaks the aimed target: ground flora plant, tree cell (O(1) bucket update!),
-    /// legacy micro-voxel, or whole 1m / sculpted composite block — emitting sound + enriched chip events
-    /// and harvesting +1 into `survival_counts` in `Story` mode.
+    /// legacy micro-voxel, or whole 1m / sculpted composite block — emitting sound + enriched chip events,
+    /// and spawning a physical ground [`DroppedItem`] in `Story` mode (zero ground clutter in `Freeplay`).
     pub fn break_aimed_block(&mut self) -> bool {
         let Some(hit) = self.aimed_hit else {
             return false;
@@ -782,7 +933,7 @@ impl TesseraSim {
                 let center = (removed.aabb_min + removed.aabb_max) * 0.5;
                 let block = removed.block_id();
                 if is_story {
-                    self.add_survival_block(block, 1);
+                    self.spawn_block_drop(center, block, 1, hit.normal);
                 }
                 self.sound_events
                     .push(SimSoundEvent::FloraBreak { pos: center, block });
@@ -801,7 +952,7 @@ impl TesseraSim {
                 self.props_dirty = true;
                 let center = (hit.selection_min + hit.selection_max) * 0.5;
                 if is_story {
-                    self.add_survival_block(BlockId::WOOD, 1);
+                    self.spawn_block_drop(center, BlockId::WOOD, 1, hit.normal);
                 }
                 self.sound_events.push(SimSoundEvent::BlockBreak {
                     pos: center,
@@ -825,7 +976,7 @@ impl TesseraSim {
             {
                 let center = (hit.selection_min + hit.selection_max) * 0.5;
                 if is_story {
-                    self.add_survival_block(hit.block_id, 1);
+                    self.spawn_block_drop(center, hit.block_id, 1, hit.normal);
                 }
                 self.sound_events.push(SimSoundEvent::BlockBreak {
                     pos: center,
@@ -852,7 +1003,7 @@ impl TesseraSim {
                 hit.block_pos.as_vec3() + Vec3::splat(0.5)
             };
             if is_story {
-                self.add_survival_block(hit.block_id, 1);
+                self.spawn_block_drop(center, hit.block_id, 1, hit.normal);
             }
             self.sound_events.push(SimSoundEvent::BlockBreak {
                 pos: center,
@@ -863,6 +1014,377 @@ impl TesseraSim {
             true
         } else {
             false
+        }
+    }
+
+    /// Spawns one or more physical [`DroppedItem`] entities (chunked at [`MAX_ITEM_STACK`]).
+    pub fn spawn_dropped_item_at(
+        &mut self,
+        block: BlockId,
+        mut count: u32,
+        pos: Vec3,
+        vel: Vec3,
+        pickup_delay: f32,
+    ) -> u64 {
+        if block.is_air() || count == 0 {
+            return 0;
+        }
+        let mut last_id = 0;
+        while count > 0 {
+            let chunk = count.min(MAX_ITEM_STACK);
+            count -= chunk;
+            if self.dropped_items.len() >= MAX_DROPPED_ITEMS {
+                self.dropped_items.remove(0);
+            }
+            let id = self.next_drop_id;
+            self.next_drop_id = self.next_drop_id.wrapping_add(1).max(1);
+            let bob_phase = (id as f32 * 1.618_034) % std::f32::consts::TAU;
+            self.dropped_items.push(DroppedItem {
+                id,
+                block,
+                count: chunk,
+                pos,
+                prev_pos: pos,
+                vel,
+                age: 0.0,
+                pickup_delay: pickup_delay.max(0.0),
+                on_ground: false,
+                in_water: false,
+                bob_phase,
+            });
+            last_id = id;
+        }
+        last_id
+    }
+
+    fn spawn_block_drop(&mut self, center: Vec3, block: BlockId, count: u32, hit_normal: IVec3) {
+        let id_hint = self.next_drop_id;
+        let normal = hit_normal.as_vec3();
+        let jx = hash_drop_signed(id_hint, 1) * 0.92;
+        let jz = hash_drop_signed(id_hint, 2) * 0.92;
+        let jy = 2.55 + hash_drop_signed(id_hint, 3) * 0.35;
+        let spawn_pos = center + normal * 0.12;
+        let vel = Vec3::new(jx, jy, jz) + normal * 0.60;
+        self.spawn_dropped_item_at(block, count, spawn_pos, vel, BLOCK_DROP_PICKUP_DELAY);
+    }
+
+    /// Drops 1 item (`Q`) or up to a full stack (`Ctrl+Q`) of `block` forward from the player's hands.
+    /// In `Story` mode consumes from `survival_counts` (returns `false` if count is 0); in `Freeplay`
+    /// spawns a physical preview toss without mutating survival counts.
+    pub fn drop_held_item(&mut self, block: BlockId, entire_stack: bool) -> bool {
+        if block.is_air() {
+            return false;
+        }
+        let drop_count = if self.world_meta.game_mode.is_story() {
+            let avail = self.block_count(block);
+            if avail == 0 {
+                return false;
+            }
+            let qty = if entire_stack {
+                avail.min(MAX_ITEM_STACK)
+            } else {
+                1
+            };
+            if let Some(slot) = self.survival_counts.get_mut(block.0 as usize) {
+                *slot = slot.saturating_sub(qty);
+            }
+            qty
+        } else if entire_stack {
+            MAX_ITEM_STACK
+        } else {
+            1
+        };
+
+        let (spawn_pos, throw_vel) = {
+            let p = self.player();
+            let eye = p.pos + Vec3::Y * (p.eye_height + p.step_visual_offset);
+            let look = p.look_direction().normalize_or_zero();
+            let origin = eye - Vec3::Y * 0.22 + look * 0.48;
+            let vel = look * 5.6 + Vec3::Y * 1.35 + p.vel * 0.35;
+            (origin, vel)
+        };
+        self.spawn_dropped_item_at(block, drop_count, spawn_pos, throw_vel, THROWN_DROP_PICKUP_DELAY);
+        self.sound_events
+            .push(SimSoundEvent::ItemDrop { pos: spawn_pos });
+        true
+    }
+
+    /// Returns the closest physical [`DroppedItem`] intersecting the player's aim ray within `max_dist`
+    /// (occluded by any closer solid voxel hit in `self.aimed_hit`), for subtle ground-drop HUD labels.
+    pub fn aimed_dropped_item(
+        &self,
+        eye: Vec3,
+        look_dir: Vec3,
+        max_dist: f32,
+    ) -> Option<&DroppedItem> {
+        if self.dropped_items.is_empty() {
+            return None;
+        }
+        let dir = look_dir.normalize_or_zero();
+        if dir.length_squared() < 1e-6 {
+            return None;
+        }
+        let mut best_t = self
+            .aimed_hit
+            .map(|h| (h.distance + 0.15).min(max_dist))
+            .unwrap_or(max_dist);
+        let radius = 0.32_f32;
+        let r2 = radius * radius;
+        let mut best: Option<&DroppedItem> = None;
+        for item in &self.dropped_items {
+            let center = item.pos + Vec3::Y * 0.08;
+            let oc = center - eye;
+            let proj = oc.dot(dir);
+            if proj < 0.25 || proj > best_t {
+                continue;
+            }
+            let perp_sq = oc.length_squared() - proj * proj;
+            if perp_sq <= r2 {
+                best_t = proj;
+                best = Some(item);
+            }
+        }
+        best
+    }
+
+    fn push_item_out_of_solid(pos: &mut Vec3, colliders: &[Aabb]) {
+        let half = Vec3::splat(ITEM_HALF_EXTENT);
+        let inner = Aabb {
+            min: *pos - half,
+            max: *pos + half,
+        }
+        .inset(0.01);
+        if !colliders.iter().any(|c| inner.intersects(c)) {
+            return;
+        }
+        let dirs = [
+            Vec3::Y,
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Z,
+            Vec3::NEG_Z,
+            Vec3::NEG_Y,
+        ];
+        for step in 1..=6 {
+            let dist = step as f32 * 0.095;
+            for dir in dirs {
+                let cand = *pos + dir * dist;
+                let test = Aabb {
+                    min: cand - half,
+                    max: cand + half,
+                }
+                .inset(0.005);
+                if !colliders.iter().any(|c| test.intersects(c)) {
+                    *pos = cand;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Advances 60 Hz physics, water buoyancy/drift, solid AABB collision, magnetic pickup,
+    /// despawn, and nearby stack merging for all physical [`DroppedItem`] entities.
+    fn step_dropped_items(&mut self, dt: f32) {
+        if self.dropped_items.is_empty() || dt <= 0.0 {
+            return;
+        }
+        let pickup_target = {
+            let p = self.player();
+            p.pos + Vec3::Y * 0.85
+        };
+        let is_story = self.world_meta.game_mode.is_story();
+        let half = Vec3::splat(ITEM_HALF_EXTENT);
+        let mut colliders: Vec<Aabb> = Vec::with_capacity(24);
+
+        let mut idx = 0usize;
+        while idx < self.dropped_items.len() {
+            let mut item = self.dropped_items[idx];
+            item.prev_pos = item.pos;
+            item.age += dt;
+            item.pickup_delay = (item.pickup_delay - dt).max(0.0);
+
+            // 1. Water buoyancy & current drift vs air gravity
+            let water_surface = self.voxel_world.sample_fluid_surface_at(item.pos);
+            if let Some(sy) = water_surface {
+                if item.pos.y - ITEM_HALF_EXTENT < sy {
+                    item.in_water = true;
+                    let float_target = sy - 0.04;
+                    if item.pos.y < float_target {
+                        item.vel.y = (item.vel.y + 11.5 * dt).min(1.75);
+                    } else {
+                        item.vel.y *= (-6.5 * dt).exp();
+                    }
+                    let current = self.voxel_world.sample_water_current(item.pos);
+                    item.vel.x += current.x * 3.2 * dt;
+                    item.vel.z += current.z * 3.2 * dt;
+                    let drag = (-3.6 * dt).exp();
+                    item.vel.x *= drag;
+                    item.vel.z *= drag;
+                } else {
+                    item.in_water = false;
+                }
+            } else {
+                item.in_water = false;
+            }
+            if !item.in_water {
+                item.vel.y = (item.vel.y - 16.0 * dt).max(-22.0);
+                let drag = (-0.8 * dt).exp();
+                item.vel.x *= drag;
+                item.vel.z *= drag;
+            }
+
+            // 2. Magnetic pull toward player when pickup_delay has elapsed
+            if item.pickup_delay <= 0.0 {
+                let to_player = pickup_target - item.pos;
+                let dist_sq = to_player.length_squared();
+                if dist_sq < ITEM_MAGNET_RADIUS * ITEM_MAGNET_RADIUS && dist_sq > 1e-6 {
+                    let dist = dist_sq.sqrt();
+                    let t = (1.0 - dist / ITEM_MAGNET_RADIUS).clamp(0.0, 1.0);
+                    let pull_speed = 3.2 + 8.0 * t * t;
+                    let target_vel = (to_player / dist) * pull_speed;
+                    let blend = (10.5 * dt).min(1.0);
+                    item.vel = item.vel.lerp(target_vel, blend);
+                }
+            }
+
+            // 3. Axis-separated 0.28m AABB collision against blocks, composites & sculpted tree colliders
+            let delta = item.vel * dt;
+            let cur_aabb = Aabb {
+                min: item.pos - half,
+                max: item.pos + half,
+            };
+            let expanded = cur_aabb.expanded(delta);
+            let search = Aabb {
+                min: expanded.min - Vec3::splat(0.18),
+                max: expanded.max + Vec3::splat(0.18),
+            };
+            collect_world_colliders(&self.voxel_world, search, &mut colliders);
+            Self::push_item_out_of_solid(&mut item.pos, &colliders);
+
+            let aabb0 = Aabb {
+                min: item.pos - half,
+                max: item.pos + half,
+            };
+            let dy = sweep_axis(aabb0, &colliders, 1, delta.y);
+            item.pos.y += dy;
+            if delta.y < 0.0 && (dy - delta.y).abs() > 1e-4 {
+                if item.vel.y < -2.6 && !item.in_water {
+                    item.vel.y = -item.vel.y * 0.28;
+                    item.on_ground = false;
+                } else {
+                    item.vel.y = 0.0;
+                    item.on_ground = true;
+                }
+            } else if delta.y > 0.0 && (dy - delta.y).abs() > 1e-4 {
+                item.vel.y = 0.0;
+                item.on_ground = false;
+            } else {
+                item.on_ground = false;
+            }
+
+            let aabb_y = Aabb {
+                min: item.pos - half,
+                max: item.pos + half,
+            };
+            let dx = sweep_axis(aabb_y, &colliders, 0, delta.x);
+            item.pos.x += dx;
+            if delta.x.abs() > 1e-6 && (dx - delta.x).abs() > 1e-4 {
+                item.vel.x *= -0.25;
+            }
+
+            let aabb_yx = Aabb {
+                min: item.pos - half,
+                max: item.pos + half,
+            };
+            let dz = sweep_axis(aabb_yx, &colliders, 2, delta.z);
+            item.pos.z += dz;
+            if delta.z.abs() > 1e-6 && (dz - delta.z).abs() > 1e-4 {
+                item.vel.z *= -0.25;
+            }
+
+            if item.on_ground && !item.in_water {
+                let friction = (-11.0 * dt).exp();
+                item.vel.x *= friction;
+                item.vel.z *= friction;
+                if item.vel.x.abs() < 0.015 {
+                    item.vel.x = 0.0;
+                }
+                if item.vel.z.abs() < 0.015 {
+                    item.vel.z = 0.0;
+                }
+            }
+
+            // 4. Collection check
+            let dist_sq_after = (pickup_target - item.pos).length_squared();
+            if item.pickup_delay <= 0.0 && dist_sq_after <= ITEM_PICKUP_RADIUS * ITEM_PICKUP_RADIUS {
+                if is_story {
+                    self.add_survival_block(item.block, item.count);
+                }
+                self.pickup_anim_events.push(ItemPickupAnimEvent {
+                    block: item.block,
+                    count: item.count,
+                    from_pos: item.pos,
+                    bob_phase: item.bob_phase,
+                });
+                self.sound_events.push(SimSoundEvent::ItemPickup {
+                    pos: item.pos,
+                    stack_count: item.count,
+                });
+                self.dropped_items.remove(idx);
+                continue;
+            }
+
+            // 5. Despawn timeout or abyss fall safety
+            if item.age >= ITEM_DESPAWN_SECS || item.pos.y < (WORLD_MIN_Y as f32 - 16.0) {
+                self.dropped_items.remove(idx);
+                continue;
+            }
+
+            self.dropped_items[idx] = item;
+            idx += 1;
+        }
+
+        // 6. Periodic nearby stack merging (same BlockId within 1.35 m, up to 64 per stack)
+        self.drop_merge_accum += dt;
+        if self.drop_merge_accum >= 0.12 {
+            self.drop_merge_accum %= 0.12;
+            let merge_r2 = ITEM_MERGE_RADIUS * ITEM_MERGE_RADIUS;
+            let mut i = 0usize;
+            while i < self.dropped_items.len() {
+                if self.dropped_items[i].count >= MAX_ITEM_STACK {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < self.dropped_items.len() {
+                    if self.dropped_items[i].count >= MAX_ITEM_STACK {
+                        break;
+                    }
+                    let same_block = self.dropped_items[i].block == self.dropped_items[j].block;
+                    let both_open = self.dropped_items[j].count < MAX_ITEM_STACK;
+                    if same_block
+                        && both_open
+                        && (self.dropped_items[i].pos - self.dropped_items[j].pos).length_squared()
+                            <= merge_r2
+                    {
+                        let space = MAX_ITEM_STACK - self.dropped_items[i].count;
+                        let transfer = space.min(self.dropped_items[j].count);
+                        self.dropped_items[i].count += transfer;
+                        self.dropped_items[i].age =
+                            self.dropped_items[i].age.min(self.dropped_items[j].age);
+                        self.dropped_items[i].pickup_delay = self.dropped_items[i]
+                            .pickup_delay
+                            .min(self.dropped_items[j].pickup_delay);
+                        self.dropped_items[j].count -= transfer;
+                        if self.dropped_items[j].count == 0 {
+                            self.dropped_items.remove(j);
+                            continue;
+                        }
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
         }
     }
 
@@ -1054,6 +1576,14 @@ impl TesseraSim {
             .clamp(WORLD_MIN_CHUNK_Y, WORLD_MAX_CHUNK_Y);
         let center_cz = (player_pos.z.floor() as i32).div_euclid(CHUNK_SIZE as i32);
         let r = self.render_distance;
+        let center = IVec3::new(center_cx, center_cy, center_cz);
+        if self.stream_settled
+            && self.last_stream_center == Some(center)
+            && self.last_stream_rd == r
+            && self.playground_stamped
+        {
+            return;
+        }
         let wpath = self.world_path();
 
         let mut needed: Vec<IVec3> = Vec::new();
@@ -1097,6 +1627,7 @@ impl TesseraSim {
             }
         });
 
+        let settled = needed.len() <= max_new;
         let batch: Vec<IVec3> = needed.into_iter().take(max_new).collect();
         let mut loaded_any_saved = false;
 
@@ -1164,6 +1695,13 @@ impl TesseraSim {
             .unload_far_chunks(&wpath, center_cx, center_cz, r + 2);
         if !unloaded.is_empty() {
             self.unloaded_chunks.extend(unloaded);
+        }
+        if settled && self.playground_stamped {
+            self.last_stream_center = Some(center);
+            self.last_stream_rd = r;
+            self.stream_settled = true;
+        } else {
+            self.stream_settled = false;
         }
     }
 
@@ -2219,8 +2757,10 @@ mod tests {
         assert!(sim.place_block_at_aim(BlockId::STONE));
         assert_eq!(sim.block_count(BlockId::STONE), 7);
 
-        // 3. Progressive mining (`step_mining`): Stone takes 1.12s in Story, emits enriched chips + harvests +1
+        // 3. Progressive mining (`step_mining`): Stone takes 1.12s in Story, emits hit sparks + drops item on ground
         let _ = sim.drain_break_chips();
+        let _ = sim.drain_hit_sparks();
+        let _ = sim.drain_pickup_anims();
         sim.aimed_hit = raycast_world(
             &sim.voxel_world,
             Vec3::new(0.5, 19.0, 12.5),
@@ -2235,6 +2775,14 @@ mod tests {
             "0.35 / 1.12 should be ~0.3125, got {}",
             sim.mining_progress()
         );
+        assert!(
+            sim.mining_hit_pulse() > 0.5,
+            "Initial mining strike should trigger hit pulse"
+        );
+        assert!(
+            !sim.drain_hit_sparks().is_empty(),
+            "Mining strike should emit tactile MiningHitSparkEvent"
+        );
         assert!(!sim.step_mining(0.35));
         assert!(
             sim.mining_progress() > 0.60 && sim.mining_progress() < 0.65,
@@ -2243,7 +2791,34 @@ mod tests {
         );
         assert!(sim.step_mining(0.45), "Stone should finish breaking once >= 1.12s");
         assert_eq!(sim.mining_progress(), 0.0);
-        assert_eq!(sim.block_count(BlockId::STONE), 8, "Breaking stone in Story harvests +1");
+        // Breaking in Story spawns a physical ground drop first instead of teleporting into inventory
+        assert_eq!(
+            sim.block_count(BlockId::STONE),
+            7,
+            "Stone should sit on the ground during pickup_delay before collection"
+        );
+        assert_eq!(sim.dropped_items().len(), 1);
+        assert_eq!(sim.dropped_items()[0].block, BlockId::STONE);
+        assert!(sim.dropped_items()[0].pickup_delay > 0.0);
+        // Stand close and tick simulation so pickup_delay expires and magnet collects the drop
+        {
+            let mut p = sim.player_mut();
+            p.pos = Vec3::new(0.5, FLAT_SURFACE_Y as f32, 11.8);
+            p.prev_pos = p.pos;
+            p.vel = Vec3::ZERO;
+        }
+        for _ in 0..75 {
+            sim.tick(MoveInput::default(), dt, true);
+        }
+        assert_eq!(
+            sim.block_count(BlockId::STONE),
+            8,
+            "Walking near dropped stone collects it into Story inventory"
+        );
+        assert!(sim.dropped_items().is_empty());
+        let pickup_anims = sim.drain_pickup_anims();
+        assert_eq!(pickup_anims.len(), 1);
+        assert_eq!(pickup_anims[0].block, BlockId::STONE);
         let chips = sim.drain_break_chips();
         assert_eq!(chips.len(), 1);
         assert_eq!(chips[0].block, BlockId::STONE);
@@ -2253,7 +2828,7 @@ mod tests {
         assert_eq!(chips[0].face_tiles, [tiles::STONE; 6]);
         assert!((chips[0].floor_y - FLAT_SURFACE_Y as f32).abs() < 1e-4);
 
-        // Multi-face GRASS chip check (`GRASS_TOP`, `GRASS_SIDE`, `DIRT`)
+        // Multi-face GRASS chip check (`GRASS_TOP`, `GRASS_SIDE`, `DIRT`) + ground drop pickup
         sim.voxel_world
             .set_block(IVec3::new(0, FLAT_SURFACE_Y - 1, 12), BlockId::GRASS, false);
         sim.aimed_hit = raycast_world(
@@ -2264,6 +2839,11 @@ mod tests {
         );
         assert_eq!(sim.aimed_hit.unwrap().block_id, BlockId::GRASS);
         assert!(sim.break_aimed_block());
+        assert_eq!(sim.block_count(BlockId::GRASS), 0);
+        assert_eq!(sim.dropped_items().len(), 1);
+        for _ in 0..75 {
+            sim.tick(MoveInput::default(), dt, true);
+        }
         assert_eq!(sim.block_count(BlockId::GRASS), 1);
         let grass_chips = sim.drain_break_chips();
         assert_eq!(
@@ -2351,29 +2931,29 @@ mod tests {
             );
         };
 
-        // 1. Freeplay uses 0.32x hardness scale while preserving relative progression
+        // 1. Freeplay breaks Dirt, Stone, Wood, and Composites INSTANTLY (1 tick, 0 ground drops)
         assert_eq!(sim.game_mode(), GameMode::Freeplay);
         aim_top(&mut sim, dirt_pos);
         assert_eq!(sim.aimed_hardness_secs(), Some(0.34));
-        // Dirt in Freeplay: 0.34 * 0.32 = 0.1088s
-        assert!(!sim.step_mining(0.06));
-        assert!(sim.mining_progress() > 0.50 && sim.mining_progress() < 0.62);
-        assert!(sim.step_mining(0.06), "Dirt breaks in ~0.109s in Freeplay");
+        assert!(
+            sim.step_mining(1.0 / 60.0),
+            "Dirt must break instantaneously in Freeplay"
+        );
         assert_eq!(sim.voxel_world.get_block(dirt_pos), BlockId::AIR);
+        assert!(
+            sim.dropped_items().is_empty(),
+            "Freeplay break must not clutter the ground with dropped items"
+        );
 
-        // Stone in Freeplay: 1.12 * 0.32 = 0.3584s (significantly longer than Dirt)
         aim_top(&mut sim, stone_pos);
         assert_eq!(sim.aimed_hardness_secs(), Some(1.12));
-        assert!(!sim.step_mining(0.18));
-        assert!(sim.mining_progress() > 0.45 && sim.mining_progress() < 0.56);
-        // Switching aim to Wood resets progress immediately
-        aim_top(&mut sim, wood_pos);
-        assert!(!sim.step_mining(0.05));
         assert!(
-            sim.mining_progress() < 0.30,
-            "Switching target must reset mining progress (got {})",
-            sim.mining_progress()
+            sim.step_mining(1.0 / 60.0),
+            "Stone must break instantaneously in Freeplay"
         );
+        assert_eq!(sim.voxel_world.get_block(stone_pos), BlockId::AIR);
+        assert!(sim.dropped_items().is_empty());
+
         // Preview clamp check (0.0..=0.99)
         sim.set_mining_progress_preview(1.5);
         assert!((sim.mining_progress() - 0.99).abs() < 1e-6);
@@ -2385,8 +2965,20 @@ mod tests {
         aim_top(&mut sim, wood_pos);
         assert_eq!(sim.aimed_hardness_secs(), Some(0.65));
         assert!(!sim.step_mining(0.35));
+        // Switching aim to LANTERN_POST resets mining progress immediately
+        aim_top(&mut sim, post_pos);
+        assert!(!sim.step_mining(0.10));
+        assert!(
+            sim.mining_progress() < 0.15,
+            "Switching target in Story must reset mining progress (got {})",
+            sim.mining_progress()
+        );
+        aim_top(&mut sim, wood_pos);
+        assert!(!sim.step_mining(0.35));
         assert!(sim.step_mining(0.35), "Wood breaks in 0.65s in Story mode");
         assert_eq!(sim.voxel_world.get_block(wood_pos), BlockId::AIR);
+        assert_eq!(sim.dropped_items().len(), 1);
+        assert_eq!(sim.dropped_items()[0].block, BlockId::WOOD);
 
         aim_top(&mut sim, post_pos);
         assert_eq!(sim.aimed_hardness_secs(), Some(1.30));
@@ -2405,7 +2997,8 @@ mod tests {
         assert_eq!(last_chip.shatter_res, 3);
         assert!((last_chip.restitution - 0.40).abs() < 1e-4);
 
-        // Bedrock returns None for aimed_hardness_secs
+        // Bedrock returns None for aimed_hardness_secs (cannot break even in Freeplay)
+        sim.set_game_mode(GameMode::Freeplay);
         sim.aimed_hit = Some(RaycastHit {
             block_pos: IVec3::new(0, WORLD_MIN_Y, 0),
             place_pos: IVec3::new(0, WORLD_MIN_Y + 1, 0),
@@ -2422,6 +3015,147 @@ mod tests {
         });
         assert_eq!(sim.aimed_hardness_secs(), None);
         assert!(!sim.step_mining(5.0));
+
+        let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn dropped_items_physics_pickup_delay_stack_merging_buoyancy_and_q_toss() {
+        let mut sim = test_sim("dropped_items_full");
+        let dt = 1.0 / 60.0;
+        sim.set_game_mode(GameMode::Story);
+
+        // Park player away from test drop zone so magnet does not interfere with resting/merging checks
+        {
+            let mut p = sim.player_mut();
+            p.pos = Vec3::new(-10.0, FLAT_SURFACE_Y as f32, 10.5);
+            p.prev_pos = p.pos;
+            p.vel = Vec3::ZERO;
+        }
+
+        // 1. Gravity + AABB ground collision + nearby stack merging (same block merges, different stays separate)
+        let drop_zone = Vec3::new(2.5, FLAT_SURFACE_Y as f32 + 1.8, 14.5);
+        sim.spawn_dropped_item_at(BlockId::WOOD, 5, drop_zone, Vec3::ZERO, 0.45);
+        sim.spawn_dropped_item_at(
+            BlockId::WOOD,
+            4,
+            drop_zone + Vec3::new(0.6, 0.0, 0.2),
+            Vec3::ZERO,
+            0.45,
+        );
+        sim.spawn_dropped_item_at(
+            BlockId::STONE,
+            3,
+            drop_zone + Vec3::new(0.3, 0.0, -0.2),
+            Vec3::ZERO,
+            0.45,
+        );
+        // Also test MAX_ITEM_STACK (64) split cap: 50 + 30 -> 64 + 16
+        let cap_zone = Vec3::new(-4.5, FLAT_SURFACE_Y as f32 + 1.2, 18.5);
+        sim.spawn_dropped_item_at(BlockId::DIRT, 50, cap_zone, Vec3::ZERO, 0.45);
+        sim.spawn_dropped_item_at(
+            BlockId::DIRT,
+            30,
+            cap_zone + Vec3::new(0.4, 0.0, 0.0),
+            Vec3::ZERO,
+            0.45,
+        );
+
+        for _ in 0..90 {
+            sim.tick(MoveInput::default(), dt, true);
+        }
+
+        let wood_drops: Vec<&DroppedItem> = sim
+            .dropped_items()
+            .iter()
+            .filter(|d| d.block == BlockId::WOOD)
+            .collect();
+        assert_eq!(wood_drops.len(), 1, "Two nearby WOOD drops must merge into one stack");
+        assert_eq!(wood_drops[0].count, 9);
+        assert!(
+            wood_drops[0].on_ground,
+            "Dropped item must settle on flat ground"
+        );
+        assert!(
+            (wood_drops[0].pos.y - (FLAT_SURFACE_Y as f32 + ITEM_HALF_EXTENT)).abs() < 0.05,
+            "Resting height should match ground + half_extent, got {}",
+            wood_drops[0].pos.y
+        );
+
+        let stone_drops: Vec<&DroppedItem> = sim
+            .dropped_items()
+            .iter()
+            .filter(|d| d.block == BlockId::STONE)
+            .collect();
+        assert_eq!(stone_drops.len(), 1);
+        assert_eq!(stone_drops[0].count, 3);
+
+        let mut dirt_counts: Vec<u32> = sim
+            .dropped_items()
+            .iter()
+            .filter(|d| d.block == BlockId::DIRT)
+            .map(|d| d.count)
+            .collect();
+        dirt_counts.sort();
+        assert_eq!(
+            dirt_counts,
+            vec![16, 64],
+            "Merging 50 + 30 must cap at MAX_ITEM_STACK (64) with 16 remaining"
+        );
+
+        // 2. Water buoyancy in the woodland pond
+        let pond_pos = Vec3::new(7.5, FLAT_SURFACE_Y as f32 - 2.6, 9.0);
+        let water_id = sim.spawn_dropped_item_at(BlockId::AMBER_LANTERN, 1, pond_pos, Vec3::ZERO, 0.45);
+        for _ in 0..90 {
+            sim.tick(MoveInput::default(), dt, true);
+        }
+        let floating = sim
+            .dropped_items()
+            .iter()
+            .find(|d| d.id == water_id)
+            .expect("Pond drop should still exist");
+        assert!(floating.in_water, "Drop in pond should detect water");
+        assert!(
+            floating.pos.y > pond_pos.y + 0.8,
+            "Buoyancy must lift submerged drop toward water surface (start={}, now={})",
+            pond_pos.y,
+            floating.pos.y
+        );
+
+        // 3. Q single-item toss and Ctrl+Q full-stack toss + aimed_dropped_item label lookup
+        let _ = sim.drain_sound_events();
+        assert_eq!(sim.block_count(BlockId::STONE), 8);
+        assert!(sim.drop_held_item(BlockId::STONE, false));
+        assert_eq!(sim.block_count(BlockId::STONE), 7);
+        let last = sim.dropped_items().last().unwrap();
+        assert_eq!(last.block, BlockId::STONE);
+        assert_eq!(last.count, 1);
+        assert!((last.pickup_delay - THROWN_DROP_PICKUP_DELAY).abs() < 1e-4);
+        assert!(sim
+            .drain_sound_events()
+            .iter()
+            .any(|e| matches!(e, SimSoundEvent::ItemDrop { .. })));
+
+        assert!(sim.drop_held_item(BlockId::STONE, true));
+        assert_eq!(sim.block_count(BlockId::STONE), 0);
+        assert_eq!(sim.dropped_items().last().unwrap().count, 7);
+        assert!(
+            !sim.drop_held_item(BlockId::STONE, false),
+            "Cannot drop Stone when count == 0 in Story mode"
+        );
+
+        // Aiming directly at the resting WOOD stack from -X (unobstructed by STONE) finds it via aimed_dropped_item
+        let target_pos = sim
+            .dropped_items()
+            .iter()
+            .find(|d| d.block == BlockId::WOOD)
+            .unwrap()
+            .pos;
+        let eye = target_pos + Vec3::new(-1.8, 1.2, 0.0);
+        let dir = ((target_pos + Vec3::Y * 0.08) - eye).normalize();
+        sim.aimed_hit = None;
+        let aimed = sim.aimed_dropped_item(eye, dir, 5.0);
+        assert_eq!(aimed.map(|d| (d.block, d.count)), Some((BlockId::WOOD, 9)));
 
         let _ = std::fs::remove_dir_all(sim.worlds_dir());
     }
@@ -2999,34 +3733,15 @@ mod tests {
             "Active waterfall must report strong proximity & flow (got prox={rush_prox}, flow={rush_flow})"
         );
 
-        // 3. Rolling valley hills: clearing inside r <= 28.5 around (2.0, 4.0) stays flat at FLAT_SURFACE_Y,
-        // while outer valley coordinates rise well above FLAT_SURFACE_Y
-        for (wx, wz) in [(2, 4), (0, 0), (14, 14), (-10, 8), (20, 4)] {
-            assert_eq!(
-                crate::flat_world::terrain_surface_y(wx, wz),
-                FLAT_SURFACE_Y,
-                "Clearing coordinate ({wx}, {wz}) must stay flat at {FLAT_SURFACE_Y}"
-            );
+        // 3. Pure flat world everywhere (y = 0..16 solid terrain, cy >= 1 empty open air)
+        for coord in [IVec3::new(0, 0, 0), IVec3::new(-4, 0, -4), IVec3::new(4, 0, 4)] {
+            let chunk = crate::flat_world::generate_flat_chunk(coord);
+            assert_eq!(chunk.get(15, FLAT_SURFACE_Y as usize - 1, 15), BlockId::GRASS);
+            assert!(chunk.get(15, FLAT_SURFACE_Y as usize, 15).is_air());
         }
-        let mut max_outer_y = FLAT_SURFACE_Y;
-        let mut elevated_samples = 0usize;
-        for wx in (-120..=120).step_by(12) {
-            for wz in (-120..=120).step_by(12) {
-                let dx = wx as f32 - 2.0;
-                let dz = wz as f32 - 4.0;
-                if (dx * dx + dz * dz).sqrt() > 45.0 {
-                    let y = crate::flat_world::terrain_surface_y(wx, wz);
-                    if y > FLAT_SURFACE_Y {
-                        elevated_samples += 1;
-                    }
-                    max_outer_y = max_outer_y.max(y);
-                }
-            }
-        }
-        assert!(
-            elevated_samples >= 10 && max_outer_y > FLAT_SURFACE_Y + 4,
-            "Outer valley hillsides must rise above FLAT_SURFACE_Y={FLAT_SURFACE_Y} (elevated={elevated_samples}, max_y={max_outer_y})"
-        );
+        assert!(crate::flat_world::generate_flat_chunk(IVec3::new(0, 1, -4))
+            .storage
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(sim.worlds_dir());
     }

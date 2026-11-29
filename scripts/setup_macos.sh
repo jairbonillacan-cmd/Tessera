@@ -20,17 +20,17 @@ for arg in "$@"; do
       ;;
     -h|--help)
       cat <<'EOF'
-Tessera — macOS Apple Silicon (M1–M4) Setup & Build Script
+Tessera — macOS Apple Silicon (M1–M4) Self-Contained Setup & Build Script
 
 Usage:
   ./scripts/setup_macos.sh [--release | --debug] [--skip-tests]
 
-Steps performed:
-  1. Verifies Xcode Command Line Tools, Rust toolchain, and LunarG Vulkan SDK (MoltenVK).
-  2. Exports VULKAN_SDK, DYLD_LIBRARY_PATH, VK_ICD_FILENAMES, and VK_LAYER_PATH.
-  3. Compiles all 11 Slang shaders into shaders/compiled/*.spv.
+Steps performed (all tools installed strictly inside ./tools/):
+  1. Verifies Xcode Command Line Tools and bootstraps Rust (+ rustfmt, clippy, rust-src, rust-analyzer) into tools/{rustup,cargo}.
+  2. Verifies or downloads portable Vulkan 1.4 / MoltenVK + validation layers into tools/vulkan/.
+  3. Verifies or downloads portable Slang compiler into tools/slang/ and compiles all 11 shaders.
   4. Runs cargo test --workspace and builds tessera_launcher + tessera_client.
-  5. Marks Launch_Tessera.command executable for Finder double-click launch.
+  5. Builds Tessera.app and marks Launch_Tessera.command and dev_env.sh executable.
 EOF
       exit 0
       ;;
@@ -42,7 +42,7 @@ EOF
 done
 
 echo "================================================================"
-echo "  TESSERA · DEVAND ENGINE — macOS Apple Silicon Setup"
+echo "  TESSERA · DEVAND ENGINE — Self-Contained macOS Setup"
 echo "================================================================"
 
 ARCH="$(uname -m)"
@@ -58,124 +58,166 @@ if ! xcode-select -p >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ -f "$HOME/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  source "$HOME/.cargo/env"
+mkdir -p "$ROOT/tools"
+
+# Bootstrap self-contained Rust toolchain strictly inside tools/{rustup,cargo}
+if [[ ! -x "$ROOT/tools/cargo/bin/cargo" ]]; then
+  echo "      Installing self-contained Rust toolchain into tools/{rustup,cargo}..."
+  RUSTUP_HOME="$ROOT/tools/rustup" CARGO_HOME="$ROOT/tools/cargo" \
+    sh -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain stable --component rustfmt,clippy,rust-src,rust-analyzer'
 fi
 
-if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-  echo "[Error] Rust (cargo/rustc) was not found." >&2
-  echo "        Install with:" >&2
-  echo "        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
-  exit 1
+# Bootstrap portable Slang compiler into tools/slang if missing
+if [[ ! -x "$ROOT/tools/slang/bin/slangc" ]]; then
+  echo "      Downloading portable Slang compiler into tools/slang..."
+  SLANG_TMP="$ROOT/tools/.tmp_slang"
+  rm -rf "$SLANG_TMP" "$ROOT/tools/slang"
+  mkdir -p "$SLANG_TMP" "$ROOT/tools/slang"
+  SLANG_URL="$(curl -fsSL https://api.github.com/repos/shader-slang/slang/releases/latest | python3 -c 'import sys,json; r=json.load(sys.stdin); print(next(a["browser_download_url"] for a in r["assets"] if "macos-aarch64" in a["name"] and a["name"].endswith(".zip")))')"
+  curl -fL "$SLANG_URL" -o "$SLANG_TMP/slang.zip"
+  unzip -q "$SLANG_TMP/slang.zip" -d "$ROOT/tools/slang"
+  rm -rf "$SLANG_TMP"
 fi
-echo "      Rust: $(rustc --version)"
 
-detect_vulkan_sdk() {
-  if [[ -n "${VULKAN_SDK:-}" && -d "${VULKAN_SDK}" ]]; then
-    echo "${VULKAN_SDK}"
-    return 0
-  fi
+# Bootstrap portable Vulkan 1.4 / MoltenVK into tools/vulkan if missing
+echo "[2/5] Checking portable Vulkan 1.4 / MoltenVK SDK..."
+if [[ ! -f "$ROOT/tools/vulkan/lib/libvulkan.1.dylib" || ! -f "$ROOT/tools/vulkan/lib/libMoltenVK.dylib" ]]; then
+  if command -v brew >/dev/null 2>&1; then
+    echo "      Downloading portable Vulkan bottles into tools/vulkan..."
+    rm -rf "$ROOT/tools/.tmp_bottles" "$ROOT/tools/.tmp_stage"
+    mkdir -p "$ROOT/tools/.tmp_bottles" "$ROOT/tools/.tmp_stage" "$ROOT/tools/vulkan"/{bin,lib,include,share,etc/vulkan/icd.d,share/vulkan/icd.d,share/vulkan/explicit_layer.d}
+    HOMEBREW_CACHE="$ROOT/tools/.tmp_bottles" \
+      brew fetch --force-bottle --deps \
+        molten-vk vulkan-loader vulkan-headers vulkan-validationlayers vulkan-tools spirv-tools glslang
+    ROOT="$ROOT" python3 - <<'PY'
+import json, os, pathlib, shutil, subprocess, tarfile
 
-  local newest=""
-  if [[ -d "$HOME/VulkanSDK" ]]; then
-    local candidate
-    while IFS= read -r candidate; do
-      if [[ -d "$candidate/macOS" && ( -f "$candidate/macOS/lib/libvulkan.1.dylib" || -f "$candidate/macOS/share/vulkan/icd.d/MoltenVK_icd.json" ) ]]; then
-        newest="$candidate/macOS"
-      fi
-    done < <(find "$HOME/VulkanSDK" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)
-  fi
-  if [[ -n "$newest" ]]; then
-    echo "$newest"
-    return 0
-  fi
+root = pathlib.Path(os.environ["ROOT"])
+bottles_dir = root / "tools" / ".tmp_bottles" / "downloads"
+stage_dir = root / "tools" / ".tmp_stage"
+vk_dir = root / "tools" / "vulkan"
 
-  for prefix in /usr/local /opt/homebrew; do
-    if [[ -f "$prefix/lib/libvulkan.1.dylib" || -f "$prefix/share/vulkan/icd.d/MoltenVK_icd.json" ]]; then
-      echo "$prefix"
-      return 0
-    fi
-  done
+for tb in sorted(bottles_dir.glob("*.tar.gz")):
+    with tarfile.open(tb, "r:gz") as tf:
+        tf.extractall(stage_dir, filter="tar")
 
-  return 1
+def merge_tree(src: pathlib.Path, dst: pathlib.Path):
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        target = dst / item.name
+        if item.is_symlink():
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            os.symlink(os.readlink(item), target)
+        elif item.is_dir():
+            merge_tree(item, target)
+        else:
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            shutil.copy2(item, target)
+
+for formula_dir in sorted(stage_dir.iterdir()):
+    if not formula_dir.is_dir():
+        continue
+    for ver_dir in sorted(formula_dir.iterdir()):
+        if not ver_dir.is_dir():
+            continue
+        for sub in ("bin", "lib", "include", "share"):
+            s = ver_dir / sub
+            if s.is_dir():
+                merge_tree(s, vk_dir / sub)
+
+for dirpath, _, filenames in os.walk(vk_dir):
+    for fn in filenames:
+        p = pathlib.Path(dirpath) / fn
+        if not p.is_symlink():
+            os.chmod(p, p.stat().st_mode | 0o200)
+
+icd_doc = {
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "../../../lib/libMoltenVK.dylib",
+        "api_version": "1.4.0",
+        "is_portability_driver": True,
+    },
 }
+for rel in ("share/vulkan/icd.d/MoltenVK_icd.json", "etc/vulkan/icd.d/MoltenVK_icd.json"):
+    out_p = vk_dir / rel
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(icd_doc, indent=4) + "\n", encoding="utf-8")
 
-echo "[2/5] Detecting LunarG Vulkan SDK / MoltenVK..."
-SDK_ROOT="$(detect_vulkan_sdk || true)"
-if [[ -z "$SDK_ROOT" ]]; then
-  echo "[Error] LunarG Vulkan SDK for macOS (MoltenVK) not found." >&2
-  echo "        1. Download the macOS Vulkan SDK (1.3.280+ / 1.4+) from:" >&2
-  echo "           https://vulkan.lunarg.com/sdk/home#mac" >&2
-  echo "        2. Run the installer (include MoltenVK + System Global Components / Slang)." >&2
-  echo "        3. Re-run: ./scripts/setup_macos.sh" >&2
-  exit 1
-fi
+val_json = vk_dir / "share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"
+if val_json.is_file():
+    vdata = json.loads(val_json.read_text(encoding="utf-8"))
+    vdata["layer"]["library_path"] = "../../../lib/libVkLayer_khronos_validation.dylib"
+    val_json.write_text(json.dumps(vdata, indent=4) + "\n", encoding="utf-8")
 
-export VULKAN_SDK="$SDK_ROOT"
-if [[ -d "$VULKAN_SDK/lib" ]]; then
-  export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-fi
-if [[ -z "${VK_ICD_FILENAMES:-}" && -f "$VULKAN_SDK/share/vulkan/icd.d/MoltenVK_icd.json" ]]; then
-  export VK_ICD_FILENAMES="$VULKAN_SDK/share/vulkan/icd.d/MoltenVK_icd.json"
-fi
-if [[ -z "${VK_LAYER_PATH:-}" && -d "$VULKAN_SDK/share/vulkan/explicit_layer.d" ]]; then
-  export VK_LAYER_PATH="$VULKAN_SDK/share/vulkan/explicit_layer.d"
-fi
-echo "      VULKAN_SDK=${VULKAN_SDK}"
-echo "      VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-<default>}"
-
-find_slangc() {
-  for candidate in \
-    "$ROOT/tools/slang/bin/slangc" \
-    "$VULKAN_SDK/bin/slangc" \
-    "/usr/local/bin/slangc" \
-    "/opt/homebrew/bin/slangc"; do
-    if [[ -x "$candidate" ]]; then
-      echo "$candidate"
-      return 0
-    fi
-  done
-  if command -v slangc >/dev/null 2>&1; then
-    command -v slangc
-    return 0
-  fi
-  return 1
+MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
 }
+def is_macho(p: pathlib.Path) -> bool:
+    if p.is_symlink() or not p.is_file():
+        return False
+    with p.open("rb") as f:
+        return f.read(4) in MACHO_MAGICS
 
-SHADERS=(avatar bloom clouds egui line particles post shadow sky voxel water)
-mkdir -p "$ROOT/shaders/compiled"
+def get_rpaths(p: pathlib.Path):
+    out = subprocess.check_output(["otool", "-l", str(p)], text=True)
+    lines = out.splitlines()
+    rpaths = []
+    for i, line in enumerate(lines):
+        if "cmd LC_RPATH" in line:
+            for j in range(i + 1, min(i + 6, len(lines))):
+                s = lines[j].strip()
+                if s.startswith("path "):
+                    rpaths.append(s.split("path ", 1)[1].split(" (offset", 1)[0].strip())
+                    break
+    return rpaths
+
+def get_deps(p: pathlib.Path):
+    out = subprocess.check_output(["otool", "-L", str(p)], text=True)
+    lines = [l.strip() for l in out.splitlines()[1:] if l.strip()]
+    return [l.split(" (compatibility version", 1)[0].strip() for l in lines]
+
+def relocate_macho(p: pathlib.Path, is_dylib: bool):
+    if is_dylib:
+        subprocess.check_call(["install_name_tool", "-id", f"@rpath/{p.name}", str(p)])
+    desired_rpath = "@loader_path" if is_dylib else "@loader_path/../lib"
+    for rp in get_rpaths(p):
+        if "@@HOMEBREW" in rp or "/opt/homebrew" in rp or "/usr/local" in rp:
+            subprocess.check_call(["install_name_tool", "-delete_rpath", rp, str(p)])
+    if desired_rpath not in get_rpaths(p):
+        subprocess.check_call(["install_name_tool", "-add_rpath", desired_rpath, str(p)])
+    for dep in get_deps(p):
+        if dep.startswith("@@HOMEBREW") or dep.startswith("/opt/homebrew") or dep.startswith("/usr/local"):
+            base = os.path.basename(dep)
+            new_dep = f"@loader_path/{base}" if is_dylib else f"@loader_path/../lib/{base}"
+            subprocess.check_call(["install_name_tool", "-change", dep, new_dep, str(p)])
+    subprocess.check_call(["codesign", "--force", "--sign", "-", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+for p in sorted((vk_dir / "lib").glob("*.dylib")):
+    if is_macho(p):
+        relocate_macho(p, is_dylib=True)
+for p in sorted((vk_dir / "bin").iterdir()):
+    if is_macho(p):
+        relocate_macho(p, is_dylib=False)
+PY
+    rm -rf "$ROOT/tools/.tmp_bottles" "$ROOT/tools/.tmp_stage"
+  fi
+fi
+
+# Activate self-contained workspace environment
+# shellcheck disable=SC1091
+source "$ROOT/dev_env.sh"
+
+echo "      Rust:       $(rustc --version)"
+echo "      VULKAN_SDK: ${VULKAN_SDK}"
+echo "      ICD:        ${VK_ICD_FILENAMES:-<default>}"
 
 echo "[3/5] Compiling 11 Slang shaders to SPIR-V 1.5..."
-SLANGC="$(find_slangc || true)"
-if [[ -n "$SLANGC" ]]; then
-  echo "      Compiler: $SLANGC"
-  for name in "${SHADERS[@]}"; do
-    "$SLANGC" "$ROOT/shaders/${name}.slang" \
-      -I "$ROOT/shaders" \
-      -target spirv \
-      -profile spirv_1_5 \
-      -matrix-layout-column-major \
-      -fvk-use-entrypoint-name \
-      -O2 \
-      -o "$ROOT/shaders/compiled/${name}.spv"
-  done
-  echo "      All 11 shaders compiled cleanly into shaders/compiled/*.spv."
-else
-  missing=0
-  for name in "${SHADERS[@]}"; do
-    if [[ ! -f "$ROOT/shaders/compiled/${name}.spv" ]]; then
-      missing=1
-    fi
-  done
-  if [[ "$missing" -eq 0 ]]; then
-    echo "      Warning: slangc not found, using existing precompiled shaders/compiled/*.spv."
-  else
-    echo "[Error] slangc not found and shaders/compiled/*.spv is incomplete." >&2
-    echo "        Install LunarG Vulkan SDK 1.4+ with Slang or place slangc in tools/slang/bin/slangc." >&2
-    exit 1
-  fi
-fi
+"$ROOT/scripts/compile_shaders.sh"
 
 if [[ "$RUN_TESTS" -eq 1 ]]; then
   echo "[4/5] Running workspace unit tests..."
@@ -184,18 +226,20 @@ else
   echo "[4/5] Skipping tests (--skip-tests)."
 fi
 
-echo "[5/5] Building Tessera workspace (${BUILD_MODE})..."
+echo "[5/5] Building Tessera workspace (${BUILD_MODE}) and Tessera.app..."
 if [[ "$BUILD_MODE" == "release" ]]; then
   cargo build --workspace --release
 else
   cargo build --workspace
 fi
 
-chmod +x "$ROOT/Launch_Tessera.command" "$ROOT/scripts/setup_macos.sh"
+"$ROOT/scripts/create_macos_app.sh"
+chmod +x "$ROOT/dev_env.sh" "$ROOT/Launch_Tessera.command" "$ROOT/scripts/setup_macos.sh" "$ROOT/scripts/compile_shaders.sh" "$ROOT/scripts/create_macos_app.sh"
 
 echo ""
 echo "================================================================"
-echo "  Tessera is ready on macOS Apple Silicon!"
-echo "  Launch from Finder:   double-click Launch_Tessera.command"
-echo "  Launch from Terminal: ./Launch_Tessera.command"
+echo "  Tessera self-contained macOS environment is ready!"
+echo "  Develop in Terminal:  source ./dev_env.sh   (or ./dev_env.sh cargo ...)"
+echo "  Compile shaders:      ./scripts/compile_shaders.sh"
+echo "  Launch app:           open ./Tessera.app    (or ./Launch_Tessera.command)"
 echo "================================================================"

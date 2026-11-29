@@ -87,9 +87,11 @@ float sampleAvatarCascadedShadow(
     float edge      = max(abs(nearUv.x - 0.5), abs(nearUv.y - 0.5));
     bool inNearDepth = (nearNdc.z >= 0.0 && nearNdc.z <= 1.0);
 
+    float invShadowRes = (uFrame.postParams.y > 0.00001) ? uFrame.postParams.y : (1.0 / 2048.0);
+
     if (shadowTier < 1.5) {
         if (inNearDepth && edge < 0.48) {
-            float sNear = sampleCascadePCF4(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, 1.75, depthBiasNear);
+            float sNear = sampleCascadePCF4(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, 1.75, depthBiasNear, invShadowRes);
             float fadeT = smoothstep(0.38, 0.48, edge);
             return lerp(sNear, 1.0, fadeT);
         }
@@ -97,14 +99,14 @@ float sampleAvatarCascadedShadow(
     }
 
     if (inNearDepth && edge < 0.36) {
-        return sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, nearSpread, depthBiasNear, shadowTier);
+        return sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, nearSpread, depthBiasNear, shadowTier, invShadowRes);
     } else if (inNearDepth && edge < 0.48) {
-        float sNear = sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, nearSpread, depthBiasNear, shadowTier);
-        float sFar  = sampleCascadeTiered(uShadowFar,  uFrame.lightViewProjFar,  biasedFar,  screenPos, farSpread,  depthBiasFar,  shadowTier);
+        float sNear = sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, nearSpread, depthBiasNear, shadowTier, invShadowRes);
+        float sFar  = sampleCascadeTiered(uShadowFar,  uFrame.lightViewProjFar,  biasedFar,  screenPos, farSpread,  depthBiasFar,  shadowTier, invShadowRes);
         float blendT = smoothstep(0.36, 0.48, edge);
         return lerp(sNear, sFar, blendT);
     } else {
-        return sampleCascadeTiered(uShadowFar, uFrame.lightViewProjFar, biasedFar, screenPos, farSpread, depthBiasFar, shadowTier);
+        return sampleCascadeTiered(uShadowFar, uFrame.lightViewProjFar, biasedFar, screenPos, farSpread, depthBiasFar, shadowTier, invShadowRes);
     }
 }
 

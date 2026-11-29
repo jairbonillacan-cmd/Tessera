@@ -3,6 +3,9 @@ use devand_voxel::EmitterLight;
 use glam::{Mat4, Vec3, Vec4};
 
 pub const MAX_POINT_LIGHTS: usize = 64;
+#[cfg(target_os = "macos")]
+pub const SHADOW_MAP_SIZE: u32 = 1024;
+#[cfg(not(target_os = "macos"))]
 pub const SHADOW_MAP_SIZE: u32 = 2048;
 /// Tighter Near CSM cascade ortho radius (24m -> ~2.34 cm/texel on 2048^2!) for razor-sharp
 /// shadows on trees, stone arches, and sculpted composite blocks.
@@ -35,6 +38,10 @@ pub struct FrameUniforms {
     pub post_params: [f32; 4],
     /// x = shader_tier (0=Fast,1=Std,2=Cinematic), y = shadow_tier (0..4), z = cloud_tier (0..3), w = player_sky_light (0..1)
     pub quality_params: [f32; 4],
+    /// xyz = world-space AABB min of actively mined block/composite/tree cell, w = progress (0.0..=1.0; 0 = inactive)
+    pub mining_box_min: [f32; 4],
+    /// xyz = world-space AABB max of actively mined target, w = hit_pulse (0.0..=1.0 strike tremor)
+    pub mining_box_max: [f32; 4],
     pub lights: [PointLightGpu; MAX_POINT_LIGHTS],
 }
 
@@ -53,6 +60,8 @@ impl Default for FrameUniforms {
             cloud_params: [94.0, 1.45, 0.68, SHADOW_NEAR_RADIUS - 2.5],
             post_params: [0.42, 0.45, 0.5, 0.0],
             quality_params: [2.0, 3.0, 3.0, 1.0],
+            mining_box_min: [0.0; 4],
+            mining_box_max: [0.0; 4],
             lights: [PointLightGpu::zeroed(); MAX_POINT_LIGHTS],
         }
     }

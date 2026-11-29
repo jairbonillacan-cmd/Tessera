@@ -35,7 +35,7 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
 
     float cloudTier = uFrame.qualityParams.z;
     float cloudOccl = 1.0;
-    if (sunDir.y > 0.04 && cloudTier >= 0.5) {
+    if (sunDir.y > 0.04 && cloudTier >= 0.5 && sunDot > 0.65) {
         cloudOccl = sampleRealCloudShadowTiered(
             uFrame.cameraPos.xyz,
             sunDir,
@@ -63,8 +63,8 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float moonRim = pow(max(moonDot, 0.0), 64.0) * 0.22 * night;
     col += float3(2.1, 2.45, 3.1) * moonDisk + float3(0.45, 0.62, 0.92) * moonRim;
 
-    // Delicate wispy high-altitude cirrus streaks (freezes 100% on pause; hidden when Clouds = Off!)
-    if (dir.y > 0.03 && cloudTier >= 0.5) {
+    // Delicate wispy high-altitude cirrus streaks (freezes 100% on pause; hidden when Clouds = Off or Fast shaders!)
+    if (dir.y > 0.03 && cloudTier >= 0.5 && uFrame.qualityParams.x >= 0.5) {
         float ct = 195.0 / dir.y;
         float2 skyUV = (dir.xz * ct + float2(t * 0.75, t * 0.18)) * 0.0042;
         float streak1 = fbm2D(float2(skyUV.x * 0.48, skyUV.y * 2.5));

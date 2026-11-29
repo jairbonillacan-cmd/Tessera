@@ -21,10 +21,9 @@ use devand_core::config::{
 };
 use devand_core::time::FrameMetrics;
 use devand_core::world_meta::{GameMode, WorldMeta};
-use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME};
-use devand_render::cloud_layer_at_pos;
+use devand_core::{ENGINE_VERSION, GAME_NAME};
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
-use tessera_sim::{TesseraSim, WORLD_MAX_Y, WORLD_MIN_Y};
+use tessera_sim::TesseraSim;
 
 /// Duration (in seconds) that the active hotbar item title stays visible after switching slots.
 pub const HOTBAR_LABEL_HOLD_SECS: f32 = 2.0;
@@ -184,7 +183,7 @@ pub fn draw_client_ui(
     settings: &mut GameSettings,
     sim: &TesseraSim,
     metrics: &FrameMetrics,
-    elapsed_secs: f32,
+    _elapsed_secs: f32,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
 
@@ -248,7 +247,7 @@ pub fn draw_client_ui(
                     }
                 }
                 if ui_state.show_debug_hud {
-                    draw_voxium_debug_hud(ctx, settings, sim, metrics, elapsed_secs, &mut actions);
+                    draw_voxium_debug_hud(ctx, settings, sim, metrics);
                 }
             }
         }
@@ -732,6 +731,24 @@ fn draw_settings_modal(
                                     .changed()
                                     {
                                         settings.render_distance = rd.round() as u32;
+                                        changed = true;
+                                        custom_tweaked = true;
+                                    }
+
+                                    ui.add_space(10.0);
+                                    let mut scale_pct = (settings.render_scale * 100.0).round();
+                                    if ui_theme::slider_row(
+                                        ui,
+                                        "Render Scale",
+                                        &mut scale_pct,
+                                        50.0..=100.0,
+                                        "%",
+                                        0,
+                                    )
+                                    .changed()
+                                    {
+                                        settings.render_scale = (scale_pct / 100.0).clamp(0.45, 1.0);
+                                        changed = true;
                                         custom_tweaked = true;
                                     }
 
@@ -780,14 +797,17 @@ fn draw_settings_modal(
                                                         FpsLimit::Unlimited => "Max".to_string(),
                                                         FpsLimit::Cap(v) => format!("{v}"),
                                                     };
+                                                    let is_active = !settings.vsync
+                                                        && settings.fps_limit == preset;
                                                     if draw_mini_choice(
                                                         ui,
                                                         &short,
-                                                        settings.fps_limit == preset,
+                                                        is_active,
                                                     )
                                                     .clicked()
                                                     {
                                                         settings.fps_limit = preset;
+                                                        settings.vsync = false;
                                                         actions.push(UiAction::UiClick);
                                                         changed = true;
                                                     }
@@ -1312,6 +1332,7 @@ fn draw_controls_modal(
 
                         for (desc, keys) in [
                             ("Fly (Freeplay)", "Double Space / F"),
+                            ("Drop Item / Stack", "Q / Ctrl+Q"),
                             ("Inventory", "E / I"),
                             ("Hotbar", "1–9 / Wheel"),
                             ("Chat & Commands", "T / /"),
@@ -1441,6 +1462,32 @@ fn draw_gameplay_hud(
                 pts.push(pos2(center.x + a.cos() * radius, center.y + a.sin() * radius));
             }
             fg_painter.add(Shape::line(pts, Stroke::new(2.0_f32, ui_theme::PATINA)));
+        }
+
+        // Subtle background-free ground drop label below crosshair when aiming at a dropped item
+        let eye = player.pos + glam::Vec3::Y * (player.eye_height + player.step_visual_offset);
+        if let Some(drop) = sim.aimed_dropped_item(eye, player.look_direction(), 5.2) {
+            let label = if drop.count > 1 {
+                format!("{} ×{}", drop.block.def().display_name, drop.count)
+            } else {
+                drop.block.def().display_name.to_string()
+            };
+            let label_pos = pos2(center.x, center.y + 18.0);
+            let font = ui_theme::font_regular(10.0);
+            fg_painter.text(
+                label_pos + vec2(1.0, 1.0),
+                Align2::CENTER_TOP,
+                &label,
+                font.clone(),
+                Color32::from_rgba_unmultiplied(8, 10, 14, 185),
+            );
+            fg_painter.text(
+                label_pos,
+                Align2::CENTER_TOP,
+                label,
+                font,
+                ui_theme::with_alpha(ui_theme::HUESO, 224),
+            );
         }
     }
 
@@ -1672,13 +1719,25 @@ fn draw_story_air_bubbles(painter: &egui::Painter, right_center: Pos2, air: f32)
 // F3 TELEMETRY OVERLAY
 // ============================================================================
 
+fn paint_plain_hud_line(painter: &egui::Painter, x: f32, y: &mut f32, text: &str, color: Color32) {
+    let font = ui_theme::font_mono(10.0);
+    let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 185);
+    painter.text(
+        pos2(x + 1.0, *y + 1.0),
+        Align2::LEFT_TOP,
+        text,
+        font.clone(),
+        shadow,
+    );
+    let rect = painter.text(pos2(x, *y), Align2::LEFT_TOP, text, font, color);
+    *y = rect.max.y + 1.5;
+}
+
 fn draw_voxium_debug_hud(
     ctx: &egui::Context,
-    settings: &mut GameSettings,
+    settings: &GameSettings,
     sim: &TesseraSim,
     metrics: &FrameMetrics,
-    elapsed_secs: f32,
-    actions: &mut Vec<UiAction>,
 ) {
     let player = sim.player();
     let block_pos = player.pos.floor().as_ivec3();
@@ -1687,444 +1746,117 @@ fn draw_voxium_debug_hud(
         block_pos.y.div_euclid(devand_voxel::CHUNK_SIZE as i32),
         block_pos.z.div_euclid(devand_voxel::CHUNK_SIZE as i32),
     );
-    let fps_color = if metrics.fps >= 120.0 {
-        ui_theme::PATINA
-    } else if metrics.fps >= 60.0 {
-        ui_theme::BRONCE
+    let header = if metrics.gpu_name.is_empty() {
+        format!("{GAME_NAME} {ENGINE_VERSION}")
     } else {
-        ui_theme::BRASA
+        format!(
+            "{GAME_NAME} {ENGINE_VERSION} · {} (Vulkan {})",
+            metrics.gpu_name, metrics.vulkan_version
+        )
+    };
+    let move_state = if player.flying {
+        "fly"
+    } else if player.eyes_underwater {
+        "underwater"
+    } else if player.in_water {
+        "swim"
+    } else if player.sneaking {
+        "sneak"
+    } else if player.sprinting {
+        "sprint"
+    } else {
+        "walk"
     };
 
-    // LEFT COLUMN: Performance, 120-Frame Sparkline, Renderer & Spatial Telemetry
-    egui::Area::new(egui::Id::new("f3_left_diagnostics"))
-        .movable(false)
-        .constrain(true)
-        .anchor(Align2::LEFT_TOP, vec2(14.0, 14.0))
-        .show(ctx, |ui| {
-            let left_resp = egui::Frame::NONE
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(378.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{GAME_NAME} {ENGINE_VERSION}  ·  {ENGINE_NAME}"
-                            ))
-                            .font(ui_theme::font_semibold(12.5))
-                            .color(ui_theme::HUESO),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            draw_keycap_pill(ui, "F3");
-                        });
-                    });
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("f3_telemetry"),
+    ));
+    let x = 8.0_f32;
+    let mut y = 8.0_f32;
 
-                    ui.add_space(4.0);
-                    ui_theme::section_label(ui, "PERFORMANCE", None);
-                    ui.add_space(3.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:.0} FPS", metrics.fps))
-                                .font(ui_theme::font_mono(22.0))
-                                .color(fps_color),
-                        );
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "1% Low: {:>5.0} FPS  ·  Avg: {:.2} ms",
-                                    metrics.fps_1_percent_low, metrics.frame_ms
-                                ))
-                                .font(ui_theme::font_mono(11.0))
-                                .color(ui_theme::HUESO),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Min: {:.2} ms  ·  Peak: {:.2} ms  ·  Sim: {:.2} ms",
-                                    metrics.min_frame_ms, metrics.peak_frame_ms, metrics.sim_ms
-                                ))
-                                .font(ui_theme::font_mono(11.0))
-                                .color(ui_theme::HUESO_DIM),
-                            );
-                        });
-                    });
-
-                    // Live 120-frame Frametime Sparkline
-                    ui.add_space(5.0);
-                    let (graph_rect, _) =
-                        ui.allocate_exact_size(vec2(374.0, 48.0), Sense::hover());
-                    let painter = ui.painter();
-                    painter.rect_filled(
-                        graph_rect,
-                        CornerRadius::same(4),
-                        ui_theme::BASALTO_DEEP,
-                    );
-                    let max_ms = metrics.peak_frame_ms.clamp(16.7, 50.0);
-                    for (ref_ms, label, col) in [
-                        (16.67_f32, "60", ui_theme::with_alpha(ui_theme::BRONCE, 110)),
-                        (6.94_f32, "144", ui_theme::with_alpha(ui_theme::PATINA, 115)),
-                    ] {
-                        let y = graph_rect.max.y
-                            - (ref_ms / max_ms).clamp(0.0, 1.0) * graph_rect.height();
-                        painter.line_segment(
-                            [pos2(graph_rect.min.x + 1.0, y), pos2(graph_rect.max.x - 1.0, y)],
-                            Stroke::new(1.0_f32, col),
-                        );
-                        painter.text(
-                            pos2(graph_rect.max.x - 4.0, (y - 1.0).max(graph_rect.min.y + 9.0)),
-                            Align2::RIGHT_BOTTOM,
-                            label,
-                            ui_theme::font_mono(8.5),
-                            col,
-                        );
-                    }
-                    let hist = metrics.frame_history();
-                    if !hist.is_empty() {
-                        let bar_w = graph_rect.width() / 120.0;
-                        let start_idx = 120usize.saturating_sub(hist.len());
-                        for (i, &ms) in hist.iter().enumerate() {
-                            let h = (ms / max_ms).clamp(0.04, 1.0) * (graph_rect.height() - 3.0);
-                            let x = graph_rect.min.x + ((start_idx + i) as f32) * bar_w;
-                            let bar_col = if ms <= 8.4 {
-                                ui_theme::PATINA
-                            } else if ms <= 16.7 {
-                                ui_theme::BRONCE
-                            } else {
-                                ui_theme::BRASA
-                            };
-                            painter.rect_filled(
-                                Rect::from_min_max(
-                                    pos2(x, graph_rect.max.y - h - 1.0),
-                                    pos2((x + bar_w - 0.5).max(x + 1.0), graph_rect.max.y - 1.0),
-                                ),
-                                0.0,
-                                bar_col,
-                            );
-                        }
-                    }
-                    painter.rect_stroke(
-                        graph_rect,
-                        CornerRadius::same(4),
-                        Stroke::new(1.0_f32, ui_theme::BORDER_SUBTLE),
-                        StrokeKind::Inside,
-                    );
-
-                    ui.add_space(6.0);
-                    ui_theme::section_label(ui, "RENDERER & PIPELINE", None);
-                    ui.add_space(2.0);
-                    for line in [
-                        format!("GPU: {} (Vulkan {})", metrics.gpu_name, metrics.vulkan_version),
-                        format!(
-                            "Display: {}x{}  ·  {}",
-                            metrics.swapchain_extent[0],
-                            metrics.swapchain_extent[1],
-                            metrics.present_mode
-                        ),
-                        "Pipeline: HDR 16F · 4x MSAA · PBR · Bloom · AgX".to_string(),
-                        format!(
-                            "Chunks: {} vis / {} loaded  ·  Draws: {}",
-                            metrics.visible_chunks, metrics.loaded_chunks, metrics.draw_calls
-                        ),
-                        format!(
-                            "Triangles: {:>8}  ·  Lights: {}",
-                            metrics.rendered_triangles, metrics.active_lights
-                        ),
-                        format!(
-                            "GPU: {:>5.2} ms  ·  CPU: {:>5.2} ms  ·  Sim: {:>4.2} ms",
-                            metrics.gpu_ms, metrics.render_cpu_ms, metrics.sim_ms
-                        ),
-                    ] {
-                        ui.label(
-                            egui::RichText::new(line)
-                                .font(ui_theme::font_mono(11.0))
-                                .color(ui_theme::HUESO_DIM),
-                        );
-                    }
-
-                    ui.add_space(6.0);
-                    ui_theme::section_label(ui, "WORLD & PLAYER", None);
-                    ui.add_space(2.0);
-                    let cloud_zone = cloud_layer_at_pos(
-                        player.pos + glam::Vec3::Y * player.eye_height,
-                        elapsed_secs,
-                    )
-                    .map(|l| format!("INSIDE {}", l.name))
-                    .unwrap_or_else(|| "Clear Sky".to_string());
-                    let state_str = format!(
-                        "{} · {} · {} · {}{}",
-                        sim.game_mode().label(),
-                        if player.flying {
-                            "Flying"
-                        } else if player.eyes_underwater {
-                            "Underwater"
-                        } else if player.in_water {
-                            "Swimming"
-                        } else if player.on_ground {
-                            "Grounded"
-                        } else {
-                            "Airborne"
-                        },
-                        if player.sneaking {
-                            "Sneak"
-                        } else if player.sprinting {
-                            "Sprint"
-                        } else {
-                            "Walk"
-                        },
-                        player.camera_mode.label(),
-                        if player.in_water {
-                            format!(" (Subm {:.0}%)", player.water_submersion * 100.0)
-                        } else {
-                            String::new()
-                        }
-                    );
-                    let fluid_str = if player.in_water || player.water_submersion > 0.03 {
-                        format!(
-                            "Fluid: {} active  ·  Submerged {:.0}%",
-                            sim.active_fluid_cells(),
-                            player.water_submersion * 100.0
-                        )
-                    } else {
-                        format!("Fluid: {} active", sim.active_fluid_cells())
-                    };
-                    let target_str = if let Some(hit) = sim.aimed_hit {
-                        let mat = hit.block_id.material().label();
-                        let hard = match sim.aimed_hardness_secs() {
-                            Some(secs) => format!("{secs:.2}s"),
-                            None => "Unbreakable".to_string(),
-                        };
-                        format!(
-                            "Target: {} [{mat} · {hard}] ({},{},{})",
-                            hit.block_id.def().display_name,
-                            hit.block_pos.x,
-                            hit.block_pos.y,
-                            hit.block_pos.z
-                        )
-                    } else {
-                        "Target: None".to_string()
-                    };
-                    for line in [
-                        format!(
-                            "World: {} (Seed {} · Y {WORLD_MIN_Y}..={WORLD_MAX_Y})",
-                            sim.world_meta.name, sim.world_meta.seed
-                        ),
-                        format!(
-                            "Atmosphere: {cloud_zone}  ·  Sky: {:.0}%",
-                            sim.player_sky_light() * 100.0
-                        ),
-                        format!(
-                            "XYZ:   {:>7.2} / {:>6.2} / {:>7.2}",
-                            player.pos.x, player.pos.y, player.pos.z
-                        ),
-                        format!(
-                            "Block: {:>4}, {:>3}, {:>4}  ·  Chunk: {}, {}, {}",
-                            block_pos.x,
-                            block_pos.y,
-                            block_pos.z,
-                            chunk_pos.x,
-                            chunk_pos.y,
-                            chunk_pos.z
-                        ),
-                        format!(
-                            "Facing: {}  (Yaw {:>5.1}°  Pitch {:>5.1}°)",
-                            player.cardinal_facing(),
-                            player.yaw.to_degrees(),
-                            player.pitch.to_degrees()
-                        ),
-                        format!(
-                            "Speed: {:>5.2} m/s  ·  Vel Y: {:>5.2} m/s",
-                            player.horiz_speed, player.vel.y
-                        ),
-                        format!("State: {state_str}"),
-                        fluid_str,
-                        target_str,
-                    ] {
-                        ui.label(
-                            egui::RichText::new(line)
-                                .font(ui_theme::font_mono(11.0))
-                                .color(ui_theme::HUESO),
-                        );
-                    }
-                });
-
-            let bg = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Background,
-                egui::Id::new("f3_left_bg"),
-            ));
-            ui_theme::paint_chamfered_panel(
-                &bg,
-                left_resp.response.rect,
-                6.0,
-                ui_theme::with_alpha(ui_theme::BASALTO, 224),
-                ui_theme::BORDER_SUBTLE,
-                None,
-            );
-        });
-
-    // RIGHT COLUMN: Live Atmosphere, Quality & FPS Tuning
-    egui::Area::new(egui::Id::new("f3_right_tuning"))
-        .movable(false)
-        .constrain(true)
-        .anchor(Align2::RIGHT_TOP, vec2(-14.0, 14.0))
-        .show(ctx, |ui| {
-            let right_resp = egui::Frame::NONE
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(280.0);
-                    ui_theme::section_label(
-                        ui,
-                        "QUALITY",
-                        Some(settings.quality_preset.label()),
-                    );
-                    ui.add_space(5.0);
-
-                    let mut changed = false;
-                    let mut custom_tweaked = false;
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        for &preset in QualityPreset::SELECTABLE {
-                            let active = settings.quality_preset == preset;
-                            let short = match preset {
-                                QualityPreset::Low => "Low",
-                                QualityPreset::Medium => "Med",
-                                QualityPreset::High => "High",
-                                QualityPreset::Ultra => "Ultra",
-                                QualityPreset::Custom => "Custom",
-                            };
-                            if draw_mini_choice(ui, short, active).clicked() {
-                                settings.apply_quality_preset(preset);
-                                actions.push(UiAction::UiClick);
-                                changed = true;
-                            }
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui_theme::section_label(ui, "ATMOSPHERE & POST", None);
-                    ui.add_space(2.0);
-                    changed |= ui_theme::slider_row(
-                        ui,
-                        "Sun Elevation",
-                        &mut settings.sun_elevation,
-                        -12.0..=82.0,
-                        "°",
-                        0,
-                    )
-                    .changed();
-                    changed |= ui_theme::slider_row(
-                        ui,
-                        "Sun Azimuth",
-                        &mut settings.sun_azimuth,
-                        0.0..=360.0,
-                        "°",
-                        0,
-                    )
-                    .changed();
-                    if ui_theme::slider_row(
-                        ui,
-                        "God Rays",
-                        &mut settings.god_rays_strength,
-                        0.0..=1.5,
-                        "",
-                        2,
-                    )
-                    .changed()
-                    {
-                        custom_tweaked = true;
-                    }
-                    if ui_theme::slider_row(
-                        ui,
-                        "Cloud Shadow",
-                        &mut settings.cloud_shadow_strength,
-                        0.0..=1.0,
-                        "",
-                        2,
-                    )
-                    .changed()
-                    {
-                        custom_tweaked = true;
-                    }
-                    if ui_theme::toggle_switch(ui, "HDR Bloom", &mut settings.bloom_enabled)
-                        .changed()
-                    {
-                        custom_tweaked = true;
-                    }
-                    if settings.bloom_enabled
-                        && ui_theme::slider_row(
-                            ui,
-                            "Bloom Strength",
-                            &mut settings.bloom_strength,
-                            0.0..=1.2,
-                            "",
-                            2,
-                        )
-                        .changed()
-                    {
-                        custom_tweaked = true;
-                    }
-                    changed |= ui_theme::toggle_switch(
-                        ui,
-                        "Day / Night Cycle",
-                        &mut settings.day_cycle_enabled,
-                    )
-                    .changed();
-
-                    ui.add_space(6.0);
-                    ui_theme::section_label(ui, "DISPLAY & FPS", None);
-                    ui.add_space(2.0);
-                    changed |= ui_theme::slider_row(
-                        ui,
-                        "FOV",
-                        &mut settings.fov_degrees,
-                        60.0..=110.0,
-                        "°",
-                        0,
-                    )
-                    .changed();
-                    let mut rd = settings.render_distance as f32;
-                    if ui_theme::slider_row(ui, "Radius", &mut rd, 4.0..=20.0, " ch", 0).changed() {
-                        settings.render_distance = rd.round() as u32;
-                        custom_tweaked = true;
-                    }
-                    changed |= ui_theme::toggle_switch(ui, "VSync", &mut settings.vsync).changed();
-                    ui.add_space(4.0);
-                    let max_on = settings.fps_limit == FpsLimit::Unlimited && !settings.vsync;
-                    if ui_theme::action_button(
-                        ui,
-                        if max_on { "Max FPS: ON" } else { "Unlock Max FPS" },
-                        max_on,
-                        vec2(280.0, 28.0),
-                    )
-                    .clicked()
-                    {
-                        settings.vsync = false;
-                        settings.fps_limit = FpsLimit::Unlimited;
-                        changed = true;
-                    }
-
-                    if custom_tweaked {
-                        settings.quality_preset = QualityPreset::Custom;
-                        changed = true;
-                    }
-                    if changed {
-                        actions.push(UiAction::SettingsChanged);
-                    }
-                });
-
-            let bg = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Background,
-                egui::Id::new("f3_right_bg"),
-            ));
-            ui_theme::paint_chamfered_panel(
-                &bg,
-                right_resp.response.rect,
-                6.0,
-                ui_theme::with_alpha(ui_theme::BASALTO, 224),
-                ui_theme::BORDER_SUBTLE,
-                None,
-            );
-        });
+    paint_plain_hud_line(&painter, x, &mut y, &header, ui_theme::HUESO);
+    paint_plain_hud_line(
+        &painter,
+        x,
+        &mut y,
+        &format!(
+            "{:.0} fps ({:.2} ms · 1% {:.0}) · gpu {:.2} ms · sim {:.2} ms",
+            metrics.fps,
+            metrics.frame_ms,
+            metrics.fps_1_percent_low,
+            metrics.gpu_ms,
+            metrics.sim_ms
+        ),
+        ui_theme::HUESO,
+    );
+    paint_plain_hud_line(
+        &painter,
+        x,
+        &mut y,
+        &format!(
+            "{}x{} ({:.0}%) · {} · rd {} · chunks {}/{} · draws {} · tris {}",
+            metrics.swapchain_extent[0],
+            metrics.swapchain_extent[1],
+            settings.render_scale * 100.0,
+            metrics.present_mode,
+            settings.render_distance,
+            metrics.visible_chunks,
+            metrics.loaded_chunks,
+            metrics.draw_calls,
+            metrics.rendered_triangles
+        ),
+        ui_theme::HUESO_DIM,
+    );
+    paint_plain_hud_line(
+        &painter,
+        x,
+        &mut y,
+        &format!(
+            "xyz {:.2} / {:.2} / {:.2} · blk {}, {}, {} · chk {}, {}, {}",
+            player.pos.x,
+            player.pos.y,
+            player.pos.z,
+            block_pos.x,
+            block_pos.y,
+            block_pos.z,
+            chunk_pos.x,
+            chunk_pos.y,
+            chunk_pos.z
+        ),
+        ui_theme::HUESO,
+    );
+    paint_plain_hud_line(
+        &painter,
+        x,
+        &mut y,
+        &format!(
+            "{} ({:.1} / {:.1}) · {:.2} m/s · {} · {} · sky {:.0}%",
+            player.cardinal_facing(),
+            player.yaw.to_degrees(),
+            player.pitch.to_degrees(),
+            player.horiz_speed,
+            sim.game_mode().label(),
+            move_state,
+            sim.player_sky_light() * 100.0
+        ),
+        ui_theme::HUESO_DIM,
+    );
+    if let Some(hit) = sim.aimed_hit {
+        paint_plain_hud_line(
+            &painter,
+            x,
+            &mut y,
+            &format!(
+                "target: {} ({}, {}, {})",
+                hit.block_id.def().display_name,
+                hit.block_pos.x,
+                hit.block_pos.y,
+                hit.block_pos.z
+            ),
+            ui_theme::HUESO_DIM,
+        );
+    }
 }
 
 // ============================================================================
@@ -2524,5 +2256,56 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[test]
+    fn f3_debug_hud_renders_text_only_without_background_panels() {
+        fn count_shapes(shapes: &[egui::epaint::ClippedShape]) -> (usize, usize) {
+            fn walk(shape: &Shape, texts: &mut usize, panels: &mut usize) {
+                match shape {
+                    Shape::Text(_) => *texts += 1,
+                    Shape::Rect(_) | Shape::Path(_) | Shape::Mesh(_) => *panels += 1,
+                    Shape::Vec(v) => {
+                        for child in v {
+                            walk(child, texts, panels);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let (mut texts, mut panels) = (0, 0);
+            for cs in shapes {
+                walk(&cs.shape, &mut texts, &mut panels);
+            }
+            (texts, panels)
+        }
+
+        let plain = run_ui_frame_with_mode(
+            ScreenState::Playing,
+            MenuSubPanel::Home,
+            false,
+            false,
+            false,
+            GameMode::Freeplay,
+        );
+        let with_f3 = run_ui_frame_with_mode(
+            ScreenState::Playing,
+            MenuSubPanel::Home,
+            true,
+            false,
+            false,
+            GameMode::Freeplay,
+        );
+        let (plain_texts, plain_panels) = count_shapes(&plain.shapes);
+        let (f3_texts, f3_panels) = count_shapes(&with_f3.shapes);
+
+        assert!(
+            f3_texts > plain_texts,
+            "F3 debug HUD must render text lines (plain={plain_texts}, with_f3={f3_texts})"
+        );
+        assert_eq!(
+            f3_panels, plain_panels,
+            "F3 debug HUD must emit zero background rectangles/panels (plain={plain_panels}, with_f3={f3_panels})"
+        );
     }
 }

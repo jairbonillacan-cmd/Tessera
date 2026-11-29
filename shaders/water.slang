@@ -172,8 +172,8 @@ float3 evalTopWaterNormal(
         gerstnerN.z * lerp(1.32, 2.38, distAtten) + tileNormalXY.y * lerp(0.18, 0.42, distAtten)
     ) * rapidBoost;
 
-    if (shaderTier >= 0.5) {
-        float detailFade = 1.0 - smoothstep(12.0, 54.0, camDist);
+    if (shaderTier >= 0.5 && camDist < 42.0) {
+        float detailFade = 1.0 - smoothstep(12.0, 42.0, camDist);
         const float eps = 0.044;
         float h0 = waterCapillaryHeight(advectedXZ, t, detailFade, shaderTier);
         float hx = waterCapillaryHeight(advectedXZ + float2(eps, 0.0), t, detailFade, shaderTier);
@@ -190,18 +190,19 @@ float sampleWaterShadow(float3 worldPos, float2 screenPos, float shadowTier) {
     if (shadowTier < 0.5) {
         return 1.0;
     }
+    float invShadowRes = (uFrame.postParams.y > 0.00001) ? uFrame.postParams.y : (1.0 / 2048.0);
     float3 biasedNear = worldPos + float3(0.0, 0.03, 0.0);
     float4 nearClip = mul(uFrame.lightViewProjNear, float4(biasedNear, 1.0));
     float3 nearNdc = nearClip.xyz / nearClip.w;
     float2 nearUv = nearNdc.xy * 0.5 + 0.5;
     float edge = max(abs(nearUv.x - 0.5), abs(nearUv.y - 0.5));
     if (edge < 0.44 && nearNdc.z >= 0.0 && nearNdc.z <= 1.0) {
-        return sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, 1.85, 0.00055, shadowTier);
+        return sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, 1.85, 0.00055, shadowTier, invShadowRes);
     }
     if (shadowTier < 1.5) {
         return 1.0;
     }
-    return sampleCascadeTiered(uShadowFar, uFrame.lightViewProjFar, worldPos + float3(0.0, 0.08, 0.0), screenPos, 2.30, 0.00115, shadowTier);
+    return sampleCascadeTiered(uShadowFar, uFrame.lightViewProjFar, worldPos + float3(0.0, 0.08, 0.0), screenPos, 2.30, 0.00115, shadowTier, invShadowRes);
 }
 
 [shader("fragment")]
@@ -417,8 +418,11 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
 
     // Distance fog + inside-cloud immersion + underwater fog
     float fogT = smoothstep(uFrame.skyZenith.w * 1.35, uFrame.skyHorizon.w, camDist);
-    float3 fogCol = lerp(float3(0.0016, 0.0020, 0.0032), evalPhysicalSkyHDR(-V, L), sunSkyGate);
-    color = lerp(color, fogCol, fogT * 0.85 * (1.0 - underwater));
+    float fogAmt = fogT * 0.85 * (1.0 - underwater);
+    if (fogAmt > 0.002) {
+        float3 fogCol = lerp(float3(0.0016, 0.0020, 0.0032), evalPhysicalSkyHDR(-V, L), sunSkyGate);
+        color = lerp(color, fogCol, fogAmt);
+    }
     color = applyInsideCloudFogTiered(color, uFrame.cameraPos.xyz, -V, camDist, L, t, cloudTier);
     color = applyUnderwaterFog(color, -V, camDist, L, t, underwater);
 

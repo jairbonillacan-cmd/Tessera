@@ -614,6 +614,23 @@ impl AudioEngine {
         self.play_at(SoundId::SwimStroke, pos, 0.36, 0.07);
     }
 
+    /// Plays a crisp Minecraft-inspired upward bubble/pop pickup Foley at `world_pos`.
+    pub fn play_item_pickup(&self, world_pos: Vec3, stack_bonus_pitch: f32) {
+        let base_pitch = 1.0 + stack_bonus_pitch.clamp(0.0, 0.22);
+        self.shared.push_cmd(MixerCmd::PlayAt {
+            sound: SoundId::ItemPickup,
+            world_pos,
+            gain: 0.72,
+            base_pitch,
+            pitch_jitter: 0.10,
+        });
+    }
+
+    /// Plays a soft airy toss Foley when dropping an item or stack (`Q` / `Ctrl+Q`).
+    pub fn play_item_drop(&self, world_pos: Vec3) {
+        self.play_at(SoundId::ItemDrop, world_pos, 0.58, 0.08);
+    }
+
     /// Plays a soft muted stone/wood tactile UI click (zero chime).
     pub fn play_ui_click(&self) {
         self.play_ui(SoundId::UiClick, 0.28, 0.03);

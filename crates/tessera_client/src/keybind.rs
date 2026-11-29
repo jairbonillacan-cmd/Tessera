@@ -17,6 +17,7 @@ pub enum ControlAction {
     ToggleDebugHud,
     ToggleHideHud,
     ToggleFullscreen,
+    DropItem,
 }
 
 impl ControlAction {
@@ -30,6 +31,7 @@ impl ControlAction {
         Self::Sprint,
         Self::ToggleFly,
         Self::Inventory,
+        Self::DropItem,
         Self::CycleCamera,
         Self::ToggleDebugHud,
         Self::ToggleHideHud,
@@ -47,6 +49,7 @@ impl ControlAction {
             Self::Sprint => "Sprint",
             Self::ToggleFly => "Toggle Flight (Fly)",
             Self::Inventory => "Open / Close Inventory",
+            Self::DropItem => "Drop Held Item (Ctrl = Stack)",
             Self::CycleCamera => "Cycle Camera (FP / TP / Iso)",
             Self::ToggleDebugHud => "Toggle F3 Telemetry HUD",
             Self::ToggleHideHud => "Hide / Show HUD",
@@ -65,6 +68,7 @@ impl ControlAction {
             Self::Sprint => &kb.sprint,
             Self::ToggleFly => &kb.toggle_fly,
             Self::Inventory => &kb.inventory,
+            Self::DropItem => &kb.drop_item,
             Self::CycleCamera => &kb.cycle_camera,
             Self::ToggleDebugHud => &kb.toggle_debug_hud,
             Self::ToggleHideHud => &kb.toggle_hide_hud,
@@ -83,6 +87,7 @@ impl ControlAction {
             Self::Sprint => kb.sprint = name,
             Self::ToggleFly => kb.toggle_fly = name,
             Self::Inventory => kb.inventory = name,
+            Self::DropItem => kb.drop_item = name,
             Self::CycleCamera => kb.cycle_camera = name,
             Self::ToggleDebugHud => kb.toggle_debug_hud = name,
             Self::ToggleHideHud => kb.toggle_hide_hud = name,

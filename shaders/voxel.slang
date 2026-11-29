@@ -63,7 +63,23 @@ VSOutput vsMain(VSInput input) {
         worldPos.z += wave * amp * 0.55;
     }
 
-    outv.clipPos   = mul(uFrame.viewProj, float4(worldPos, 1.0));
+    float3 renderPos = worldPos;
+    if (!isCutout && uFrame.miningBoxMin.w > 0.001 && uFrame.miningBoxMax.w > 0.001) {
+        float3 vNorm = unpackVoxelNormal(normalIdx);
+        float3 probe = worldPos - vNorm * 0.012;
+        if (all(probe >= uFrame.miningBoxMin.xyz) && all(probe <= uFrame.miningBoxMax.xyz)) {
+            float tHit = uFrame.cameraPos.w;
+            float pulse = uFrame.miningBoxMax.w;
+            float3 tremor = float3(
+                sin(tHit * 74.0 + worldPos.y * 5.0),
+                cos(tHit * 89.0 + worldPos.x * 5.0),
+                sin(tHit * 63.0 + worldPos.z * 5.0)
+            ) * (0.0038 * pulse);
+            renderPos += tremor - vNorm * (0.0055 * pulse);
+        }
+    }
+
+    outv.clipPos   = mul(uFrame.viewProj, float4(renderPos, 1.0));
     outv.worldPos  = worldPos;
     outv.uv        = input.uv;
     outv.ao        = AO_CURVE[aoLevel];
@@ -114,10 +130,12 @@ float sampleBlendedCascadedShadow(
     float edge = max(abs(nearUv.x - 0.5), abs(nearUv.y - 0.5));
     bool inNearDepth = (nearNdc.z >= 0.0 && nearNdc.z <= 1.0);
 
+    float invShadowRes = (uFrame.postParams.y > 0.00001) ? uFrame.postParams.y : (1.0 / 2048.0);
+
     // Low tier: Near cascade only (smoothly fades out past Near cascade boundary)
     if (shadowTier < 1.5) {
         if (inNearDepth && edge < 0.48) {
-            float sNear = sampleCascadePCF4(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, 1.75, depthBiasNear);
+            float sNear = sampleCascadePCF4(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, 1.75, depthBiasNear, invShadowRes);
             float fadeT = smoothstep(0.38, 0.48, edge);
             return lerp(sNear, 1.0, fadeT);
         }
@@ -125,18 +143,19 @@ float sampleBlendedCascadedShadow(
     }
 
     if (inNearDepth && edge < 0.36) {
-        return sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, nearSpread, depthBiasNear, shadowTier);
+        return sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, nearSpread, depthBiasNear, shadowTier, invShadowRes);
     } else if (inNearDepth && edge < 0.48) {
-        float sNear = sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, nearSpread, depthBiasNear, shadowTier);
-        float sFar  = sampleCascadeTiered(uShadowFar,  uFrame.lightViewProjFar,  biasedFar,  screenPos, farSpread,  depthBiasFar,  shadowTier);
+        float sNear = sampleCascadeTiered(uShadowNear, uFrame.lightViewProjNear, biasedNear, screenPos, nearSpread, depthBiasNear, shadowTier, invShadowRes);
+        float sFar  = sampleCascadeTiered(uShadowFar,  uFrame.lightViewProjFar,  biasedFar,  screenPos, farSpread,  depthBiasFar,  shadowTier, invShadowRes);
         float blendT = smoothstep(0.36, 0.48, edge);
         return lerp(sNear, sFar, blendT);
     } else {
-        return sampleCascadeTiered(uShadowFar, uFrame.lightViewProjFar, biasedFar, screenPos, farSpread, depthBiasFar, shadowTier);
+        return sampleCascadeTiered(uShadowFar, uFrame.lightViewProjFar, biasedFar, screenPos, farSpread, depthBiasFar, shadowTier, invShadowRes);
     }
 }
 
-// Quality-tiered Volumetric Sun Shafts (God Rays): 6 steps on Standard, 12 steps on Cinematic!
+// Quality-tiered Volumetric Sun Shafts (God Rays): 4 steps on Standard, 6 steps on Cinematic,
+// with single midpoint cloud occlusion lookup for fast mobile/Apple Silicon execution!
 float3 evalGodRaysHDR(
     float3 camPos,
     float3 worldPos,
@@ -166,10 +185,19 @@ float3 evalGodRaysHDR(
     float forwardShaft = pow(sunDot, 4.0) * 0.90 + pow(sunDot, 16.0) * 0.55;
     float phase = clamp(hgPhase * 0.65 + forwardShaft * 0.85, 0.02, 2.65);
 
-    int steps = (shaderTier >= 1.5) ? 12 : 6;
+    int steps = (shaderTier >= 1.5) ? 6 : 4;
     float stepLen = marchDist / float(steps);
     float jitter = interleavedGradientNoise(screenPos);
     float accum = 0.0;
+    float cloudVis = sampleRealCloudShadowTiered(
+        camPos + rayDir * (marchDist * 0.5),
+        sunDir,
+        uFrame.cameraPos.w,
+        uFrame.cloudParams.x,
+        uFrame.cloudParams.y,
+        uFrame.cloudParams.z,
+        cloudTier
+    );
 
     for (int i = 0; i < steps; i++) {
         float d = (float(i) + jitter) * stepLen;
@@ -177,21 +205,12 @@ float3 evalGodRaysHDR(
         float vis = (shadowTier < 1.5 || d < uFrame.cloudParams.w * 0.92)
             ? sampleShadowFast(uShadowNear, uFrame.lightViewProjNear, samplePos)
             : sampleShadowFast(uShadowFar,  uFrame.lightViewProjFar,  samplePos);
-        float cloudVis = sampleRealCloudShadowTiered(
-            samplePos,
-            sunDir,
-            uFrame.cameraPos.w,
-            uFrame.cloudParams.x,
-            uFrame.cloudParams.y,
-            uFrame.cloudParams.z,
-            cloudTier
-        );
         float heightDensity = exp(-max(samplePos.y - 16.0, 0.0) * 0.048);
-        accum += vis * cloudVis * heightDensity;
+        accum += vis * heightDensity;
     }
 
     float tierScale = (shaderTier >= 1.5) ? 1.0 : 0.72;
-    float density = (accum / float(steps)) * (marchDist / 58.0);
+    float density = (accum * cloudVis / float(steps)) * (marchDist / 58.0);
     float daylight = smoothstep(-0.08, 0.14, sunDir.y);
     float3 sunColor = evalNaturalSunColor(sunDir.y);
     float3 shaftTint = sunColor * float3(1.22, 1.14, 0.96);
@@ -240,28 +259,107 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float t = uFrame.cameraPos.w;
     float underwater = uFrame.postParams.w;
 
-    // Subtle world-space low-frequency tonal & roughness macro-variation (`fbm2D(worldPos.xz * 0.08)`)
-    // breaks up repetition across wide meadows, cliffs, masonry & foliage while keeping 32x32 pixel art crisp!
-    float worldMacro = fbm2D(inp.worldPos.xz * 0.08);
-    float macroShift = worldMacro - 0.5;
-    if (inp.tileIdx == 0u) {
-        float meadowWide = fbm2D(inp.worldPos.xz * 0.042);
-        float micro = valueNoise2D(inp.worldPos.xz * 0.24);
-        albedo *= lerp(float3(0.93, 0.97, 0.94), float3(1.06, 1.03, 0.92), meadowWide * 0.60 + worldMacro * 0.20 + micro * 0.20);
-    } else if (inp.tileIdx == 2u || inp.tileIdx == 16u) {
-        albedo *= lerp(0.94, 1.06, worldMacro);
-    } else if (inp.tileIdx == 3u || inp.tileIdx == 17u) {
-        float w1 = fbm2D(inp.worldPos.xy * 0.16 + inp.worldPos.zy * 0.16);
-        float w2 = valueNoise2D(inp.worldPos.xz * 0.30 + inp.worldPos.y * 0.22);
-        albedo *= lerp(0.92, 1.08, w1 * 0.55 + worldMacro * 0.25 + w2 * 0.20);
-    } else if (isFoliage && !isCutout) {
-        float leafVar = fbm2D(inp.worldPos.xz * 0.12 + inp.worldPos.y * 0.08);
-        albedo *= lerp(0.92, 1.09, leafVar * 0.72 + worldMacro * 0.28);
-    } else if (!isCutout && emissive < 0.02) {
-        albedo *= lerp(float3(0.96, 0.97, 0.98), float3(1.04, 1.03, 1.01), worldMacro);
+    // Lightweight world-space tonal & roughness macro-variation on Standard/Cinematic tiers
+    if (shaderTier >= 0.5) {
+        float worldMacro = valueNoise2D(inp.worldPos.xz * 0.09);
+        float macroShift = worldMacro - 0.5;
+        if (inp.tileIdx == 0u) {
+            albedo *= lerp(float3(0.94, 0.97, 0.94), float3(1.06, 1.03, 0.93), worldMacro);
+        } else if (inp.tileIdx == 2u || inp.tileIdx == 16u) {
+            albedo *= lerp(0.94, 1.06, worldMacro);
+        } else if (inp.tileIdx == 3u || inp.tileIdx == 17u) {
+            albedo *= lerp(0.93, 1.07, worldMacro);
+        } else if (isFoliage && !isCutout) {
+            albedo *= lerp(0.93, 1.08, worldMacro);
+        } else if (!isCutout && emissive < 0.02) {
+            albedo *= lerp(float3(0.96, 0.97, 0.98), float3(1.04, 1.03, 1.01), worldMacro);
+        }
+        if (!isCutout && metallic < 0.25 && emissive < 0.02) {
+            roughness = clamp(roughness + macroShift * 0.10, 0.06, 1.0);
+        }
     }
-    if (!isCutout && metallic < 0.25 && emissive < 0.02) {
-        roughness = clamp(roughness + macroShift * 0.11, 0.06, 1.0);
+
+    // Crisp 10-stage (0..=9) 32x32 pixel-art Voronoi & radial fracture animation on actively mined block!
+    if (!isCutout && uFrame.miningBoxMin.w > 0.001) {
+        float3 crackProbe = inp.worldPos - geomN * 0.012;
+        if (all(crackProbe >= uFrame.miningBoxMin.xyz) && all(crackProbe <= uFrame.miningBoxMax.xyz)) {
+            float progress = clamp(uFrame.miningBoxMin.w, 0.0, 0.999);
+            float stage = floor(progress * 10.0);
+            float stageT = (stage + 1.0) / 10.0;
+
+            float3 boxSize = max(uFrame.miningBoxMax.xyz - uFrame.miningBoxMin.xyz, float3(0.0625, 0.0625, 0.0625));
+            float3 rel = saturate((inp.worldPos - uFrame.miningBoxMin.xyz) / boxSize);
+            float2 faceUv;
+            if (abs(geomN.y) > 0.5) {
+                faceUv = rel.xz;
+            } else if (abs(geomN.x) > 0.5) {
+                faceUv = float2(rel.z, 1.0 - rel.y);
+            } else {
+                faceUv = float2(rel.x, 1.0 - rel.y);
+            }
+
+            // Snap fracture pattern onto 32x32 pixel-art grid matching block texels
+            float2 qUv = (floor(faceUv * 32.0) + 0.5) / 32.0;
+            float2 dc = qUv - float2(0.5, 0.5);
+            float distC = length(dc);
+            float ang = atan2(dc.y, dc.x);
+            float faceSeed = float(inp.normalIdx) * 3.17 + dot(floor(uFrame.miningBoxMin.xyz), float3(1.13, 2.71, 4.19));
+
+            // 3x3 Voronoi cellular fracture borders (f2 - f1 == 0 along polygon cracks)
+            float2 vp = qUv * 4.5 + float2(frac(faceSeed * 0.37) * 5.0, frac(faceSeed * 0.61) * 5.0);
+            float2 cellI = floor(vp);
+            float2 cellF = frac(vp);
+            float f1 = 8.0;
+            float f2 = 8.0;
+            for (int oy = -1; oy <= 1; oy++) {
+                for (int ox = -1; ox <= 1; ox++) {
+                    float2 nb = float2(float(ox), float(oy));
+                    float2 cid = cellI + nb;
+                    float2 pt = float2(
+                        0.15 + 0.70 * hash21(cid + float2(11.3, 4.7)),
+                        0.15 + 0.70 * hash21(cid + float2(29.1, 17.9))
+                    );
+                    float2 diff = nb + pt - cellF;
+                    float d = length(diff);
+                    if (d < f1) {
+                        f2 = f1;
+                        f1 = d;
+                    } else if (d < f2) {
+                        f2 = d;
+                    }
+                }
+            }
+            float edgeDist = f2 - f1;
+            float jag = (valueNoise2D(qUv * 9.5 + float2(faceSeed, faceSeed * 0.5)) - 0.5) * 0.16;
+
+            float reach = lerp(0.18, 0.86, stageT) + jag;
+            float crackWidth = lerp(0.055, 0.165, stageT);
+            float cellMask = step(edgeDist, crackWidth) * step(distC, reach);
+
+            // Primary jagged fissures radiating from impact center
+            float spokeWave = abs(sin(ang * 2.5 + jag * 6.5 + float(inp.normalIdx) * 0.95));
+            float spokeMask = step(spokeWave, lerp(0.075, 0.24, stageT)) * step(distC, lerp(0.20, 0.78, stageT) + jag);
+
+            // Chipped central fracture hollows in late stages (stages 5..=9)
+            float chipMask = (stage >= 5.0)
+                ? step(f1, lerp(0.04, 0.26, (stage - 4.0) / 5.0)) * step(distC, lerp(0.14, 0.44, (stage - 4.0) / 5.0))
+                : 0.0;
+
+            float crackMask = saturate(max(max(cellMask, spokeMask), chipMask));
+            float rimMask = saturate(step(edgeDist, crackWidth + 0.055) * step(distC, reach) * (1.0 - crackMask));
+
+            // Subtle stress darkening + strike flash + crisp deep cracks with chiseled light rim
+            albedo *= lerp(1.0, 0.86, stageT * 0.48) * (1.0 + uFrame.miningBoxMax.w * 0.09);
+            if (crackMask > 0.5) {
+                albedo *= lerp(0.18, 0.05, stageT);
+                roughness = 0.96;
+                microAo *= 0.22;
+                emissive *= 0.20;
+            } else if (rimMask > 0.5) {
+                albedo *= 1.16;
+                roughness = max(roughness, 0.85);
+            }
+        }
     }
 
     // Strict underground skylight gating:
@@ -382,7 +480,10 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float matteDamp = 1.0 - smoothstep(0.58, 0.86, roughness);
     float wetFresnel = wetMask * (0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 5.0));
     float reflStrength = lerp(0.028 * matteDamp * matteDamp, 0.78, metallic) + wetFresnel * 0.28;
-    float3 envRefl = evalPhysicalSkyHDR(reflDir, L) * skyFactor * (1.0 - roughness) * reflStrength * combinedAo;
+    float3 envRefl = float3(0.0, 0.0, 0.0);
+    if (reflStrength > 0.002 && skyFactor > 0.01 && roughness < 0.94) {
+        envRefl = evalPhysicalSkyHDR(reflDir, L) * skyFactor * (1.0 - roughness) * reflStrength * combinedAo;
+    }
 
     float3 color = albedo * (1.0 - metallic * 0.75) * ambient + directLight + sssContrib + envRefl;
 
@@ -457,18 +558,13 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         float fogStart = uFrame.skyZenith.w * 1.24;
         float fogEnd = uFrame.skyHorizon.w;
         float fogT = smoothstep(fogStart, fogEnd, camDist);
-        // Subtle distant low-lying valley mist (camDist > 34m) separating hillside silhouettes cleanly!
-        float valleyDist = smoothstep(34.0, 150.0, camDist);
-        float lowValley = exp(-max(inp.worldPos.y - 17.0, 0.0) * 0.085);
-        float forestMist = (shaderTier >= 0.5)
-            ? valleyDist * (0.12 + 0.28 * lowValley) * daylight * skyFactor
-            : 0.0;
-        float totalFog = clamp(max(fogT * 0.92, forestMist), 0.0, 0.92) * airWeight;
-
-        float3 outdoorFog = (shaderTier >= 1.5) ? evalAerialHazeHDR(-V, L) : evalPhysicalSkyHDR(-V, L);
-        float3 caveMist = float3(0.0016, 0.0020, 0.0032);
-        float3 fogColor = lerp(caveMist, outdoorFog, sunSkyGate);
-        color = lerp(color, fogColor, totalFog);
+        float totalFog = clamp(fogT * 0.92, 0.0, 0.92) * airWeight;
+        if (totalFog > 0.002) {
+            float3 outdoorFog = (shaderTier >= 1.5) ? evalAerialHazeHDR(-V, L) : evalPhysicalSkyHDR(-V, L);
+            float3 caveMist = float3(0.0016, 0.0020, 0.0032);
+            float3 fogColor = lerp(caveMist, outdoorFog, sunSkyGate);
+            color = lerp(color, fogColor, totalFog);
+        }
     }
 
     // Inside-Cloud Mist + True Underwater Vision Exponential Fog & Absorption

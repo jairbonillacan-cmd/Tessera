@@ -45,13 +45,16 @@ pub struct Swapchain {
     pub handle: vk::SwapchainKHR,
     pub format: vk::Format,
     pub extent: vk::Extent2D,
+    /// Offscreen 3D HDR scene extent (`extent * render_scale`), decoupled from native UI extent.
+    pub scene_extent: vk::Extent2D,
+    pub render_scale: f32,
     pub images: Vec<vk::Image>,
     pub image_views: Vec<vk::ImageView>,
-    /// Active MSAA sample count for main scene targets (4x on M1/Windows, clean 2x/1x fallback).
+    /// Active MSAA sample count for main scene targets (4x on desktop, 1x on macOS Retina TBDR).
     pub msaa_samples: vk::SampleCountFlags,
-    /// MSAA HDR (`R16G16B16A16_SFLOAT`) main scene color buffer.
-    pub msaa_hdr_color: GpuImage,
-    /// MSAA depth buffer for main scene.
+    /// Optional MSAA HDR (`R16G16B16A16_SFLOAT`) main scene color buffer (`None` when 1x).
+    pub msaa_hdr_color: Option<GpuImage>,
+    /// Scene depth buffer for main scene.
     pub msaa_depth: GpuImage,
     /// 1x Resolved HDR (`R16G16B16A16_SFLOAT`) scene color texture fed into Bloom & AgX Post-Process.
     pub hdr_resolved: GpuImage,
@@ -67,6 +70,7 @@ impl Swapchain {
         width: u32,
         height: u32,
         vsync: bool,
+        render_scale: f32,
         old_swapchain: vk::SwapchainKHR,
     ) -> Result<Self> {
         let loader = ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device);
@@ -169,35 +173,53 @@ impl Swapchain {
             image_views.push(unsafe { ctx.device.create_image_view(&view_info, None)? });
         }
 
-        // True HDR offscreen pipeline targets (R16G16B16A16_SFLOAT)
-        let msaa_hdr_color = GpuImage::new_hdr_target(
-            ctx,
-            extent.width,
-            extent.height,
-            msaa_samples,
-            false,
-            "scene_msaa_hdr",
-        )?;
+        let render_scale = if render_scale.is_finite() {
+            render_scale.clamp(0.45, 1.0)
+        } else {
+            1.0
+        };
+        let sw = ((extent.width as f32 * render_scale).round() as u32)
+            .clamp(extent.width.min(320), extent.width);
+        let sh = ((extent.height as f32 * render_scale).round() as u32)
+            .clamp(extent.height.min(180), extent.height);
+        let scene_extent = vk::Extent2D {
+            width: (sw & !1).max(2).min(extent.width),
+            height: (sh & !1).max(2).min(extent.height),
+        };
+
+        // True HDR offscreen pipeline targets (R16G16B16A16_SFLOAT) at `scene_extent`
+        let msaa_hdr_color = if msaa_samples != vk::SampleCountFlags::TYPE_1 {
+            Some(GpuImage::new_hdr_target(
+                ctx,
+                scene_extent.width,
+                scene_extent.height,
+                msaa_samples,
+                false,
+                "scene_msaa_hdr",
+            )?)
+        } else {
+            None
+        };
         let msaa_depth = GpuImage::new_depth_msaa(
             ctx,
-            extent.width,
-            extent.height,
+            scene_extent.width,
+            scene_extent.height,
             msaa_samples,
             false,
             "scene_msaa_depth",
         )?;
         let hdr_resolved = GpuImage::new_hdr_target(
             ctx,
-            extent.width,
-            extent.height,
+            scene_extent.width,
+            scene_extent.height,
             vk::SampleCountFlags::TYPE_1,
             true,
             "scene_hdr_resolved",
         )?;
 
         let mut bloom_mips = Vec::with_capacity(BLOOM_MIP_COUNT);
-        let mut bw = (extent.width / 2).max(2);
-        let mut bh = (extent.height / 2).max(2);
+        let mut bw = (scene_extent.width / 2).max(2);
+        let mut bh = (scene_extent.height / 2).max(2);
         for level in 0..BLOOM_MIP_COUNT {
             bloom_mips.push(GpuImage::new_hdr_target(
                 ctx,
@@ -212,14 +234,16 @@ impl Swapchain {
         }
 
         ctx.immediate_submit(|cmd| {
-            transition_image_layout(
-                &ctx.device,
-                cmd,
-                msaa_hdr_color.image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageAspectFlags::COLOR,
-            );
+            if let Some(ref msaa_hdr) = msaa_hdr_color {
+                transition_image_layout(
+                    &ctx.device,
+                    cmd,
+                    msaa_hdr.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageAspectFlags::COLOR,
+                );
+            }
             transition_image_layout(
                 &ctx.device,
                 cmd,
@@ -253,6 +277,8 @@ impl Swapchain {
             handle,
             format: surface_format.format,
             extent,
+            scene_extent,
+            render_scale,
             images,
             image_views,
             msaa_samples,
@@ -266,7 +292,9 @@ impl Swapchain {
     }
 
     pub fn destroy(self, ctx: &VulkanContext) {
-        self.msaa_hdr_color.destroy(ctx);
+        if let Some(msaa_hdr) = self.msaa_hdr_color {
+            msaa_hdr.destroy(ctx);
+        }
         self.msaa_depth.destroy(ctx);
         self.hdr_resolved.destroy(ctx);
         for mip in self.bloom_mips {

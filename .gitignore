@@ -1,5 +1,7 @@
 /target/
 /tools/
+/.vscode/
+/Tessera.app/
 /worlds/
 /config/
 /logs/

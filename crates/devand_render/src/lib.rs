@@ -11,8 +11,8 @@ pub mod skin;
 pub mod uniforms;
 
 pub use avatar::{
-    build_avatar_mesh, build_first_person_mesh, AvatarRenderState, AvatarVertex,
-    FirstPersonItemState,
+    build_avatar_mesh, build_dropped_items_mesh, build_first_person_mesh, AvatarRenderState,
+    AvatarVertex, DroppedItemVisual, FirstPersonItemState, DROPPED_ITEM_MAX_VERTICES,
 };
 pub use clouds::{cloud_layer_at_pos, CloudLayerSpec, CLOUD_LAYERS};
 pub use renderer::{RenderSceneInput, TesseraRenderer};

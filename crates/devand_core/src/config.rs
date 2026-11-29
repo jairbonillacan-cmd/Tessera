@@ -56,6 +56,10 @@ impl FpsLimit {
     }
 }
 
+fn default_drop_item_key() -> String {
+    "KeyQ".to_string()
+}
+
 /// Fully configurable key bindings stored as canonical winit KeyCode names (e.g. "KeyW", "Space").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,6 +77,8 @@ pub struct KeyBindings {
     pub toggle_debug_hud: String,
     pub toggle_hide_hud: String,
     pub toggle_fullscreen: String,
+    #[serde(default = "default_drop_item_key")]
+    pub drop_item: String,
 }
 
 impl Default for KeyBindings {
@@ -91,12 +97,15 @@ impl Default for KeyBindings {
             toggle_debug_hud: "F3".to_string(),
             toggle_hide_hud: "F1".to_string(),
             toggle_fullscreen: "F11".to_string(),
+            drop_item: default_drop_item_key(),
         }
     }
 }
 
 pub const MIN_RENDER_DISTANCE: u32 = 2;
 pub const MAX_RENDER_DISTANCE: u32 = 20;
+pub const MIN_RENDER_SCALE: f32 = 0.45;
+pub const MAX_RENDER_SCALE: f32 = 1.00;
 
 /// High-level graphics quality preset selectable in Launcher & in-game Video settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +299,14 @@ fn default_cloud_quality() -> CloudQuality {
 
 fn default_bloom_enabled() -> bool {
     true
+}
+
+fn default_render_scale() -> f32 {
+    if cfg!(target_os = "macos") {
+        0.65
+    } else {
+        1.0
+    }
 }
 
 fn default_show_backpack() -> bool {
@@ -1238,6 +1255,8 @@ pub struct GameSettings {
     pub cloud_quality: CloudQuality,
     #[serde(default = "default_bloom_enabled")]
     pub bloom_enabled: bool,
+    #[serde(default = "default_render_scale")]
+    pub render_scale: f32,
     #[serde(default = "default_master_volume")]
     pub master_volume: f32,
     #[serde(default = "default_music_volume")]
@@ -1280,6 +1299,7 @@ impl Default for GameSettings {
             shadow_quality: default_shadow_quality(),
             cloud_quality: default_cloud_quality(),
             bloom_enabled: default_bloom_enabled(),
+            render_scale: default_render_scale(),
             master_volume: default_master_volume(),
             music_volume: default_music_volume(),
             sfx_volume: default_sfx_volume(),
@@ -1308,6 +1328,7 @@ impl GameSettings {
                 self.god_rays_strength = 0.0;
                 self.cloud_shadow_strength = 0.25;
                 self.render_distance = 6;
+                self.render_scale = if cfg!(target_os = "macos") { 0.55 } else { 0.75 };
             }
             QualityPreset::Medium => {
                 self.shader_quality = ShaderQuality::Standard;
@@ -1318,6 +1339,7 @@ impl GameSettings {
                 self.god_rays_strength = 0.45;
                 self.cloud_shadow_strength = 0.50;
                 self.render_distance = 8;
+                self.render_scale = if cfg!(target_os = "macos") { 0.65 } else { 0.90 };
             }
             QualityPreset::High => {
                 self.shader_quality = ShaderQuality::Cinematic;
@@ -1328,6 +1350,7 @@ impl GameSettings {
                 self.god_rays_strength = 0.85;
                 self.cloud_shadow_strength = 0.68;
                 self.render_distance = 10;
+                self.render_scale = if cfg!(target_os = "macos") { 0.75 } else { 1.0 };
             }
             QualityPreset::Ultra => {
                 self.shader_quality = ShaderQuality::Cinematic;
@@ -1338,6 +1361,7 @@ impl GameSettings {
                 self.god_rays_strength = 1.05;
                 self.cloud_shadow_strength = 0.78;
                 self.render_distance = 14;
+                self.render_scale = 1.0;
             }
             QualityPreset::Custom => {}
         }
@@ -1356,6 +1380,11 @@ impl GameSettings {
         settings.render_distance = settings
             .render_distance
             .clamp(MIN_RENDER_DISTANCE, MAX_RENDER_DISTANCE);
+        settings.render_scale = if settings.render_scale.is_finite() {
+            settings.render_scale.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE)
+        } else {
+            default_render_scale()
+        };
         settings.master_volume = settings.master_volume.clamp(0.0, 1.5);
         settings.music_volume = settings.music_volume.clamp(0.0, 1.5);
         settings.sfx_volume = settings.sfx_volume.clamp(0.0, 1.5);

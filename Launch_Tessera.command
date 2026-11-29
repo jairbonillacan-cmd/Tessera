@@ -4,14 +4,25 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-# Finder double-click shells do not always load ~/.zshrc or Cargo's PATH
-if [[ -f "$HOME/.cargo/env" ]]; then
+# Prefer self-contained workspace tools/ environment first
+if [[ -f "$ROOT/dev_env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/dev_env.sh"
+elif [[ -f "$ROOT/tools/cargo/env" ]]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/tools/cargo/env"
+elif [[ -f "$HOME/.cargo/env" ]]; then
   # shellcheck disable=SC1091
   source "$HOME/.cargo/env"
 fi
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 
 detect_vulkan_sdk() {
+  if [[ -d "$ROOT/tools/vulkan" && ( -f "$ROOT/tools/vulkan/lib/libvulkan.1.dylib" || -f "$ROOT/tools/vulkan/share/vulkan/icd.d/MoltenVK_icd.json" || -f "$ROOT/tools/vulkan/etc/vulkan/icd.d/MoltenVK_icd.json" ) ]]; then
+    echo "$ROOT/tools/vulkan"
+    return 0
+  fi
+
   if [[ -n "${VULKAN_SDK:-}" && -d "${VULKAN_SDK}" ]]; then
     echo "${VULKAN_SDK}"
     return 0
@@ -32,7 +43,7 @@ detect_vulkan_sdk() {
   fi
 
   for prefix in /usr/local /opt/homebrew; do
-    if [[ -f "$prefix/lib/libvulkan.1.dylib" || -f "$prefix/share/vulkan/icd.d/MoltenVK_icd.json" ]]; then
+    if [[ -f "$prefix/lib/libvulkan.1.dylib" || -f "$prefix/share/vulkan/icd.d/MoltenVK_icd.json" || -f "$prefix/etc/vulkan/icd.d/MoltenVK_icd.json" ]]; then
       echo "$prefix"
       return 0
     fi
@@ -45,10 +56,19 @@ SDK_ROOT="$(detect_vulkan_sdk || true)"
 if [[ -n "$SDK_ROOT" ]]; then
   export VULKAN_SDK="$SDK_ROOT"
   if [[ -d "$VULKAN_SDK/lib" ]]; then
-    export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+    export DYLD_FALLBACK_LIBRARY_PATH="$VULKAN_SDK/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
   fi
-  if [[ -z "${VK_ICD_FILENAMES:-}" && -f "$VULKAN_SDK/share/vulkan/icd.d/MoltenVK_icd.json" ]]; then
-    export VK_ICD_FILENAMES="$VULKAN_SDK/share/vulkan/icd.d/MoltenVK_icd.json"
+  if [[ -z "${VK_ICD_FILENAMES:-}" ]]; then
+    for icd in \
+      "$VULKAN_SDK/share/vulkan/icd.d/MoltenVK_icd.json" \
+      "$VULKAN_SDK/etc/vulkan/icd.d/MoltenVK_icd.json" \
+      "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json" \
+      "/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json"; do
+      if [[ -f "$icd" ]]; then
+        export VK_ICD_FILENAMES="$icd"
+        break
+      fi
+    done
   fi
   if [[ -z "${VK_LAYER_PATH:-}" && -d "$VULKAN_SDK/share/vulkan/explicit_layer.d" ]]; then
     export VK_LAYER_PATH="$VULKAN_SDK/share/vulkan/explicit_layer.d"

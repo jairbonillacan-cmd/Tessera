@@ -514,6 +514,78 @@ impl BreakChipSystem {
         }
     }
 
+    /// Spawns 5 tiny textured strike micro-chips popping off the hit face on each mining strike.
+    pub fn spawn_mining_hit_sparks(
+        &mut self,
+        world_pos: Vec3,
+        normal: Vec3,
+        face_tiles: [u8; 6],
+        sky_light: f32,
+    ) {
+        self.mix_seed(world_pos);
+        let n = if normal.length_squared() > 1e-4 {
+            normal.normalize()
+        } else {
+            Vec3::Y
+        };
+        let up_ref = if n.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+        let t1 = n.cross(up_ref).normalize_or_zero();
+        let t2 = n.cross(t1).normalize_or_zero();
+        let sky_u8 = (sky_light.clamp(0.0, 1.0) * 15.0).round() as u8;
+        let sanitized_tiles = face_tiles.map(sanitize_chip_tile);
+        let emissive = sanitized_tiles.iter().any(|&t| t == tiles::AMBER_LANTERN);
+        let foliage = sanitized_tiles.iter().any(|&t| is_foliage_tile(t));
+        let floor_y = (world_pos.y - 1.0).floor();
+
+        for i in 0..5usize {
+            if self.chips.len() >= MAX_ACTIVE_CHIPS {
+                self.chips.remove(0);
+            }
+            let half_size = self.range(0.018, 0.028);
+            let s1 = self.range(-0.12, 0.12);
+            let s2 = self.range(-0.12, 0.12);
+            let spawn_pos = world_pos + n * 0.025 + t1 * s1 + t2 * s2;
+            let vel = n * self.range(1.25, 2.35)
+                + t1 * self.range(-1.15, 1.15)
+                + t2 * self.range(-1.15, 1.15)
+                + Vec3::Y * self.range(0.85, 1.85);
+            let u0 = ((i % 4) as f32 * 0.25).clamp(0.0, 0.75);
+            let v0 = (((i * 3) % 4) as f32 * 0.25).clamp(0.0, 0.75);
+            let rot = Vec3::new(
+                self.range(0.0, std::f32::consts::TAU),
+                self.range(0.0, std::f32::consts::TAU),
+                self.range(0.0, std::f32::consts::TAU),
+            );
+            let rot_vel = Vec3::new(
+                self.range(-14.0, 14.0),
+                self.range(-14.0, 14.0),
+                self.range(-14.0, 14.0),
+            );
+            let lifetime = self.range(0.32, 0.54);
+            self.chips.push(BreakChip {
+                pos: spawn_pos,
+                vel,
+                rot,
+                rot_vel,
+                base_half_size: half_size,
+                age: 0.0,
+                lifetime,
+                face_tiles: sanitized_tiles,
+                sky_light: sky_u8,
+                uv_min: [u0, v0],
+                uv_span: 0.25,
+                floor_y,
+                restitution: 0.32,
+                density: 1.5,
+                water_surface_y: f32::NEG_INFINITY,
+                buoyancy_phase: 0.0,
+                on_ground: false,
+                emissive,
+                foliage,
+            });
+        }
+    }
+
     /// Backwards-compatible single-tile burst forwarding cleanly into `spawn_block_shatter`.
     pub fn spawn_textured_burst(
         &mut self,

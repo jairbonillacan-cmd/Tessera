@@ -93,21 +93,20 @@ float4 fsPost(VSOutput inp) : SV_Target0 {
         uv = clamp(uv + warp, tx * 1.5, 1.0 - tx * 1.5);
     }
 
-    // Gentle Contrast Adaptive Sharpening (slightly softened underwater for authentic liquid optics)
-    float3 c  = uHdrScene.Sample(uv).rgb;
-    float3 n  = uHdrScene.Sample(uv + float2( 0.0, -tx.y)).rgb;
-    float3 s  = uHdrScene.Sample(uv + float2( 0.0,  tx.y)).rgb;
-    float3 w  = uHdrScene.Sample(uv + float2(-tx.x,  0.0)).rgb;
-    float3 e  = uHdrScene.Sample(uv + float2( tx.x,  0.0)).rgb;
+    // Gentle Contrast Adaptive Sharpening (single-tap when sharpen disabled on Fast tier!)
+    float3 hdr = uHdrScene.Sample(uv).rgb;
+    if (pc.params.z > 0.001) {
+        float3 n = uHdrScene.Sample(uv + float2( 0.0, -tx.y)).rgb;
+        float3 s = uHdrScene.Sample(uv + float2( 0.0,  tx.y)).rgb;
+        float3 w = uHdrScene.Sample(uv + float2(-tx.x,  0.0)).rgb;
+        float3 e = uHdrScene.Sample(uv + float2( tx.x,  0.0)).rgb;
 
-    float3 minRgb = min(c, min(min(n, s), min(w, e)));
-    float3 maxRgb = max(c, max(max(n, s), max(w, e)));
-    float sharpenAmt = pc.params.z * lerp(0.11, 0.04, underwater);
-    float3 sharp = c + (c * 4.0 - (n + s + w + e)) * sharpenAmt;
-
-    // Physically-based multi-mip Dual-Kawase HDR Bloom (cleanly skipped when bloom is disabled!)
-    // Clean neighbor clamp (0.92..1.08) preserves crisp 32x32 pixel art with zero halos!
-    float3 hdr = clamp(sharp, minRgb * 0.92, maxRgb * 1.08);
+        float3 minRgb = min(hdr, min(min(n, s), min(w, e)));
+        float3 maxRgb = max(hdr, max(max(n, s), max(w, e)));
+        float sharpenAmt = pc.params.z * lerp(0.11, 0.04, underwater);
+        float3 sharp = hdr + (hdr * 4.0 - (n + s + w + e)) * sharpenAmt;
+        hdr = clamp(sharp, minRgb * 0.92, maxRgb * 1.08);
+    }
     if (pc.params.y > 0.0001) {
         hdr += uBloomTex.Sample(uv).rgb * pc.params.y;
     }

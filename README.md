@@ -53,22 +53,23 @@ Next-generation voxel survival game (**Tessera**) and custom Rust + Vulkan 1.3/1
   Double-click **`Launch Tessera.bat`** (or run `cargo run -p tessera_launcher`). To launch the client directly: `cargo run -p tessera_client`.
 
 ### macOS (Apple Silicon M1–M4)
-Tessera runs natively on Apple Silicon Macs (`arm64`) through **Vulkan 1.3+ / MoltenVK** with Retina 2× HiDPI scaling and smooth trackpad hotbar scrolling:
+Tessera runs natively on Apple Silicon Macs (`arm64`) through **Vulkan 1.3+ / MoltenVK** with Retina 2× HiDPI scaling, smooth trackpad hotbar scrolling, and a **100% self-contained local development toolchain** under `tools/` (Rust/Cargo, `rust-analyzer`, Slang, Vulkan 1.4 / MoltenVK, validation layers, and SPIR-V tools):
 
-1. **Install Xcode Command Line Tools & Rust**:
+1. **Install Xcode Command Line Tools** (only system prerequisite):
    ```bash
    xcode-select --install
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
-2. **Install the LunarG Vulkan SDK for macOS** (`1.3.280+` / `1.4+` with **MoltenVK** & **Slang**):
-   - Download from [vulkan.lunarg.com/sdk/home#mac](https://vulkan.lunarg.com/sdk/home#mac) and run the installer.
-3. **Run the one-command setup & build script** (detects MoltenVK, compiles all 11 Slang shaders, runs workspace tests, and builds release binaries):
+2. **Bootstrap & build everything locally inside `tools/`** (no global `~/.cargo`, `~/.rustup`, or system Vulkan SDK required):
    ```bash
    ./scripts/setup_macos.sh
    ```
    *(Pass `--debug` for faster debug builds or `--skip-tests` to skip tests.)*
+3. **Develop from Terminal or IDE**:
+   - Activate the local toolchain in your shell: `source ./dev_env.sh` (or run one-off commands with `./dev_env.sh cargo test --workspace`).
+   - Recompile all 11 Slang shaders anytime: `./scripts/compile_shaders.sh`.
+   - Opening the folder in VS Code / Cursor / Antigravity automatically picks up `tools/` via `.vscode/settings.json`.
 4. **Launch Tessera**:
-   - Double-click **`Launch_Tessera.command`** straight from Finder, or run `./Launch_Tessera.command` in Terminal. The launcher automatically locates the Vulkan SDK / MoltenVK ICD and starts the client.
+   - Double-click **`Tessera.app`** or **`Launch_Tessera.command`** straight from Finder (or run `open ./Tessera.app`). Deleting the Tessera folder cleanly removes the project and all local tools.
 
 ### Choosing a game version
 
