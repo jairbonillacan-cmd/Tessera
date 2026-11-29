@@ -5,7 +5,45 @@ Consulta las notas desde **Novedades** en Tessera Launcher o abre el [historial 
 
 ---
 
-## [v0.9.2-alpha] — 2026-11-28 *(En integración actual · Propiedades y Dureza de Bloques por Datos, Micro-Fragmentos 4×4×4, Colisiones Estrictas y Agua Legible)*
+## [v0.9.4-alpha] — 2026-11-28 *(Integrada · Atmósfera AAA, AgX Punchy, Valle Topográfico, Santuario Gótico y Motor Musical Adaptativo — 141/141 tests · 11/11 capturas RX 9060 XT)*
+
+> **Enfoque de la versión:** Corrección matricial de AgX y salto atmosférico AAA (`11/11` shaders Slang, `141/141` tests con `-D warnings`, `11/11` capturas `1280×720` Vulkan RX 9060 XT), valle montañoso hasta `y = 50`, Santuario en capilla gótica con cornisas continuas, motor musical procedural adaptativo (`MusicEngine`), reverberación `StereoReverb` en cuevas, `BlockHit`, fauna/agua espacial y `ADR-0012`.
+
+### Postprocesado AgX Punchy & Atmósfera AAA
+- **Corrección matricial AgX, curva Punchy CDL y EOTF IEC 61966-2-1 (`shaders/post.slang`)**: corregido el producto transpuesto `mul(val, agxMat)` → `mul(agxMat, val)` y `mul(agxMatInv, val)` eliminando el velo gris-salmón; aplicada curva *AgX Punchy CDL* (`pow (1.24, 1.24, 1.26)` + saturación `1.24`) y conversión exacta por tramos sRGB → lineal.
+- **Cielo cerúleo profundo, nubes sin cortes de malla, agua nocturna zafiro y partículas GPU (`shaders/{common,sky,voxel,clouds,water,particles}.slang`, `devand_render`)**: gradiente Rayleigh/Mie cerúleo profundo, nubes 3D desde `y = 94 m` sustituyendo `evalAerialHazeHDR` por `evalPhysicalSkyHDR` en `clouds.slang` (cero triángulos cenitales y disolución suave antes del límite de malla `430/550/620 m`), agua nocturna zafiro profundo con destellos ámbar, crevice AO reforzado, bruma baja de valle, rayos crepusculares y partículas GPU (polen diurno y luciérnagas nocturnas).
+
+### Valle Montañoso & Santuario Gótico
+- **Topografía procedural del valle exterior (`flat_world.rs`, `sim.rs`)**: `terrain_surface_y` mantiene intacto el claro inicial (`r <= 28.5 m` en `y = 16`) y eleva el entorno en colinas boscosas, terrazas y crestas calizas hasta `y = 50` (`cy = 0..=1`).
+- **Santuario en capilla gótica**: reconstruido con piedra musgosa, vigas de madera, contrafuertes, pórtico, cornisas continuas `STONE_SLAB` sin vigas flotantes y techo a dos aguas escalonado conservando la penumbra interior (`sky_light < 0.35`).
+
+### Motor Musical Adaptativo, Reverberación de Cueva & Foley Vivo
+- **Banda sonora polifónica en tiempo real (`devand_audio::music::MusicEngine`)**: 4 instrumentos físicos/armónicos (*FeltPiano*, *WoodlandHarp*, *WarmStrings*, *StarlightCelesta*) y 5 estados medidos — `Menu` (`rms 0.06839 / peak 0.3619`), `Daylight` (`0.07082 / 0.3035`), `Night` (`0.04666 / 0.2366`), `Cave` (`0.02965 / 0.1867`) y `Underwater` (`0.03789 / 0.2007`) — con deslizador *Music Volume* (`default 72%`) en `Settings -> Audio` y flag `--open-audio-settings`.
+- **Reverberación espacial, picado progresivo y fauna/agua 3D (`devand_audio`, `tessera_sim`)**: `StereoReverb` Schroeder/FDN modulada por `sky_light` (`ratio = 60.0×` en cámara aislada y `41.4×` extremo-a-extremo en `BlockHit(Stone)`), Foley incremental `SimSoundEvent::BlockHit`, canto de aves 3D diurno, grillos nocturnos y agua corriente espacial (`dry 0.00087` → `calm 0.00678` → `rush 0.01783`, `pan R/L = 35.3×`).
+- **Nuevo `ADR-0012` y validación integral**: añadido `docs/adr/0012-atmosfera-aaa-postprocesado-agx-y-motor-musical-adaptativo.md` (enlazado en `docs/adr/README.md`) con **141/141 tests** verdes (`RUSTFLAGS="-D warnings"`), **11/11 shaders Slang** y **11/11 capturas `1280×720` Vulkan RX 9060 XT**.
+
+---
+
+## [v0.9.3-alpha] — 2026-11-28 *(Integrada · Hidrodinámica Celular Conservativa, Presión Hidrostática, Superficie Libre de 4 Esquinas y Flotabilidad — 134/134 tests · RX 9060 XT)*
+
+> **Enfoque de la versión:** Simulación hidrodinámica celular con conservación exacta de masa y presión hidrostática para vasos comunicantes, mallado suave de superficie libre en 4 esquinas con advección y espuma en `water.slang`, vadeo vs nado profundo, flotabilidad de micro-vóxeles según `BlockDef::density` y `ADR-0011`.
+
+### Motor Celular Conservativo & Presión Hidrostática
+- **Campo fluido compacto y persistencia Zstd (`devand_voxel::fluid`, `chunk.rs`, `storage.rs`, `world.rs`)**: añadido `fluid: Option<Box<[u8; CHUNK_VOLUME]>>` (cero memoria extra en chunks secos) persistido mediante trailer retrocompatible `b"FLUD"`, con cuantización de masa `0..=80` (`FLUID_MAX_LEVEL = 64` en superficie + hasta `+16` de compresión hidrostática bajo columna para vasos comunicantes y tubos en U).
+- **Solver a `20 Hz` con conservación exacta de masa (`tessera_sim`)**: caída gravitatoria (`-Y`), nivelación lateral con tensión superficial (`>= 4/64` en suelo plano seco y drenaje total hasta `0` en pendientes), descompresión ascendente (`+Y`), conservación global exacta (`total_fluid_mass()`), desplazamiento Arquímedes al colocar sólidos dentro del agua y reposo con `0` celdas activas al estabilizarse.
+
+### Superficie Libre de 4 Esquinas & Shader Advectado
+- **Mallado suave `2×2` y normales continuas C⁰ por vértice (`mesher.rs`)**: interpolación de alturas en 4 esquinas (`0.08 m..0.88 m`, unión a `1.0 m` bajo agua y labios curvos en cascadas), paredes laterales trapezoidales sin costuras y normales suaves continuas C⁰ calculadas por vértice mediante diferencias centrales `(dh_dx, dh_dz)` sobre las 4 columnas vecinas — todo empaquetado en `VoxelVertex` sin cambiar el layout Vulkan (`uv = flow_vel.xz`, `bits 3..11` en caras `+Y` con centro `0.0` exacto en `7` y capa constante `tiles::WATER = 19.0`, `bits 13..21 = flow_speed`, `bits 28..32 = depth_norm` `1..=15`).
+- **Advección de corriente y espuma de encaje traslúcida (`shaders/water.slang`)**: normales suaves continuas C⁰ sin pliegues diagonales por triángulo en rampas y cascadas, advección de ondas y textura a lo largo del flujo, espuma de encaje traslúcida (`totalFoam * 0.68`) en rápidos y cascadas (`flowSpeed`) y opacidad graduada (`0.34..0.52` en charcos someros → `0.48..0.92` en estanques profundos).
+
+### Hidrodinámica del Jugador, Flotabilidad & `ADR-0011`
+- **Vadeo en charcos vs nado profundo (`controller.rs`)**: diferenciación entre vadeo somero (`0.04 <= submersion < 0.34`, caminar/saltar *grounded* con arrastre) y nado profundo (`>= 0.34 || eyes_underwater`, flotabilidad Arquímedes + corriente 3D de cascada).
+- **Flotabilidad de micro-vóxeles por densidad (`chips.rs`, `main.rs`, `ui.rs`)**: fragmentos guiados por `BlockDef::density` — madera, follaje y flora (`density < 0.95`) flotan y oscilan en `water_surface_y`, mientras piedra y tierra (`density >= 0.95`) se hunden lentamente con arrastre viscoso; añadidos flag CLI `--fluid-demo` y telemetría `Fluid: <n> active` en `F3`.
+- **Nuevo `ADR-0011`**: añadido `docs/adr/0011-hidrodinamica-celular-conservacion-de-masa-superficie-libre-y-flotabilidad.md` (enlazado en `docs/adr/README.md`).
+
+---
+
+## [v0.9.2-alpha] — 2026-11-28 *(Integrada · Propiedades y Dureza de Bloques por Datos, Micro-Fragmentos 4×4×4, Colisiones Estrictas y Agua Legible)*
 
 > **Enfoque de la versión:** Propiedades físicas y dureza por datos en los 26 bloques (`MaterialClass` / `BlockDef`), micro-fragmentos `4×4×4` de `5.0–7.8 cm` (y fragmentación por celda real en compuestos), colisiones estrictas anti-solapamiento con bloqueo de *uncrouch* bajo losas, agua claramente visible en ángulos picados (`alpha 0.48..=0.92`) y `ADR-0010`.
 

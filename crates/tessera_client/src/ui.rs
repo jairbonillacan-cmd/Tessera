@@ -932,6 +932,21 @@ fn draw_settings_modal(
                                         changed = true;
                                     }
 
+                                    let mut music_pct = settings.music_volume * 100.0;
+                                    if ui_theme::slider_row(
+                                        ui,
+                                        "Music Volume",
+                                        &mut music_pct,
+                                        0.0..=100.0,
+                                        "%",
+                                        0,
+                                    )
+                                    .changed()
+                                    {
+                                        settings.music_volume = (music_pct / 100.0).clamp(0.0, 1.0);
+                                        changed = true;
+                                    }
+
                                     let mut sfx_pct = settings.sfx_volume * 100.0;
                                     if ui_theme::slider_row(
                                         ui,
@@ -1863,6 +1878,15 @@ fn draw_voxium_debug_hud(
                             String::new()
                         }
                     );
+                    let fluid_str = if player.in_water || player.water_submersion > 0.03 {
+                        format!(
+                            "Fluid: {} active  ·  Submerged {:.0}%",
+                            sim.active_fluid_cells(),
+                            player.water_submersion * 100.0
+                        )
+                    } else {
+                        format!("Fluid: {} active", sim.active_fluid_cells())
+                    };
                     let target_str = if let Some(hit) = sim.aimed_hit {
                         let mat = hit.block_id.material().label();
                         let hard = match sim.aimed_hardness_secs() {
@@ -1912,6 +1936,7 @@ fn draw_voxium_debug_hud(
                             player.horiz_speed, player.vel.y
                         ),
                         format!("State: {state_str}"),
+                        fluid_str,
                         target_str,
                     ] {
                         ui.label(

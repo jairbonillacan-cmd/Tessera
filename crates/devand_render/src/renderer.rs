@@ -1040,6 +1040,36 @@ impl TesseraRenderer {
         );
     }
 
+    /// Hydrodynamic micro-voxel shatter supporting density-driven buoyancy (`density < 0.95`
+    /// floats & bobs on `water_surface_y`; `>= 0.95` sinks with viscous drag toward `floor_y`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_block_shatter_fluid(
+        &mut self,
+        world_pos: Vec3,
+        block: BlockId,
+        block_origin: IVec3,
+        face_tiles: [u8; 6],
+        sky_light: f32,
+        is_small: bool,
+        floor_y: f32,
+        restitution: f32,
+        density: f32,
+        water_surface_y: f32,
+    ) {
+        self.break_chips.spawn_block_shatter_fluid(
+            world_pos,
+            block,
+            block_origin,
+            face_tiles,
+            sky_light,
+            is_small,
+            floor_y,
+            restitution,
+            density,
+            water_surface_y,
+        );
+    }
+
     /// Backwards-compatible legacy break-chip helper (delegates to textured `VoxelVertex` chips
     /// lit with `self.player_sky_light` so chips stay authentically dark inside unlit caves).
     pub fn spawn_break_chips(&mut self, world_pos: Vec3, color_rgb: [f32; 3], is_micro: bool) {
@@ -1519,7 +1549,7 @@ impl TesseraRenderer {
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, sun_intensity],
             sky_zenith: [zenith.x, zenith.y, zenith.z, fog_start],
             sky_horizon: [horizon.x, horizon.y, horizon.z, fog_end],
-            params: [0.0, 0.88, input.god_rays_strength, 1.08],
+            params: [0.0, 0.88, input.god_rays_strength, 1.04],
             cloud_params: [
                 CLOUD_ALTITUDE,
                 CLOUD_DRIFT_SPEED,
@@ -2261,8 +2291,11 @@ impl TesseraRenderer {
                 }
             }
 
-            // 2g. Floating Atmospheric Orbs / Particles (disabled by default per user request!)
-            if self.show_orbs {
+            // 2g. GPU Atmospheric Forest Pollen Motes & Twilight Fireflies (strictly outdoor & above-water!)
+            if (self.show_orbs || self.shader_tier >= 2)
+                && !self.camera_underwater
+                && self.player_sky_light > 0.35
+            {
                 self.ctx.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,

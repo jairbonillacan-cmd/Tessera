@@ -29,6 +29,9 @@ struct BreakChip {
     uv_span: f32,
     floor_y: f32,
     restitution: f32,
+    density: f32,
+    water_surface_y: f32,
+    buoyancy_phase: f32,
     on_ground: bool,
     emissive: bool,
     foliage: bool,
@@ -140,13 +143,8 @@ impl BreakChipSystem {
         );
     }
 
-    /// Spawns fine textured 3D micro-voxel shatter debris:
-    /// - Full 1m blocks (`!is_small && !block.is_subvoxel()`): `4x4x4 = 64` fine micro-voxels
-    ///   (`5.0-7.8 cm`, `uv_span = 0.25`) preserving per-face tiles (`[+X,-X,+Y,-Y,+Z,-Z]`).
-    /// - Sculpted composite blocks (`!is_small && block.is_subvoxel()`): exact per-cell fragments
-    ///   from `SubVoxelGrid::for_block(block, block_origin)` preserving individual cell materials
-    ///   & emission (e.g. `LANTERN_POST` launches stone, mossy stone, and glowing amber shards!).
-    /// - Flora / tree / small breaks (`is_small`): `18` tiny micro-voxels (`4.0-6.4 cm`).
+    /// Extended shatter entry point delegating to `spawn_block_shatter_fluid` with `block.density()`
+    /// and no water surface (`f32::NEG_INFINITY`).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_block_shatter_ex(
         &mut self,
@@ -159,9 +157,49 @@ impl BreakChipSystem {
         floor_y: f32,
         restitution: f32,
     ) {
+        self.spawn_block_shatter_fluid(
+            world_pos,
+            block,
+            block_origin,
+            face_tiles,
+            sky_light,
+            is_small,
+            floor_y,
+            restitution,
+            block.density(),
+            f32::NEG_INFINITY,
+        );
+    }
+
+    /// Spawns fine textured 3D micro-voxel shatter debris with real density-driven fluid buoyancy:
+    /// - Full 1m blocks (`!is_small && !block.is_subvoxel()`): `4x4x4 = 64` fine micro-voxels
+    ///   (`5.0-7.8 cm`, `uv_span = 0.25`) preserving per-face tiles (`[+X,-X,+Y,-Y,+Z,-Z]`).
+    /// - Sculpted composite blocks (`!is_small && block.is_subvoxel()`): exact per-cell fragments
+    ///   from `SubVoxelGrid::for_block(block, block_origin)` preserving individual cell materials,
+    ///   densities & emission (e.g. `LANTERN_POST` launches stone, mossy stone & glowing amber!).
+    /// - Flora / tree / small breaks (`is_small`): `18` tiny micro-voxels (`4.0-6.4 cm`).
+    /// - When `water_surface_y.is_finite()`, low-density chips (`density < 0.95`, e.g. wood/foliage)
+    ///   float & bob gently at `water_surface_y`, while denser chips (`>= 0.95`, e.g. stone/dirt)
+    ///   sink slowly with hydrodynamic drag and damped floor bounce.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_block_shatter_fluid(
+        &mut self,
+        world_pos: Vec3,
+        block: BlockId,
+        block_origin: IVec3,
+        face_tiles: [u8; 6],
+        sky_light: f32,
+        is_small: bool,
+        floor_y: f32,
+        restitution: f32,
+        density: f32,
+        water_surface_y: f32,
+    ) {
         self.mix_seed(world_pos);
 
         let rest = restitution.clamp(0.05, 0.75);
+        let eff_density = if density > 0.01 { density } else { 1.0 };
+        let has_water = water_surface_y.is_finite();
         let sky_u8 = (sky_light.clamp(0.0, 1.0) * 15.0).round() as u8;
         let sanitized_tiles = face_tiles.map(sanitize_chip_tile);
         let emissive = sanitized_tiles.iter().any(|&t| t == tiles::AMBER_LANTERN);
@@ -192,7 +230,11 @@ impl BreakChipSystem {
                         let horiz_speed = self.range(0.85, 2.25);
                         let up_speed = self.range(1.55, 3.25) + iy as f32 * 0.30;
                         let half_size = self.range(0.020, 0.032);
-                        let lifetime = self.range(0.80, 1.25);
+                        let lifetime = if has_water {
+                            self.range(1.65, 2.30)
+                        } else {
+                            self.range(0.80, 1.25)
+                        };
 
                         let u0 = (((ix + iz) % 4) as f32 * 0.25).clamp(0.0, 0.75);
                         let v0 = ((3 - iy.min(3)) as f32 * 0.25).clamp(0.0, 0.75);
@@ -212,6 +254,7 @@ impl BreakChipSystem {
                             self.range(-12.0, 12.0),
                             self.range(-12.0, 12.0),
                         );
+                        let buoyancy_phase = self.range(0.0, std::f32::consts::TAU);
 
                         self.chips.push(BreakChip {
                             pos: spawn_pos,
@@ -227,6 +270,9 @@ impl BreakChipSystem {
                             uv_span,
                             floor_y,
                             restitution: rest,
+                            density: eff_density,
+                            water_surface_y,
+                            buoyancy_phase,
                             on_ground: false,
                             emissive,
                             foliage,
@@ -269,6 +315,17 @@ impl BreakChipSystem {
                         ];
                         let cell_emissive = cell.is_emissive();
                         let cell_foliage = cell.is_foliage();
+                        let cell_density = if cell_foliage {
+                            0.34
+                        } else if matches!(
+                            cell,
+                            devand_voxel::block::SubVoxelCell::Wood
+                                | devand_voxel::block::SubVoxelCell::Bark
+                        ) {
+                            0.72
+                        } else {
+                            eff_density.max(1.45)
+                        };
                         let cell_center = origin_f
                             + Vec3::new(
                                 (cx as f32 + 0.5) * SUBVOXEL_CELL_SIZE,
@@ -307,7 +364,11 @@ impl BreakChipSystem {
                             let horiz_speed =
                                 self.range(1.05, 2.35) * (0.68 + radial_mag * 1.15);
                             let up_speed = self.range(1.65, 3.45) + cy as f32 * 0.42;
-                            let lifetime = self.range(0.85, 1.35);
+                            let lifetime = if has_water {
+                                self.range(1.65, 2.35)
+                            } else {
+                                self.range(0.85, 1.35)
+                            };
 
                             let u0 = (cx as f32 * 0.25).clamp(0.0, 0.75);
                             let v0 = ((3 - cy) as f32 * 0.25).clamp(0.0, 0.75);
@@ -322,6 +383,7 @@ impl BreakChipSystem {
                                 self.range(-11.0, 11.0),
                                 self.range(-11.0, 11.0),
                             );
+                            let buoyancy_phase = self.range(0.0, std::f32::consts::TAU);
 
                             self.chips.push(BreakChip {
                                 pos: spawn_pos,
@@ -341,6 +403,9 @@ impl BreakChipSystem {
                                 uv_span,
                                 floor_y,
                                 restitution: rest,
+                                density: cell_density,
+                                water_surface_y,
+                                buoyancy_phase,
                                 on_ground: false,
                                 emissive: cell_emissive,
                                 foliage: cell_foliage,
@@ -388,7 +453,15 @@ impl BreakChipSystem {
                     let horiz_speed = self.range(1.05, 2.40) * (0.68 + radial_mag * 1.18);
                     let up_speed = self.range(1.65, 3.60) + iy as f32 * 0.42;
                     let half_size = self.range(0.025, 0.039);
-                    let lifetime = self.range(0.85, 1.35);
+                    let lifetime = if has_water {
+                        if eff_density < 0.95 {
+                            self.range(1.85, 2.55)
+                        } else {
+                            self.range(1.55, 2.15)
+                        }
+                    } else {
+                        self.range(0.85, 1.35)
+                    };
 
                     let u0 = (ix as f32 * 0.25).clamp(0.0, 0.75);
                     let v0 = ((3 - iy) as f32 * 0.25).clamp(0.0, 0.75);
@@ -409,6 +482,7 @@ impl BreakChipSystem {
                         self.range(-11.5, 11.5),
                         self.range(-11.5, 11.5),
                     );
+                    let buoyancy_phase = self.range(0.0, std::f32::consts::TAU);
 
                     self.chips.push(BreakChip {
                         pos: spawn_pos,
@@ -428,6 +502,9 @@ impl BreakChipSystem {
                         uv_span,
                         floor_y,
                         restitution: rest,
+                        density: eff_density,
+                        water_surface_y,
+                        buoyancy_phase,
                         on_ground: false,
                         emissive,
                         foliage,
@@ -475,6 +552,9 @@ impl BreakChipSystem {
         }
 
         let air_drag = (-1.15 * dt).exp();
+        let water_vel_drag = (-6.2 * dt).exp();
+        let water_rot_drag = (-5.0 * dt).exp();
+        let water_align = 1.0 - (-6.5 * dt).exp();
         let rest_slide_drag = (-7.5 * dt).exp();
 
         self.chips.retain_mut(|chip| {
@@ -484,6 +564,36 @@ impl BreakChipSystem {
             }
 
             let h = chip.current_half_size();
+            let in_water = chip.water_surface_y.is_finite() && (chip.pos.y - h) <= chip.water_surface_y;
+
+            if in_water && chip.density < 0.95 {
+                // Buoyant material (WOOD, BRANCH_CLUSTER, flora): hydrodynamic drag + Archimedes
+                // lift toward gently bobbing waterline + smooth horizontal resting orientation!
+                chip.vel *= water_vel_drag;
+                chip.rot_vel *= water_rot_drag;
+                let bob = (world_elapsed * 4.0 + chip.buoyancy_phase).sin() * 0.012;
+                let target_y =
+                    (chip.water_surface_y - chip.base_half_size * 0.25 + bob).max(chip.floor_y + h);
+                let buoyancy_acc = ((target_y - chip.pos.y) * 28.0).clamp(-10.0, 18.0);
+                chip.vel.y += buoyancy_acc * dt;
+                chip.pos += chip.vel * dt;
+                if chip.pos.y - h < chip.floor_y {
+                    chip.pos.y = chip.floor_y + h;
+                    chip.vel.y = chip.vel.y.max(0.0);
+                }
+                if (chip.pos.y - target_y).abs() < 0.16 {
+                    let snap_x = (chip.rot.x / std::f32::consts::FRAC_PI_2).round()
+                        * std::f32::consts::FRAC_PI_2;
+                    let snap_z = (chip.rot.z / std::f32::consts::FRAC_PI_2).round()
+                        * std::f32::consts::FRAC_PI_2;
+                    chip.rot.x += (snap_x - chip.rot.x) * water_align;
+                    chip.rot.z += (snap_z - chip.rot.z) * water_align;
+                }
+                chip.rot += chip.rot_vel * dt;
+                chip.on_ground = false;
+                return true;
+            }
+
             if chip.on_ground {
                 chip.vel.x *= rest_slide_drag;
                 chip.vel.z *= rest_slide_drag;
@@ -493,6 +603,36 @@ impl BreakChipSystem {
                 chip.pos.y = chip.floor_y + h;
                 chip.rot_vel *= rest_slide_drag;
                 chip.rot += chip.rot_vel * dt;
+                return true;
+            }
+
+            if in_water {
+                // Dense submerged material (STONE, DIRT, masonry): viscous drag + reduced gravity
+                // + heavily damped floor rebound (`restitution * 0.25`)!
+                chip.vel *= water_vel_drag;
+                chip.rot_vel *= water_rot_drag;
+                let eff_grav =
+                    CHIP_GRAVITY * ((chip.density - 1.0) / chip.density.max(0.01)).clamp(0.14, 0.58);
+                chip.vel.y += eff_grav * dt;
+                chip.pos += chip.vel * dt;
+                chip.rot += chip.rot_vel * dt;
+
+                if chip.pos.y - h <= chip.floor_y {
+                    chip.pos.y = chip.floor_y + h;
+                    if chip.vel.y < 0.0 {
+                        let bounce_vy =
+                            (-chip.vel.y * (chip.restitution * 0.25).clamp(0.02, 0.25)).max(0.0);
+                        chip.vel.x *= GROUND_FRICTION;
+                        chip.vel.z *= GROUND_FRICTION;
+                        chip.rot_vel *= GROUND_TUMBLE_DAMP;
+                        if bounce_vy < GROUND_SETTLE_SPEED {
+                            chip.vel.y = 0.0;
+                            chip.on_ground = true;
+                        } else {
+                            chip.vel.y = bounce_vy;
+                        }
+                    }
+                }
                 return true;
             }
 
@@ -844,6 +984,9 @@ mod tests {
                 uv_span: 0.25,
                 floor_y: 16.0,
                 restitution,
+                density: 2.60,
+                water_surface_y: f32::NEG_INFINITY,
+                buoyancy_phase: 0.0,
                 on_ground: false,
                 emissive: false,
                 foliage: false,
@@ -876,5 +1019,107 @@ mod tests {
         );
         assert_eq!(sys.active_count(), 18);
         assert!(sys.chips.iter().all(|c| c.base_half_size <= 0.033 && c.foliage));
+    }
+
+    #[test]
+    fn buoyant_wood_chips_float_at_water_surface_while_stone_sinks_slower_than_air() {
+        let water_y = 15.88;
+        let floor_y = 13.0;
+
+        // 1. WOOD (density = 0.72 < 0.95) shattered above/inside water floats and bobs at water_y!
+        let mut wood_sys = BreakChipSystem::new();
+        wood_sys.step_to_elapsed(0.0);
+        wood_sys.spawn_block_shatter_fluid(
+            Vec3::new(0.5, 15.65, 0.5),
+            BlockId::WOOD,
+            IVec3::new(0, 15, 0),
+            [tiles::WOOD_SIDE; 6],
+            1.0,
+            false,
+            floor_y,
+            0.30,
+            0.72,
+            water_y,
+        );
+        assert_eq!(wood_sys.active_count(), 64);
+
+        let mut t = 0.0;
+        for _ in 0..60 {
+            t += 0.02; // 1.20 s total
+            wood_sys.step_to_elapsed(t);
+        }
+        assert!(
+            !wood_sys.chips.is_empty(),
+            "Buoyant wood chips should still be floating visibly after 1.20 s"
+        );
+        let avg_wood_y: f32 =
+            wood_sys.chips.iter().map(|c| c.pos.y).sum::<f32>() / wood_sys.chips.len() as f32;
+        assert!(
+            (avg_wood_y - water_y).abs() < 0.12,
+            "WOOD micro-voxels (density=0.72) must float near water_surface_y={water_y}, got avg_y={avg_wood_y:.3}"
+        );
+        for c in &wood_sys.chips {
+            assert!(
+                c.pos.y > floor_y + 1.5,
+                "Buoyant wood chip sank toward pond floor: y={:.3}",
+                c.pos.y
+            );
+        }
+
+        // 2. STONE (density = 2.60 >= 0.95) sinks slower in water than in dry air and settles on floor_y!
+        let make_stone_drop = |surface_y: f32| {
+            let mut s = BreakChipSystem::new();
+            s.step_to_elapsed(0.0);
+            s.chips.push(BreakChip {
+                pos: Vec3::new(0.0, 15.70, 0.0),
+                vel: Vec3::ZERO,
+                rot: Vec3::ZERO,
+                rot_vel: Vec3::ZERO,
+                base_half_size: 0.03,
+                age: 0.0,
+                lifetime: 4.0,
+                face_tiles: [tiles::STONE; 6],
+                sky_light: 15,
+                uv_min: [0.0, 0.0],
+                uv_span: 0.25,
+                floor_y,
+                restitution: 0.44,
+                density: 2.60,
+                water_surface_y: surface_y,
+                buoyancy_phase: 0.0,
+                on_ground: false,
+                emissive: false,
+                foliage: false,
+            });
+            s
+        };
+
+        let mut stone_air = make_stone_drop(f32::NEG_INFINITY);
+        let mut stone_water = make_stone_drop(water_y);
+        let mut t2 = 0.0;
+        for _ in 0..25 {
+            t2 += 0.02; // 0.50 s
+            stone_air.step_to_elapsed(t2);
+            stone_water.step_to_elapsed(t2);
+        }
+        assert!(
+            stone_water.chips[0].pos.y > stone_air.chips[0].pos.y + 0.5,
+            "STONE must sink noticeably slower in water (y={:.3}) than in dry air (y={:.3})",
+            stone_water.chips[0].pos.y,
+            stone_air.chips[0].pos.y
+        );
+
+        // Continue stepping until submerged stone reaches & settles cleanly on floor_y
+        for _ in 0..100 {
+            t2 += 0.02; // +2.00 s (2.50 s total)
+            stone_water.step_to_elapsed(t2);
+        }
+        let h = stone_water.chips[0].current_half_size();
+        assert!(
+            (stone_water.chips[0].pos.y - (floor_y + h)).abs() < 0.02,
+            "Dense STONE chip should finish resting on pond floor_y={}, got y={:.3}",
+            floor_y + h,
+            stone_water.chips[0].pos.y
+        );
     }
 }

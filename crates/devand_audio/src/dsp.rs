@@ -372,3 +372,198 @@ pub fn normalize_peak(buf: &mut [f32], target_peak: f32) {
         }
     }
 }
+
+/// Single damped feedback comb filter (Schroeder/Freeverb topology) with 1-pole HF absorption.
+#[derive(Debug, Clone)]
+struct CombFilter {
+    buf: Vec<f32>,
+    idx: usize,
+    lp_state: f32,
+}
+
+impl CombFilter {
+    fn new(delay_samples: usize) -> Self {
+        Self {
+            buf: vec![0.0; delay_samples.max(16)],
+            idx: 0,
+            lp_state: 0.0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.idx = 0;
+        self.lp_state = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32, feedback: f32, damping: f32) -> f32 {
+        let delayed = self.buf[self.idx];
+        let mut lp = delayed * (1.0 - damping) + self.lp_state * damping;
+        if lp.abs() < 1e-24 || !lp.is_finite() {
+            lp = 0.0;
+        }
+        self.lp_state = lp;
+        let write = x + lp * feedback;
+        self.buf[self.idx] = if write.is_finite() && write.abs() >= 1e-24 {
+            write
+        } else {
+            0.0
+        };
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        delayed
+    }
+}
+
+/// Unitary Schroeder allpass diffuser for silky echo density without comb coloration.
+#[derive(Debug, Clone)]
+struct AllpassFilter {
+    buf: Vec<f32>,
+    idx: usize,
+}
+
+impl AllpassFilter {
+    fn new(delay_samples: usize) -> Self {
+        Self {
+            buf: vec![0.0; delay_samples.max(8)],
+            idx: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.idx = 0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        const G: f32 = 0.5;
+        let delayed = self.buf[self.idx];
+        let out = -G * x + delayed;
+        let write = x + G * delayed;
+        self.buf[self.idx] = if write.is_finite() && write.abs() >= 1e-24 {
+            write
+        } else {
+            0.0
+        };
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+/// Real-time zero-allocation spatial stereo reverb:
+/// `10 ms` stereo pre-delay + 4 parallel low-pass damped feedback comb filters per channel
+/// (with mutually-prime stereo-spread delay lengths) + 2 series Schroeder allpass diffusers.
+#[derive(Debug, Clone)]
+pub struct StereoReverb {
+    pre_l: Vec<f32>,
+    pre_r: Vec<f32>,
+    pre_idx: usize,
+    combs_l: [CombFilter; 4],
+    combs_r: [CombFilter; 4],
+    ap_l: [AllpassFilter; 2],
+    ap_r: [AllpassFilter; 2],
+}
+
+impl StereoReverb {
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.clamp(8_000.0, 192_000.0);
+        let scale = sr / 48_000.0;
+        let scaled = |base_48k: usize| ((base_48k as f32 * scale).round() as usize).max(16);
+        let pre_len = ((0.014 * sr).round() as usize).max(16);
+
+        Self {
+            pre_l: vec![0.0; pre_len],
+            pre_r: vec![0.0; pre_len],
+            pre_idx: 0,
+            combs_l: [
+                CombFilter::new(scaled(1619)),
+                CombFilter::new(scaled(1847)),
+                CombFilter::new(scaled(2081)),
+                CombFilter::new(scaled(2333)),
+            ],
+            combs_r: [
+                CombFilter::new(scaled(1657)),
+                CombFilter::new(scaled(1879)),
+                CombFilter::new(scaled(2113)),
+                CombFilter::new(scaled(2371)),
+            ],
+            ap_l: [
+                AllpassFilter::new(scaled(241)),
+                AllpassFilter::new(scaled(557)),
+            ],
+            ap_r: [
+                AllpassFilter::new(scaled(263)),
+                AllpassFilter::new(scaled(587)),
+            ],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pre_l.fill(0.0);
+        self.pre_r.fill(0.0);
+        self.pre_idx = 0;
+        for c in &mut self.combs_l {
+            c.reset();
+        }
+        for c in &mut self.combs_r {
+            c.reset();
+        }
+        for a in &mut self.ap_l {
+            a.reset();
+        }
+        for a in &mut self.ap_r {
+            a.reset();
+        }
+    }
+
+    /// Processes a stereo dry send and returns pure wet stereo `(wet_l, wet_r)`.
+    /// `feedback` (`0.0..=0.88`) controls tail length; `damping` (`0.05..=0.85`) controls HF rolloff.
+    #[inline]
+    pub fn process_stereo(&mut self, in_l: f32, in_r: f32, feedback: f32, damping: f32) -> (f32, f32) {
+        let fb = feedback.clamp(0.0, 0.88);
+        let damp = damping.clamp(0.05, 0.85);
+
+        let xl = if in_l.is_finite() { in_l } else { 0.0 };
+        let xr = if in_r.is_finite() { in_r } else { 0.0 };
+
+        // Subtle cross-feed into 10 ms pre-delay for natural room envelopment
+        let feed_l = xl * 0.78 + xr * 0.22;
+        let feed_r = xr * 0.78 + xl * 0.22;
+
+        let dl = self.pre_l[self.pre_idx];
+        let dr = self.pre_r[self.pre_idx];
+        self.pre_l[self.pre_idx] = feed_l;
+        self.pre_r[self.pre_idx] = feed_r;
+        self.pre_idx += 1;
+        if self.pre_idx >= self.pre_l.len() {
+            self.pre_idx = 0;
+        }
+
+        let mut sum_l = 0.0_f32;
+        let mut sum_r = 0.0_f32;
+        for i in 0..4 {
+            sum_l += self.combs_l[i].process(dl, fb, damp);
+            sum_r += self.combs_r[i].process(dr, fb, damp);
+        }
+        sum_l *= 0.25;
+        sum_r *= 0.25;
+
+        let ap0_l = self.ap_l[0].process(sum_l);
+        let raw_l = self.ap_l[1].process(ap0_l);
+        let ap0_r = self.ap_r[0].process(sum_r);
+        let raw_r = self.ap_r[1].process(ap0_r);
+        // Gentle stereo cross-blend preserves spacious width while keeping centered sources L/R balanced
+        let wet_l = raw_l * 0.72 + raw_r * 0.28;
+        let wet_r = raw_r * 0.72 + raw_l * 0.28;
+        (wet_l, wet_r)
+    }
+}

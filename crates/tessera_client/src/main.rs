@@ -191,7 +191,34 @@ fn main() -> anyhow::Result<()> {
         "Starting Tessera Client"
     );
 
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_fluid_demo: Option<String> = cli_args
+        .iter()
+        .position(|a| a == "--fluid-demo")
+        .and_then(|pos| cli_args.get(pos + 1))
+        .cloned();
+    let buoyant_wood_demo = cli_fluid_demo
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case("buoyant-wood"));
+
     let mut sim = TesseraSim::new(paths.worlds_dir.clone(), world_meta, settings.render_distance);
+    if let Some(ref demo_name) = cli_fluid_demo {
+        if let Some((pos, yaw_deg, pitch_deg)) = sim.setup_fluid_demo(demo_name) {
+            if launch.spawn_override.is_none() {
+                let mut p = sim.player_mut();
+                p.pos = Vec3::new(pos[0], pos[1], pos[2]);
+                p.prev_pos = p.pos;
+                p.vel = Vec3::ZERO;
+                p.yaw = yaw_deg.to_radians();
+                p.pitch = pitch_deg.to_radians();
+                p.body_yaw = p.yaw;
+                p.prev_body_yaw = p.yaw;
+                if pos[1] > 20.0 {
+                    p.flying = true;
+                }
+            }
+        }
+    }
     if let Some([x, y, z, yaw_deg, pitch_deg]) = launch.spawn_override {
         let mut p = sim.player_mut();
         p.pos = Vec3::new(x, y, z);
@@ -217,7 +244,6 @@ fn main() -> anyhow::Result<()> {
     if let Some(slot) = launch.hold_slot_override {
         sim.selected_slot = slot.min(HOTBAR_SIZE - 1);
     }
-    let cli_args: Vec<String> = std::env::args().skip(1).collect();
     let cli_game_mode: Option<GameMode> = cli_args
         .iter()
         .position(|a| a == "--game-mode")
@@ -264,18 +290,25 @@ fn main() -> anyhow::Result<()> {
     let open_skin_painter = cli_args.iter().any(|a| a == "--open-skin-painter");
     let open_skin_library = cli_args.iter().any(|a| a == "--open-skin-library");
     let open_settings = cli_args.iter().any(|a| a == "--open-settings");
+    let open_audio_settings = cli_args.iter().any(|a| a == "--open-audio-settings");
     let open_inventory = cli_args.iter().any(|a| a == "--open-inventory");
     let open_pause = cli_args.iter().any(|a| a == "--open-pause");
     let any_direct_screen = open_skin_menu
         || open_skin_painter
         || open_skin_library
         || open_settings
+        || open_audio_settings
         || open_inventory
         || open_pause;
 
     let mut ui_state = ClientUiState::new(
         launch.skip_intro || any_direct_screen,
-        launch.skip_menu && !(open_skin_menu || open_skin_painter || open_skin_library || open_settings),
+        launch.skip_menu
+            && !(open_skin_menu
+                || open_skin_painter
+                || open_skin_library
+                || open_settings
+                || open_audio_settings),
         settings.show_debug_hud,
     );
     if cli_args.iter().any(|a| a == "--hide-hud") {
@@ -296,6 +329,10 @@ fn main() -> anyhow::Result<()> {
         ui_state.sub_panel = MenuSubPanel::SkinStudio;
         skin_studio.active_tab = SkinStudioTab::Builder;
         skin_studio.camera_mode = TurntableCameraMode::FullBody;
+    } else if open_audio_settings {
+        ui_state.screen = ScreenState::MainMenu;
+        ui_state.sub_panel = MenuSubPanel::Settings;
+        ui_state.settings_tab = SettingsTab::Audio;
     } else if open_settings {
         ui_state.screen = ScreenState::MainMenu;
         ui_state.sub_panel = MenuSubPanel::Settings;
@@ -318,6 +355,7 @@ fn main() -> anyhow::Result<()> {
         settings.sfx_volume,
         settings.audio_muted,
     );
+    audio.set_music_volume(settings.music_volume);
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -380,6 +418,7 @@ fn main() -> anyhow::Result<()> {
         auto_capture_path: launch.capture_path.map(PathBuf::from),
         trigger_break_pending: cli_trigger_break,
         trigger_break_active: false,
+        buoyant_wood_demo,
         mining_preview: cli_mining_preview,
         mining_preview_swung: false,
         rendered_frames: 0,
@@ -433,6 +472,7 @@ struct TesseraApp {
     auto_capture_path: Option<PathBuf>,
     trigger_break_pending: bool,
     trigger_break_active: bool,
+    buoyant_wood_demo: bool,
     mining_preview: Option<f32>,
     mining_preview_swung: bool,
     rendered_frames: u32,
@@ -489,6 +529,7 @@ impl TesseraApp {
             self.settings.sfx_volume,
             self.settings.audio_muted,
         );
+        self.audio.set_music_volume(self.settings.music_volume);
     }
 
     fn sync_renderer_quality(&mut self) {
@@ -539,6 +580,14 @@ impl TesseraApp {
     fn dispatch_sim_events(&mut self) {
         for ev in self.sim.drain_sound_events() {
             match ev {
+                SimSoundEvent::BlockHit {
+                    pos,
+                    block,
+                    progress,
+                } => {
+                    self.audio
+                        .play_block_hit(SoundMaterial::from_block(block), pos, progress);
+                }
                 SimSoundEvent::BlockBreak {
                     pos,
                     block,
@@ -590,7 +639,7 @@ impl TesseraApp {
         let chips = self.sim.drain_break_chips();
         if let Some(renderer) = &mut self.renderer {
             for chip in chips {
-                renderer.spawn_block_shatter_ex(
+                renderer.spawn_block_shatter_fluid(
                     chip.pos,
                     chip.block,
                     chip.block_origin,
@@ -599,6 +648,8 @@ impl TesseraApp {
                     chip.is_micro,
                     chip.floor_y,
                     chip.restitution,
+                    chip.density,
+                    chip.water_surface_y,
                 );
             }
         }
@@ -918,6 +969,8 @@ impl TesseraApp {
         let alpha = if is_playing {
             let world_dt = if self.trigger_break_active {
                 clamped_dt.max(0.040)
+            } else if self.buoyant_wood_demo && self.auto_capture_path.is_some() {
+                clamped_dt.max(0.036)
             } else {
                 clamped_dt
             };
@@ -1400,6 +1453,18 @@ impl TesseraApp {
                 (player_sky_light, camera.eye.y)
             };
             self.audio.set_environment(env_sky, env_alt);
+            let in_menu = matches!(
+                self.ui_state.screen,
+                ScreenState::MainMenu | ScreenState::DevandIntro
+            );
+            self.audio
+                .set_music_state(in_menu, self.settings.sun_elevation);
+            let (w_prox, w_flow, w_pan) = match self.ui_state.screen {
+                ScreenState::Playing => self.sim.sample_water_ambience(camera.eye, listener_right),
+                ScreenState::MainMenu | ScreenState::DevandIntro => (0.22, 0.12, 0.20),
+                ScreenState::Paused => (0.0, 0.0, 0.0),
+            };
+            self.audio.set_water_ambience(w_prox, w_flow, w_pan);
 
             let scene_input = RenderSceneInput {
                 camera,

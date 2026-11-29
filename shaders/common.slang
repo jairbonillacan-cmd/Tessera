@@ -104,7 +104,7 @@ float fbm2D(float2 p) {
 // =========================================================================
 // 3-Layer 5-Tier Altitude-Smart 3D Cloud Density, Shadows & Inside-Cloud Mist
 // Synchronized 1:1 with `crates/devand_render/src/clouds.rs::CLOUD_LAYERS`!
-// - Layer 0: y = 112..126 (Low Fair-Weather Cumulus, ~34% shadow)
+// - Layer 0: y = 94..112.2 (Low Fair-Weather Cumulus, ~34% shadow, frames valley horizon!)
 // - Layer 1: y = 212..246 (Mid Towering Cumulus, ~74% shadow)
 // - Layer 2: y = 360..378 (High Stratospheric Altocumulus, ~24% shadow)
 // =========================================================================
@@ -163,10 +163,10 @@ float sampleRealCloudShadowTiered(
     if (cloudTier < 0.5 || sunDir.y <= 0.03 || strength <= 0.001) {
         return 1.0;
     }
-    // Layer 0 (y = 112..126): Low Fair-Weather Cumulus -> soft ~34% shadow
+    // Layer 0 (y = 94..112.2): Low Fair-Weather Cumulus -> soft ~34% shadow
     float s0 = evalCloudLayerShadow(
         worldPos, sunDir, time,
-        112.0, 0.0135, float2(0.0, 0.0), float2(1.45, 0.44), 0.54, 0.72, 6.0, 0.34
+        94.0, 0.0135, float2(0.0, 0.0), float2(1.45, 0.44), 0.48, 0.69, 6.0, 0.34
     );
     // Layer 1 (y = 212..246): Mid Towering Cumulus -> dramatic ~74% shadow
     float s1 = (cloudTier >= 1.5)
@@ -197,13 +197,13 @@ float evalCloudDensity3DTiered(float3 worldPos, float time, float cloudTier) {
     }
     float density = 0.0;
 
-    // Layer 0: y = 112..126 (Low Fair-Weather Cumulus, 5 sculpted tiers)
-    if (worldPos.y >= 110.5 && worldPos.y <= 127.8) {
+    // Layer 0: y = 94..112.2 (Low Fair-Weather Cumulus, 5 sculpted tiers)
+    if (worldPos.y >= 92.5 && worldPos.y <= 114.2) {
         float2 xz = worldPos.xz - float2(1.45, 0.44) * time;
-        float d2 = evalCloudLayerDensity2D(xz, 0.0135, float2(0.0, 0.0), 0.54, 0.72);
+        float d2 = evalCloudLayerDensity2D(xz, 0.0135, float2(0.0, 0.0), 0.48, 0.69);
         if (d2 > 0.05) {
-            float topH = lerp(2.8, 14.0, d2);
-            float yRel = worldPos.y - 112.0;
+            float topH = lerp(3.4, 18.2, d2);
+            float yRel = worldPos.y - 94.0;
             float vMask = smoothstep(-1.2, 1.5, yRel) * (1.0 - smoothstep(topH - 2.0, topH + 1.4, yRel));
             density = max(density, d2 * vMask * 0.85);
         }
@@ -284,21 +284,21 @@ float3 evalPhysicalSkyHDR(float3 dir, float3 sunDir) {
 
     float3 sunColor = evalNaturalSunColor(sunDir.y);
     float highSun = clamp(sunDir.y * 1.5, 0.0, 1.0);
-    // Rich cerulean zenith fading through airy azure mid-sky into luminous Rayleigh/Mie horizon haze!
-    // ZERO muddy grey/beige or pastel-pink wash during midday!
-    float3 zenithDay  = float3(0.080, 0.285, 0.860) * (0.82 + 0.18 * highSun);
-    float3 midSkyDay  = float3(0.220, 0.530, 0.940) * (0.86 + 0.14 * highSun);
-    float3 horizonDay = lerp(float3(0.61, 0.82, 0.99), float3(0.98, 0.62, 0.32), twilight * 0.68 + goldenHour * 0.24);
+    // Rich AAA cerulean azure zenith grading cleanly to luminous sky-blue above the rolling hills!
+    // Tighter `horBand = pow(1.0 - up, 5.4)` keeps lower sky unmistakably cerulean (zero grey bleach!).
+    float3 zenithDay  = float3(0.048, 0.215, 0.790) * (0.84 + 0.16 * highSun);
+    float3 midSkyDay  = float3(0.155, 0.440, 0.900) * (0.86 + 0.14 * highSun);
+    float3 horizonDay = lerp(float3(0.47, 0.72, 0.96), float3(0.98, 0.56, 0.26), twilight * 0.70 + goldenHour * 0.28);
 
-    float3 zenithNight  = float3(0.006, 0.015, 0.048);
-    float3 midSkyNight  = float3(0.011, 0.024, 0.068);
-    float3 horizonNight = float3(0.018, 0.035, 0.090);
+    float3 zenithNight  = float3(0.005, 0.013, 0.044);
+    float3 midSkyNight  = float3(0.010, 0.022, 0.064);
+    float3 horizonNight = float3(0.016, 0.032, 0.086);
 
     float3 zenith  = lerp(zenithNight, zenithDay, daylight);
     float3 midSky  = lerp(midSkyNight, midSkyDay, daylight);
     float3 horizon = lerp(horizonNight, horizonDay, daylight);
     float midBand = pow(1.0 - up, 1.65);
-    float horBand = pow(1.0 - up, 4.10);
+    float horBand = pow(1.0 - up, 5.40);
     float3 rayleigh = lerp(lerp(zenith, midSky, midBand), horizon, horBand);
 
     // Subtle horizon glow ONLY during genuine sunrise/sunset (zero midday pink/peach wash!)

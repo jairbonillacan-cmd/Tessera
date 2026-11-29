@@ -47,10 +47,10 @@ impl Default for FrameUniforms {
             light_view_proj_far: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0; 4],
             sun_dir: [0.4, 0.7, 0.5, 2.2],
-            sky_zenith: [0.12, 0.30, 0.65, 90.0],
-            sky_horizon: [0.58, 0.75, 0.92, 240.0],
-            params: [0.0, 0.88, 0.85, 1.05],
-            cloud_params: [112.0, 1.45, 0.68, SHADOW_NEAR_RADIUS - 2.5],
+            sky_zenith: [0.05, 0.22, 0.79, 90.0],
+            sky_horizon: [0.47, 0.72, 0.96, 240.0],
+            params: [0.0, 0.88, 0.85, 1.04],
+            cloud_params: [94.0, 1.45, 0.68, SHADOW_NEAR_RADIUS - 2.5],
             post_params: [0.42, 0.45, 0.5, 0.0],
             quality_params: [2.0, 3.0, 3.0, 1.0],
             lights: [PointLightGpu::zeroed(); MAX_POINT_LIGHTS],
@@ -73,18 +73,18 @@ pub fn eval_sun_atmosphere(elevation_deg: f32, azimuth_deg: f32) -> (Vec3, f32, 
     let sunset_t = (1.0 - ((sun_dir.y - 0.08).abs() / 0.30).clamp(0.0, 1.0))
         * ((sun_dir.y + 0.16) / 0.24).clamp(0.0, 1.0);
 
-    let night_zenith = Vec3::new(0.014, 0.024, 0.072);
-    let day_zenith = Vec3::new(0.11, 0.31, 0.72);
+    let night_zenith = Vec3::new(0.008, 0.018, 0.056);
+    let day_zenith = Vec3::new(0.048, 0.215, 0.790);
     let zenith = night_zenith.lerp(day_zenith, day_t);
 
-    let night_horizon = Vec3::new(0.038, 0.058, 0.135);
-    let day_horizon = Vec3::new(0.56, 0.74, 0.92);
-    let sunset_horizon = Vec3::new(0.96, 0.54, 0.26);
+    let night_horizon = Vec3::new(0.024, 0.042, 0.105);
+    let day_horizon = Vec3::new(0.47, 0.72, 0.96);
+    let sunset_horizon = Vec3::new(0.98, 0.54, 0.24);
     let horizon = night_horizon
         .lerp(day_horizon, day_t)
         .lerp(sunset_horizon, sunset_t * 0.78);
 
-    let sun_intensity = 0.25 + 2.45 * day_t;
+    let sun_intensity = 0.25 + 2.75 * day_t;
     (sun_dir, sun_intensity, zenith, horizon)
 }
 

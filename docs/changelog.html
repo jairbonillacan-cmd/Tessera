@@ -1133,6 +1133,8 @@
           <span>TESSERA / BITÁCORA DE CAMPO / CHANGELOG</span>
         </div>
         <nav class="topbar-nav" aria-label="Navegación rápida">
+          <a href="#v0-9-4-alpha">v0.9.4-alpha</a>
+          <a href="#v0-9-3-alpha">v0.9.3-alpha</a>
           <a href="#v0-9-2-alpha">v0.9.2-alpha</a>
           <a href="#v0-9-1-alpha">v0.9.1-alpha</a>
           <a href="#v0-9-0-alpha">v0.9.0-alpha</a>
@@ -1168,9 +1170,9 @@
           </svg>
           <p class="hero-subtitle">
             Registro técnico y editorial de cada hito de <strong>Tessera</strong> sobre
-            <span lang="en">Devand Engine</span>: propiedades físicas y dureza por datos en 26 bloques, micro-fragmentos
-            <code>4×4×4</code> de <code>5–7.8 cm</code>, colisiones estrictas anti-solapamiento, agua turquesa legible en
-            todos los ángulos y 10 ADRs en <code>docs/adr/</code>.
+            <span lang="en">Devand Engine</span>: postprocesado <strong>AgX Punchy</strong> corregido y atmósfera AAA,
+            valle montañoso hasta <code>y = 50</code>, Santuario gótico, motor musical adaptativo con reverberación
+            Schroeder/FDN en cuevas y 12 ADRs en <code>docs/adr/</code>.
           </p>
         </div>
 
@@ -1179,19 +1181,19 @@
           <dl class="telemetry-list">
             <div class="telemetry-item">
               <dt>Versión actual</dt>
-              <dd class="is-patina">v0.9.2-alpha</dd>
+              <dd class="is-patina">v0.9.4-alpha</dd>
             </div>
             <div class="telemetry-item">
-              <dt>Fragmentos</dt>
-              <dd>4×4×4 · 1536 chips</dd>
+              <dt>Post &amp; Mundo</dt>
+              <dd>AgX Punchy · Valle y=50</dd>
             </div>
             <div class="telemetry-item">
-              <dt>Física &amp; Agua</dt>
-              <dd>26 Bloques · α 0.48–0.92</dd>
+              <dt>Audio &amp; Música</dt>
+              <dd>4 Inst. · Reverb FDN</dd>
             </div>
             <div class="telemetry-item">
               <dt>Arquitectura</dt>
-              <dd class="is-bronce">10 ADRs · Win/macOS</dd>
+              <dd class="is-bronce">12 ADRs · Win/macOS</dd>
             </div>
           </dl>
         </aside>
@@ -1213,7 +1215,7 @@
               id="changelog-search"
               class="search-input"
               type="search"
-              placeholder="Buscar dureza, MaterialClass, 4×4×4, colisiones, agua 0.48, ADR-0010..."
+              placeholder="Buscar AgX, música, FeltPiano, reverb, valle, Santuario, ADR-0012..."
               aria-describedby="filter-status"
             >
             <button
@@ -1253,7 +1255,9 @@
             Mostrando todas las versiones y cambios.
           </p>
           <ul class="version-jump-list" role="list" aria-label="Saltar a una versión">
-            <li><a class="version-jump-link is-active-release" href="#v0-9-2-alpha">v0.9.2-alpha</a></li>
+            <li><a class="version-jump-link is-active-release" href="#v0-9-4-alpha">v0.9.4-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-9-3-alpha">v0.9.3-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-9-2-alpha">v0.9.2-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-9-1-alpha">v0.9.1-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-9-0-alpha">v0.9.0-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-8-0-alpha">v0.8.0-alpha</a></li>
@@ -1272,14 +1276,289 @@
       </search>
 
       <div class="timeline" id="timeline">
-        <!-- ==================== v0.9.2-alpha ==================== -->
-        <article class="release-card is-featured" id="v0-9-2-alpha" data-version="v0.9.2-alpha">
+        <!-- ==================== v0.9.4-alpha ==================== -->
+        <article class="release-card is-featured" id="v0-9-4-alpha" data-version="v0.9.4-alpha">
           <span class="release-node" aria-hidden="true"></span>
           <header class="release-head">
             <div>
               <div class="release-badges">
-                <span class="version-badge is-patina">v0.9.2-alpha</span>
-                <span class="status-pill is-live">En integración actual</span>
+                <span class="version-badge is-patina">v0.9.4-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Atmósfera AAA, AgX Punchy, Valle &amp; Música Adaptativa</span>
+              </div>
+              <h2 class="release-title">Atmósfera AAA, AgX Punchy Corregido, Valle Montañoso, Santuario Gótico y Música Adaptativa</h2>
+              <p class="release-summary">
+                Corrección matricial <code>mul(agxMat, val)</code> + <em>AgX Punchy CDL</em> + EOTF IEC 61966-2-1, cielo cerúleo
+                profundo con nubes <code>evalPhysicalSkyHDR</code> sin cortes de malla (<code>430/550/620 m</code>), agua nocturna zafiro
+                profundo, valle exterior hasta <code>y = 50</code>, Santuario gótico con cornisas continuas
+                <code>STONE_SLAB</code>, motor musical <code>MusicEngine</code> (4 instrumentos, 5 estados),
+                <code>StereoReverb</code> (<code>60.0×</code>/<code>41.4×</code>), <code>BlockHit</code>, agua espacial
+                (<code>pan R/L = 35.3×</code>) y <code>ADR-0012</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>141/141 tests · 11/11 capturas RX 9060 XT</span>
+              <span>11/11 Shaders · AgX · Música · ADR-0012</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-fix">Fix</span>
+                    <span class="entry-lead">Corrección matricial AgX, curva <em>AgX Punchy CDL</em> y EOTF IEC 61966-2-1 (<code>shaders/post.slang</code>):</span>
+                    corregida la multiplicación transpuesta <code>mul(val, agxMat)</code> → <code>mul(agxMat, val)</code> y
+                    <code>mul(agxMatInv, val)</code> eliminando el velo gris-salmón en blancos y nubes; curva cinematográfica
+                    <em>AgX Punchy CDL</em> (<code>pow (1.24, 1.24, 1.26)</code> + saturación <code>1.24</code>) y conversión
+                    exacta por tramos sRGB → lineal.
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Cielo cerúleo AAA, nubes <code>evalPhysicalSkyHDR</code>, agua nocturna zafiro y partículas GPU (<code>shaders/{common,sky,voxel,clouds,water,particles}.slang</code>):</span>
+                    cielo Rayleigh/Mie azul profundo, nubes 3D desde <code>y = 94 m</code> reemplazando
+                    <code>evalAerialHazeHDR</code> por <code>evalPhysicalSkyHDR</code> en <code>clouds.slang</code> (cero
+                    triángulos cenitales y disolución suave antes del límite de malla <code>430/550/620 m</code>), agua nocturna
+                    zafiro profundo con destellos ámbar en <code>water.slang</code>, crevice AO reforzado, bruma baja de valle,
+                    rayos crepusculares y polen/luciérnagas GPU (<strong>11/11</strong> shaders Slang → SPIR-V, 0 errores).
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Topografía procedural del valle exterior (<code>terrain_surface_y</code>):</span>
+                    preserva el claro inicial (<code>r &lt;= 28.5 m</code> en <code>y = 16</code>) mientras eleva el horizonte
+                    circundante en colinas boscosas, terrazas y crestas calizas hasta <code>y = 50</code> en <code>cy = 0..=1</code>.
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Santuario rediseñado en capilla gótica con cornisas continuas:</span>
+                    estructura arquitectónica en piedra musgosa y vigas de madera con contrafuertes, pórtico, cornisas continuas
+                    <code>STONE_SLAB</code> sin vigas flotantes y techo a dos aguas escalonado, preservando la penumbra interior
+                    (<code>sky_light &lt; 0.35</code>).
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="audio">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="audio" aria-hidden="true"></span>
+                    Audio
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="audio">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Motor musical polifónico adaptativo (<code>devand_audio::music::MusicEngine</code>):</span>
+                    4 instrumentos físicos/armónicos (<em>FeltPiano</em>, <em>WoodlandHarp</em>, <em>WarmStrings</em> y
+                    <em>StarlightCelesta</em>) y 5 estados medidos — <code>Menu</code> (<code>rms 0.06839 / peak 0.3619</code>),
+                    <code>Daylight</code> (<code>0.07082 / 0.3035</code>), <code>Night</code> (<code>0.04666 / 0.2366</code>),
+                    <code>Cave</code> (<code>0.02965 / 0.1867</code>) y <code>Underwater</code> (<code>0.03789 / 0.2007</code>).
+                  </li>
+                  <li class="entry-item" data-category="audio">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead"><code>StereoReverb</code> en cuevas, <code>BlockHit</code>, aves 3D, grillos y agua espacial:</span>
+                    reverberación estéreo Schroeder/FDN modulada por <code>sky_light</code> (cola cueva vs cielo abierto
+                    <code>ratio = 60.0×</code> en cámara aislada y <code>41.4×</code> extremo-a-extremo en
+                    <code>BlockHit(Stone)</code>), Foley incremental <code>BlockHit</code>, aves 3D, grillos nocturnos y flujo
+                    espacial de agua (<code>dry 0.00087</code> → <code>calm 0.00678</code> → <code>rush 0.01783</code>,
+                    <code>pan R/L = 35.3×</code>).
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Control <code>Music Volume</code> (<code>default 72%</code>), <code>--open-audio-settings</code> y <code>ADR-0012</code>:</span>
+                    nuevo deslizador <code>Music Volume</code> en <code>Settings → Audio</code> persistido en
+                    <code>settings.ron</code> (<code>music_volume</code>), flag <code>--open-audio-settings</code>,
+                    <code>docs/adr/0012-atmosfera-aaa-postprocesado-agx-y-motor-musical-adaptativo.md</code> enlazado en
+                    <code>docs/adr/README.md</code>, <strong>141/141 tests</strong> verdes con <code>-D warnings</code> y
+                    <strong>11/11 capturas <code>1280×720</code></strong> verificadas en AMD RX 9060 XT.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.9.3-alpha ==================== -->
+        <article class="release-card" id="v0-9-3-alpha" data-version="v0.9.3-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.9.3-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Hidrodinámica Celular, Superficie Libre &amp; Flotabilidad</span>
+              </div>
+              <h2 class="release-title">Hidrodinámica Celular Conservativa, Presión Hidrostática, Superficie Libre 4 Esquinas y Flotabilidad</h2>
+              <p class="release-summary">
+                Motor celular conservativo a <code>20 Hz</code> con presión hidrostática (<code>0..=80</code>, vasos
+                comunicantes y desplazamiento Arquímedes) persistido en Zstd con trailer <code>FLUD</code>, superficie libre
+                suave de 4 esquinas con advección y espuma en rápidos, vadeo vs nado profundo, flotabilidad de micro-vóxeles por
+                <code>BlockDef::density</code> y <code>ADR-0011</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
+              <span>134/134 tests · RX 9060 XT</span>
+              <span>Fluido 20 Hz · Flotabilidad · ADR-0011</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="mundo">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="mundo" aria-hidden="true"></span>
+                    Mundo &amp; Voxels
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Motor celular conservativo con presión hidrostática (<code>devand_voxel::fluid</code>, <code>chunk.rs</code>, <code>storage.rs</code>, <code>world.rs</code>):</span>
+                    campo compacto <code>fluid: Option&lt;Box&lt;[u8; CHUNK_VOLUME]&gt;&gt;</code> (cero memoria extra en chunks
+                    secos) persistido en Zstd con trailer retrocompatible <code>b"FLUD"</code>; cuantización de masa
+                    <code>0..=80</code> (<code>FLUID_MAX_LEVEL = 64</code> + hasta <code>+16</code> de compresión hidrostática
+                    bajo columna para vasos comunicantes y tubos en U).
+                  </li>
+                  <li class="entry-item" data-category="mundo">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Solver de fluidos por lotes a <code>20 Hz</code> (<code>tessera_sim</code>):</span>
+                    caída gravitatoria (<code>-Y</code>), nivelación lateral con tensión superficial (<code>&gt;= 4/64</code> en
+                    suelo plano seco, drenaje hasta <code>0</code> en pendientes), descompresión ascendente (<code>+Y</code>),
+                    conservación exacta de masa global (<code>total_fluid_mass()</code>), desplazamiento Arquímedes al colocar
+                    sólidos en el agua y reposo con <code>0</code> celdas activas al estabilizarse.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Mallado de superficie libre 4 esquinas y normales continuas C⁰ por vértice (<code>mesher.rs</code>):</span>
+                    interpolación suave en esquinas <code>2×2</code> (<code>0.08 m..0.88 m</code>, unión a <code>1.0 m</code>
+                    bajo agua y labio curvo en cascadas), paredes laterales trapezoidales sin costuras y normales suaves
+                    continuas C⁰ calculadas por vértice con diferencias centrales <code>(dh_dx, dh_dz)</code> sobre las 4
+                    columnas vecinas — empaquetado en <code>VoxelVertex</code> sin cambiar el layout Vulkan
+                    (<code>uv = flow_vel.xz</code>, <code>bits 3..11</code> en caras <code>+Y</code> con centro <code>0.0</code>
+                    exacto en <code>7</code> y capa constante <code>tiles::WATER = 19.0</code>,
+                    <code>bits 13..21 = flow_speed</code>, <code>bits 28..32 = depth_norm</code> <code>1..=15</code>).
+                  </li>
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Shader de agua advectado sin pliegues y espuma de encaje traslúcida (<code>shaders/water.slang</code>):</span>
+                    normales suaves continuas C⁰ por vértice eliminando pliegues diagonales por triángulo en rampas y cascadas,
+                    advección de ondas y texturas a lo largo del flujo, espuma de encaje traslúcida
+                    (<code>totalFoam * 0.68</code>) en rápidos y cascadas (<code>flowSpeed</code>) y opacidad graduada
+                    (<code>0.34..0.52</code> en charcos someros → <code>0.48..0.92</code> en estanques).
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Vadeo en charcos vs nado profundo (<code>controller.rs</code>):</span>
+                    distinción física entre vadeo somero (<code>0.04 &lt;= submersion &lt; 0.34</code>, caminar/saltar
+                    <em>grounded</em> + arrastre) y nado profundo (<code>&gt;= 0.34 || eyes_underwater</code>, flotabilidad
+                    Arquímedes + corriente 3D de cascada).
+                  </li>
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Flotabilidad de micro-vóxeles guiada por <code>BlockDef::density</code> (<code>chips.rs</code>):</span>
+                    madera, follaje y flora (<code>density &lt; 0.95</code>) flotan y oscilan suavemente en
+                    <code>water_surface_y</code>, mientras piedra y tierra (<code>density &gt;= 0.95</code>) se hunden lentamente
+                    con arrastre viscoso.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Telemetría hidrodinámica en <code>F3</code> y flag <code>--fluid-demo</code> (<code>main.rs</code>, <code>ui.rs</code>):</span>
+                    nueva línea <code>Fluid: &lt;n&gt; active</code> (y porcentaje sumergido al entrar en agua) en el panel
+                    <kbd>F3</kbd> y escenarios reproducibles vía <code>--fluid-demo</code>.
+                  </li>
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Documentación arquitectónica <code>ADR-0011</code>:</span>
+                    añadido <code>docs/adr/0011-hidrodinamica-celular-conservacion-de-masa-superficie-libre-y-flotabilidad.md</code>
+                    (enlazado en <code>docs/adr/README.md</code>).
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.9.2-alpha ==================== -->
+        <article class="release-card" id="v0-9-2-alpha" data-version="v0.9.2-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.9.2-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
                 <span class="status-pill">Dureza de Bloques, Micro-Fragmentos 4×4×4, Colisiones &amp; Agua</span>
               </div>
               <h2 class="release-title">Propiedades Físicas por Datos, Micro-Fragmentos 4×4×4, Colisiones Estrictas y Agua Legible</h2>
@@ -1293,7 +1572,7 @@
             </div>
             <div class="release-meta">
               <time class="release-date" datetime="2026-11-28">28 nov 2026</time>
-              <span>Rama de integración activa</span>
+              <span>Verificada · RX 9060 XT</span>
               <span>26 Bloques · 4×4×4 · Agua · ADR-0010</span>
             </div>
           </header>

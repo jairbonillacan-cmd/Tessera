@@ -260,6 +260,10 @@ fn default_master_volume() -> f32 {
     0.80
 }
 
+fn default_music_volume() -> f32 {
+    0.72
+}
+
 fn default_sfx_volume() -> f32 {
     0.85
 }
@@ -1236,6 +1240,8 @@ pub struct GameSettings {
     pub bloom_enabled: bool,
     #[serde(default = "default_master_volume")]
     pub master_volume: f32,
+    #[serde(default = "default_music_volume")]
+    pub music_volume: f32,
     #[serde(default = "default_sfx_volume")]
     pub sfx_volume: f32,
     #[serde(default = "default_audio_muted")]
@@ -1275,6 +1281,7 @@ impl Default for GameSettings {
             cloud_quality: default_cloud_quality(),
             bloom_enabled: default_bloom_enabled(),
             master_volume: default_master_volume(),
+            music_volume: default_music_volume(),
             sfx_volume: default_sfx_volume(),
             audio_muted: default_audio_muted(),
             player_skin: PlayerSkinConfig::default(),
@@ -1349,6 +1356,9 @@ impl GameSettings {
         settings.render_distance = settings
             .render_distance
             .clamp(MIN_RENDER_DISTANCE, MAX_RENDER_DISTANCE);
+        settings.master_volume = settings.master_volume.clamp(0.0, 1.5);
+        settings.music_volume = settings.music_volume.clamp(0.0, 1.5);
+        settings.sfx_volume = settings.sfx_volume.clamp(0.0, 1.5);
         settings
     }
 
@@ -1380,6 +1390,7 @@ mod tests {
         assert_eq!(parsed.player_name, "LegacyTester");
         assert_eq!(parsed.render_distance, 10);
         assert!((parsed.master_volume - 0.80).abs() < 1e-6);
+        assert!((parsed.music_volume - 0.72).abs() < 1e-6);
         assert!((parsed.sfx_volume - 0.85).abs() < 1e-6);
         assert!(!parsed.audio_muted);
         assert_eq!(parsed.quality_preset, QualityPreset::High);
@@ -1389,6 +1400,22 @@ mod tests {
         assert!(parsed.bloom_enabled);
         assert_eq!(parsed.player_skin, PlayerSkinConfig::default());
         assert_eq!(parsed.preferred_game_mode, crate::world_meta::GameMode::Freeplay);
+    }
+
+    #[test]
+    fn legacy_ron_without_music_volume_defaults_to_0_72() {
+        let legacy_audio_ron = r#"(
+            player_name: "SoundTester",
+            master_volume: 0.90,
+            sfx_volume: 0.65,
+            audio_muted: false,
+        )"#;
+        let parsed: GameSettings =
+            ron::from_str(legacy_audio_ron).expect("RON without music_volume should parse");
+        assert!((parsed.master_volume - 0.90).abs() < 1e-6);
+        assert!((parsed.sfx_volume - 0.65).abs() < 1e-6);
+        assert!((parsed.music_volume - 0.72).abs() < 1e-6);
+        assert!((GameSettings::default().music_volume - 0.72).abs() < 1e-6);
     }
 
     #[test]

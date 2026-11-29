@@ -1,24 +1,25 @@
 use crate::aabb::{collect_world_colliders, sweep_axis, would_aabbs_overlap_entity, Aabb};
+use devand_voxel::fluid::{fluid_level_height, FLUID_FULL_SURFACE_HEIGHT};
 use devand_voxel::{raycast_world_ex, BlockId, BlockSampler};
 use glam::{IVec3, Mat4, Vec3};
 
-/// Exposed water top-surface offset inside a water voxel (matches `devand_voxel::mesher`).
-pub const WATER_SURFACE_HEIGHT: f32 = 0.86;
+/// Exposed full-cell water top-surface offset inside a water voxel (matches `devand_voxel::fluid`).
+pub const WATER_SURFACE_HEIGHT: f32 = FLUID_FULL_SURFACE_HEIGHT;
 
-/// Returns `true` if `pt` lies inside a water volume, accounting for the recessed `0.86 m`
-/// exposed water surface when the block above is non-water and non-opaque.
+/// Returns `true` if `pt` lies inside a fluid volume, accounting for exact partial fluid
+/// levels (`0..=80` mass) via `devand_voxel::fluid::fluid_level_height`.
 #[inline]
 pub fn is_point_in_water<S: BlockSampler>(sampler: &S, pt: Vec3) -> bool {
     let bp = pt.floor().as_ivec3();
-    if !sampler.get_block(bp).is_water() {
+    let mass = sampler.get_fluid_mass(bp);
+    if mass == 0 {
         return false;
     }
-    let above = sampler.get_block(bp + IVec3::Y);
-    if above.is_water() || above.is_opaque_full_cube() {
-        true
-    } else {
-        (pt.y - bp.y as f32) <= WATER_SURFACE_HEIGHT
-    }
+    let above_pos = bp + IVec3::Y;
+    let above_has_water =
+        sampler.get_fluid_mass(above_pos) > 0 || sampler.get_block(above_pos).is_opaque_full_cube();
+    let h = fluid_level_height(mass, above_has_water);
+    (pt.y - bp.y as f32) <= h
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,16 +369,16 @@ impl PlayerController {
             let mut col_overlap = 0.0f32;
 
             for by in y_min..=y_max {
-                if !sampler.get_block(IVec3::new(bx, by, bz)).is_water() {
+                let cell = IVec3::new(bx, by, bz);
+                let mass = sampler.get_fluid_mass(cell);
+                if mass == 0 {
                     continue;
                 }
-                let above = sampler.get_block(IVec3::new(bx, by + 1, bz));
-                let exposed_surface = !above.is_water() && !above.is_opaque_full_cube();
-                let w_top = if exposed_surface {
-                    by as f32 + WATER_SURFACE_HEIGHT
-                } else {
-                    by as f32 + 1.0
-                };
+                let above_pos = cell + IVec3::Y;
+                let above_has_water = sampler.get_fluid_mass(above_pos) > 0;
+                let above_opaque = sampler.get_block(above_pos).is_opaque_full_cube();
+                let exposed_surface = !above_has_water && !above_opaque;
+                let w_top = by as f32 + fluid_level_height(mass, above_has_water || above_opaque);
 
                 let ov_lo = (by as f32).max(feet_y);
                 let ov_hi = w_top.min(head_y);
@@ -403,7 +404,9 @@ impl PlayerController {
 
         let eye_pos = self.pos + Vec3::Y * (self.eye_height + self.step_visual_offset);
         let eyes_underwater = is_point_in_water(sampler, eye_pos);
-        let in_water = submersion > 0.08 || eyes_underwater;
+        // Graduated immersion: full swimming requires >= 34% submersion or submerged eyes;
+        // shallow puddles (0.04..0.34) stay grounded in wading mode while preserving exact `water_submersion`.
+        let in_water = eyes_underwater || submersion >= 0.34;
 
         WaterSample {
             in_water,
@@ -610,7 +613,7 @@ impl PlayerController {
             };
             let look = self.look_direction();
             let current_horiz = Vec3::new(input.water_current.x, 0.0, input.water_current.z);
-            let target_horiz = wish * swim_speed + current_horiz * 1.8;
+            let target_horiz = wish * swim_speed + current_horiz * 2.1;
 
             // Check if the player is actively executing a riverbank exit hop
             if self.water_exit_boost_timer > 0.0 {
@@ -623,11 +626,11 @@ impl PlayerController {
                     self.water_exit_boost_timer = 0.0;
                 }
             } else {
-                // Hydrodynamic drag & fluid 3D swimming + natural buoyancy + flowing water current
+                // Hydrodynamic drag & fluid 3D swimming + natural buoyancy + 3D flowing/waterfall current
                 let horiz_rate = if wish.length_squared() > 0.01 {
                     7.5
                 } else if current_horiz.length_squared() > 0.001 {
-                    4.2
+                    4.6
                 } else {
                     5.0
                 };
@@ -637,7 +640,7 @@ impl PlayerController {
 
                 let active_pitch_swim = input.forward > 0.1
                     && (self.eyes_underwater || (look.y < -0.12 && self.water_submersion > 0.45));
-                let target_vy = if input.jump_held {
+                let base_target_vy = if input.jump_held {
                     if let Some(surface_y) = pre_water.surface_y {
                         // Smooth Archimedes spring-damper bob toward surface_y - 0.90
                         let float_y = surface_y - 0.90;
@@ -665,10 +668,17 @@ impl PlayerController {
                     // Gentle natural buoyancy sink when idle underwater
                     Self::WATER_IDLE_SINK_SPEED
                 };
+                // Waterfall / vertical current pushes downward smoothly unless player actively swims up
+                let current_vert = if input.jump_held && input.water_current.y < 0.0 {
+                    0.0
+                } else {
+                    input.water_current.y * 0.65
+                };
+                let target_vy = base_target_vy + current_vert;
 
                 let vert_rate = if input.jump_held || input.sneak {
                     8.5
-                } else if active_pitch_swim {
+                } else if active_pitch_swim || current_vert.abs() > 0.1 {
                     7.5
                 } else {
                     5.2
@@ -732,7 +742,14 @@ impl PlayerController {
             } else {
                 Self::WALK_SPEED
             };
-            let target_horiz = wish * target_speed;
+            let wading = self.water_submersion >= 0.04;
+            let mut target_horiz = wish * target_speed;
+            if wading {
+                // Shallow puddle wading: keep grounded walking & jumping with smooth drag + gentle lateral current
+                target_horiz *= 1.0 - self.water_submersion * 0.45;
+                let wade_current = Vec3::new(input.water_current.x, 0.0, input.water_current.z);
+                target_horiz += wade_current * (self.water_submersion * 2.2);
+            }
 
             let horiz_rate = if self.on_ground {
                 let ground_block = sampler.get_block(IVec3::new(
@@ -2510,5 +2527,205 @@ mod tests {
             "resolve_penetration should lift feet embedded <= 0.56m cleanly onto floor (y={})",
             sunk.pos.y
         );
+    }
+
+    #[test]
+    fn shallow_puddle_wading_applies_drag_without_swimming_or_blocking_jump() {
+        /// Flat stone floor at y < 16 with a shallow 12/64 (~0.23m) water puddle across y == 16.
+        struct ShallowPuddleWorld;
+        impl BlockSampler for ShallowPuddleWorld {
+            fn get_block(&self, p: IVec3) -> BlockId {
+                if p.y < 16 {
+                    BlockId::STONE
+                } else if p.y == 16 {
+                    BlockId::WATER
+                } else {
+                    BlockId::AIR
+                }
+            }
+
+            fn get_fluid_mass(&self, p: IVec3) -> u8 {
+                if p.y == 16 {
+                    12
+                } else {
+                    0
+                }
+            }
+        }
+
+        let dt = 1.0 / 60.0;
+        let mut dry = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.0, 0.0);
+        let mut wader = PlayerController::new(Vec3::new(0.5, 16.0, 0.5), 0.0, 0.0);
+
+        for _ in 0..45 {
+            let inp = MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            };
+            dry.step(&FlatFloor, inp, dt);
+            wader.step(&ShallowPuddleWorld, inp, dt);
+        }
+
+        assert!(
+            !wader.in_water && !wader.eyes_underwater,
+            "Shallow 12/64 puddle must NOT enter floating swim mode (sub={})",
+            wader.water_submersion
+        );
+        assert!(
+            wader.water_submersion >= 0.10 && wader.water_submersion < 0.20,
+            "Expected ~0.128 submersion in 0.23m puddle, got {}",
+            wader.water_submersion
+        );
+        assert!(
+            wader.on_ground,
+            "Player wading through shallow puddle must remain grounded"
+        );
+        assert!(
+            wader.vel.x < dry.vel.x - 0.15,
+            "Shallow puddle wading must apply drag relative to dry ground (wader={}, dry={})",
+            wader.vel.x,
+            dry.vel.x
+        );
+
+        // Gentle lateral current pushes wader sideways without floating
+        let z_before = wader.pos.z;
+        for _ in 0..30 {
+            wader.step(
+                &ShallowPuddleWorld,
+                MoveInput {
+                    water_current: Vec3::new(0.0, 0.0, 1.5),
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(
+            wader.pos.z > z_before + 0.08,
+            "Shallow puddle lateral current should gently nudge wader (z_before={z_before}, now={})",
+            wader.pos.z
+        );
+
+        // Grounded jump out of shallow puddle works cleanly at full jump velocity!
+        wader.step(
+            &ShallowPuddleWorld,
+            MoveInput {
+                jump_held: true,
+                jump_just_pressed: true,
+                ..Default::default()
+            },
+            dt,
+        );
+        assert!(
+            !wader.on_ground && wader.vel.y > 7.5,
+            "Normal grounded jump must succeed cleanly from shallow puddle (vel.y={})",
+            wader.vel.y
+        );
+    }
+
+    #[test]
+    fn deep_pond_equilibrium_and_3d_waterfall_current_push_player() {
+        let world = PondWorld;
+        let dt = 1.0 / 60.0;
+
+        // 1. Deep pond 64/64 activates full swim mode and holds Archimedes equilibrium near 15.88 - 0.90
+        let mut swimmer = PlayerController::new(Vec3::new(4.0, 14.0, 4.0), 0.0, 0.0);
+        for _ in 0..75 {
+            swimmer.step(
+                &world,
+                MoveInput {
+                    jump_held: true,
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(swimmer.in_water && !swimmer.eyes_underwater);
+        let target_eq = 15.0 + FLUID_FULL_SURFACE_HEIGHT - 0.90;
+        assert!(
+            (swimmer.pos.y - target_eq).abs() < 0.18,
+            "Deep pond Archimedes equilibrium should settle near {target_eq:.2}, got {:.3}",
+            swimmer.pos.y
+        );
+
+        // 2. 3D waterfall current (+X, -Y, +Z) drags swimmer both horizontally AND downward faster than idle sink
+        let mut still = PlayerController::new(Vec3::new(2.0, 14.8, 2.0), 0.0, 0.0);
+        let mut waterfall = PlayerController::new(Vec3::new(2.0, 14.8, 2.0), 0.0, 0.0);
+        for _ in 0..35 {
+            still.step(&world, MoveInput::default(), dt);
+            waterfall.step(
+                &world,
+                MoveInput {
+                    water_current: Vec3::new(1.2, -3.5, 0.6),
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(
+            waterfall.pos.x > still.pos.x + 0.7 && waterfall.pos.z > still.pos.z + 0.3,
+            "3D current must carry swimmer horizontally (still={:?}, waterfall={:?})",
+            still.pos,
+            waterfall.pos
+        );
+        assert!(
+            waterfall.pos.y < still.pos.y - 0.55,
+            "Waterfall -Y current must push swimmer downward faster than still idle sink (still.y={}, waterfall.y={})",
+            still.pos.y,
+            waterfall.pos.y
+        );
+
+        // 3. Actively holding Space swims upward even inside a downward waterfall current
+        let low_y = waterfall.pos.y;
+        for _ in 0..45 {
+            waterfall.step(
+                &world,
+                MoveInput {
+                    jump_held: true,
+                    water_current: Vec3::new(0.0, -3.5, 0.0),
+                    ..Default::default()
+                },
+                dt,
+            );
+        }
+        assert!(
+            waterfall.pos.y > low_y + 1.0,
+            "Holding Space must swim upward cleanly even in a -Y waterfall (from {low_y} to {})",
+            waterfall.pos.y
+        );
+    }
+
+    #[test]
+    fn is_point_in_water_respects_partial_fluid_levels() {
+        struct PartialFluidWorld;
+        impl BlockSampler for PartialFluidWorld {
+            fn get_block(&self, p: IVec3) -> BlockId {
+                if (p == IVec3::new(0, 16, 0)) || (p == IVec3::new(2, 16, 0)) {
+                    BlockId::WATER
+                } else {
+                    BlockId::AIR
+                }
+            }
+
+            fn get_fluid_mass(&self, p: IVec3) -> u8 {
+                if p == IVec3::new(0, 16, 0) {
+                    16 // h = 0.08 + (16/64)*0.80 = 0.28 m
+                } else if p == IVec3::new(2, 16, 0) {
+                    64 // h = 0.88 m
+                } else {
+                    0
+                }
+            }
+        }
+
+        // Quarter-filled cell (16/64 -> 0.28 m)
+        assert!(is_point_in_water(&PartialFluidWorld, Vec3::new(0.5, 16.25, 0.5)));
+        assert!(!is_point_in_water(&PartialFluidWorld, Vec3::new(0.5, 16.32, 0.5)));
+
+        // Full surface cell (64/64 -> 0.88 m)
+        assert!(is_point_in_water(&PartialFluidWorld, Vec3::new(2.5, 16.85, 0.5)));
+        assert!(!is_point_in_water(&PartialFluidWorld, Vec3::new(2.5, 16.92, 0.5)));
+
+        // Dry air cell
+        assert!(!is_point_in_water(&PartialFluidWorld, Vec3::new(4.5, 16.10, 0.5)));
     }
 }

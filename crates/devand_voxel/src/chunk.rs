@@ -173,6 +173,9 @@ impl ChunkStorage {
 pub struct Chunk {
     pub coord: IVec3,
     pub storage: ChunkStorage,
+    /// Optional dense cellular fluid mass layer (`0..=FLUID_MAX_MASS`), allocated lazily only
+    /// when a chunk contains water so dry terrain & sky chunks incur zero extra memory.
+    pub fluid: Option<Box<[u8; CHUNK_VOLUME]>>,
     pub dirty_mesh: bool,
     pub modified: bool,
 }
@@ -182,6 +185,7 @@ impl Chunk {
         Self {
             coord,
             storage: ChunkStorage::uniform(BlockId::AIR),
+            fluid: None,
             dirty_mesh: false,
             modified: false,
         }
@@ -192,9 +196,106 @@ impl Chunk {
         self.storage.get(x, y, z)
     }
 
+    fn ensure_fluid_layer(&mut self) -> &mut [u8; CHUNK_VOLUME] {
+        if self.fluid.is_none() {
+            let mut layer = vec![0u8; CHUNK_VOLUME].into_boxed_slice();
+            let has_water = match &self.storage {
+                ChunkStorage::Uniform(b) => b.is_water(),
+                ChunkStorage::Paletted { palette, .. } => palette.contains(&BlockId::WATER),
+            };
+            if has_water {
+                let dense = self.storage.to_dense();
+                for (dst, b) in layer.iter_mut().zip(dense.into_iter()) {
+                    if b.is_water() {
+                        *dst = crate::fluid::FLUID_MAX_LEVEL;
+                    }
+                }
+            }
+            let arr: Box<[u8; CHUNK_VOLUME]> = layer.try_into().expect("CHUNK_VOLUME len");
+            self.fluid = Some(arr);
+        }
+        self.fluid.as_mut().unwrap()
+    }
+
+    #[inline]
+    pub fn fluid_mass(&self, x: usize, y: usize, z: usize) -> u8 {
+        if let Some(ref fluid) = self.fluid {
+            fluid[ChunkStorage::index(x, y, z)]
+        } else if self.storage.get(x, y, z).is_water() {
+            crate::fluid::FLUID_MAX_LEVEL
+        } else {
+            crate::fluid::FLUID_EMPTY
+        }
+    }
+
+    /// Sets the cellular fluid mass (`0..=FLUID_MAX_MASS`) at `(x, y, z)`, keeping `BlockId::WATER`
+    /// and `BlockId::AIR` synchronized automatically and releasing `self.fluid` when empty.
+    pub fn set_fluid_mass(&mut self, x: usize, y: usize, z: usize, mass: u8) -> bool {
+        let clamped = mass.min(crate::fluid::FLUID_MAX_MASS);
+        let idx = ChunkStorage::index(x, y, z);
+        let old_mass = self.fluid_mass(x, y, z);
+        let cur_block = self.storage.get(x, y, z);
+
+        if clamped == 0 {
+            let mut changed = false;
+            if cur_block.is_water() {
+                changed |= self.storage.set(x, y, z, BlockId::AIR);
+            }
+            if let Some(ref mut fluid) = self.fluid {
+                if fluid[idx] != 0 {
+                    fluid[idx] = 0;
+                    changed = true;
+                    if fluid.iter().all(|&m| m == 0) {
+                        self.fluid = None;
+                    }
+                }
+            }
+            if changed {
+                self.dirty_mesh = true;
+            }
+            changed
+        } else {
+            let block_changed = if !cur_block.is_water() {
+                self.storage.set(x, y, z, BlockId::WATER)
+            } else {
+                false
+            };
+            let fluid = self.ensure_fluid_layer();
+            fluid[idx] = clamped;
+            let changed = block_changed || old_mass != clamped;
+            if changed {
+                self.dirty_mesh = true;
+            }
+            changed
+        }
+    }
+
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, z: usize, block: BlockId) -> bool {
-        if self.storage.set(x, y, z, block) {
+        let idx = ChunkStorage::index(x, y, z);
+        let block_changed = self.storage.set(x, y, z, block);
+        let mut mass_changed = false;
+
+        if block.is_water() {
+            let cur_mass = self.fluid_mass(x, y, z);
+            if cur_mass == 0 || self.fluid.is_none() {
+                let fluid = self.ensure_fluid_layer();
+                if fluid[idx] == 0 {
+                    fluid[idx] = crate::fluid::FLUID_MAX_LEVEL;
+                    mass_changed = true;
+                }
+            }
+        } else if let Some(ref mut fluid) = self.fluid {
+            if fluid[idx] != 0 {
+                fluid[idx] = 0;
+                mass_changed = true;
+                if fluid.iter().all(|&m| m == 0) {
+                    self.fluid = None;
+                }
+            }
+        }
+
+        if block_changed || mass_changed {
             self.dirty_mesh = true;
             true
         } else {

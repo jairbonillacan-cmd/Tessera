@@ -4,13 +4,16 @@
 pub mod dsp;
 pub mod material;
 pub mod mixer;
+pub mod music;
 pub mod synth;
 
+pub use dsp::StereoReverb;
 pub use material::SoundMaterial;
 pub use mixer::{
     AudioMixer, ListenerState, DEFAULT_ALTITUDE, DEFAULT_SKY_LIGHT, HIGH_ALTITUDE_START_M,
     MAX_AUDIBLE_DISTANCE, MAX_VOICES, OPEN_CUTOFF_HZ, UNDERWATER_CUTOFF_HZ,
 };
+pub use music::{MusicEngine, MusicMood};
 pub use synth::{SoundBank, SoundClip, SoundId, VARIANTS_PER_SOUND};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -84,10 +87,16 @@ struct SharedState {
     paused: AtomicBool,
     underwater: AtomicBool,
     muted: AtomicBool,
+    in_menu: AtomicBool,
     master_vol_bits: AtomicU32,
     sfx_vol_bits: AtomicU32,
+    music_vol_bits: AtomicU32,
     env_sky_light_bits: AtomicU32,
     env_altitude_bits: AtomicU32,
+    sun_elev_bits: AtomicU32,
+    water_prox_bits: AtomicU32,
+    water_flow_bits: AtomicU32,
+    water_pan_bits: AtomicU32,
     listener_pos: [AtomicU32; 3],
     listener_fwd: [AtomicU32; 3],
     listener_right: [AtomicU32; 3],
@@ -101,10 +110,16 @@ impl SharedState {
             paused: AtomicBool::new(false),
             underwater: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            in_menu: AtomicBool::new(true),
             master_vol_bits: AtomicU32::new(0.80_f32.to_bits()),
             sfx_vol_bits: AtomicU32::new(0.85_f32.to_bits()),
+            music_vol_bits: AtomicU32::new(0.72_f32.to_bits()),
             env_sky_light_bits: AtomicU32::new(DEFAULT_SKY_LIGHT.to_bits()),
             env_altitude_bits: AtomicU32::new(DEFAULT_ALTITUDE.to_bits()),
+            sun_elev_bits: AtomicU32::new(18.5_f32.to_bits()),
+            water_prox_bits: AtomicU32::new(0.0_f32.to_bits()),
+            water_flow_bits: AtomicU32::new(0.0_f32.to_bits()),
+            water_pan_bits: AtomicU32::new(0.0_f32.to_bits()),
             listener_pos: [
                 AtomicU32::new(0.0_f32.to_bits()),
                 AtomicU32::new(0.0_f32.to_bits()),
@@ -138,6 +153,16 @@ impl SharedState {
         mixer.set_environment(
             f32::from_bits(self.env_sky_light_bits.load(Ordering::Relaxed)),
             f32::from_bits(self.env_altitude_bits.load(Ordering::Relaxed)),
+        );
+        mixer.set_music_volume(f32::from_bits(self.music_vol_bits.load(Ordering::Relaxed)));
+        mixer.set_music_state(
+            self.in_menu.load(Ordering::Relaxed),
+            f32::from_bits(self.sun_elev_bits.load(Ordering::Relaxed)),
+        );
+        mixer.set_water_ambience(
+            f32::from_bits(self.water_prox_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.water_flow_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.water_pan_bits.load(Ordering::Relaxed)),
         );
         mixer.set_volumes(
             f32::from_bits(self.master_vol_bits.load(Ordering::Relaxed)),
@@ -415,6 +440,44 @@ impl AudioEngine {
         self.shared.muted.store(muted, Ordering::Relaxed);
     }
 
+    /// Updates adaptive polyphonic soundtrack volume (`0.0..=1.5`; default `0.72`).
+    pub fn set_music_volume(&self, music: f32) {
+        if music.is_finite() {
+            self.shared
+                .music_vol_bits
+                .store(music.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Updates menu / time-of-day state driving adaptive music moods, birdsong, and night crickets.
+    pub fn set_music_state(&self, in_menu: bool, sun_elevation_deg: f32) {
+        self.shared.in_menu.store(in_menu, Ordering::Relaxed);
+        if sun_elevation_deg.is_finite() {
+            self.shared
+                .sun_elev_bits
+                .store(sun_elevation_deg.clamp(-90.0, 90.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Updates spatial flowing-water stream ambience (`proximity` `0..=1`, `flow_intensity` `0..=1`, `stereo_pan` `-1..=1`).
+    pub fn set_water_ambience(&self, proximity: f32, flow_intensity: f32, stereo_pan: f32) {
+        if proximity.is_finite() {
+            self.shared
+                .water_prox_bits
+                .store(proximity.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+        if flow_intensity.is_finite() {
+            self.shared
+                .water_flow_bits
+                .store(flow_intensity.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+        if stereo_pan.is_finite() {
+            self.shared
+                .water_pan_bits
+                .store(stereo_pan.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
     /// Updates the 3D listener position and camera basis (`forward`, `right`) for spatial panning.
     pub fn update_listener(&self, pos: Vec3, forward: Vec3, right: Vec3) {
         self.shared.listener_pos[0].store(pos.x.to_bits(), Ordering::Relaxed);
@@ -466,6 +529,25 @@ impl AudioEngine {
         let gain = if is_micro { 0.62 } else { 0.76 };
         let jitter = if is_micro { 0.07 } else { 0.06 };
         self.play_at(sound, pos, gain, jitter);
+    }
+
+    /// Plays tactile progressive mining hit Foley tailored to `mat`, rising smoothly in pitch
+    /// from `0.94` to `1.10` as `progress` advances across `0.0..=1.0`.
+    pub fn play_block_hit(&self, mat: SoundMaterial, world_pos: Vec3, progress: f32) {
+        let p = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let base_pitch = 0.94 + 0.16 * p;
+        let gain = 0.50 + 0.12 * p;
+        self.shared.push_cmd(MixerCmd::PlayAt {
+            sound: SoundId::BlockHit(mat),
+            world_pos,
+            gain,
+            base_pitch,
+            pitch_jitter: 0.045,
+        });
     }
 
     /// Plays crisp placement Foley tailored to `mat`.
@@ -675,6 +757,7 @@ mod tests {
                 },
                 SoundId::Footstep(mat),
                 SoundId::Land(mat),
+                SoundId::BlockHit(mat),
             ];
 
             for sound_id in sound_ids {
@@ -1027,12 +1110,17 @@ mod tests {
         for mat in SoundMaterial::ALL {
             engine.play_block_break(mat, Vec3::new(1.0, 2.0, 3.0), false);
             engine.play_block_break(mat, Vec3::new(1.0, 2.0, 3.0), true);
+            engine.play_block_hit(mat, Vec3::new(1.0, 2.0, 3.0), 0.35);
+            engine.play_block_hit(mat, Vec3::new(1.0, 2.0, 3.0), 0.90);
             engine.play_block_place(mat, Vec3::new(1.0, 2.0, 3.0), false);
             engine.play_block_place(mat, Vec3::new(1.0, 2.0, 3.0), true);
             engine.play_footstep(mat, Vec3::ZERO, false);
             engine.play_footstep(mat, Vec3::ZERO, true);
             engine.play_land(mat, Vec3::ZERO, 6.5);
         }
+        engine.set_music_volume(0.72);
+        engine.set_music_state(false, 22.0);
+        engine.set_water_ambience(0.6, 0.4, 0.25);
         engine.play_jump(Vec3::ZERO);
         engine.play_water_splash(Vec3::ZERO, 1.0);
         engine.play_swim_stroke(Vec3::ZERO);
@@ -1242,6 +1330,238 @@ mod tests {
         assert!(
             bias_1.abs() < 0.30 && bias_2.abs() < 0.30,
             "Footstep stereo micro-pan should stay subtle & natural"
+        );
+    }
+
+    #[test]
+    fn music_engine_all_five_moods_produce_rich_finite_audio_and_zero_volume_silences() {
+        let sr = 48_000_u32;
+        let moods = [
+            MusicMood::Menu,
+            MusicMood::Daylight,
+            MusicMood::Night,
+            MusicMood::Cave,
+            MusicMood::Underwater,
+        ];
+
+        for mood in moods {
+            let mut engine = MusicEngine::new(sr as f32);
+            engine.set_mood(mood);
+
+            // Render 3.0 seconds of stereo soundtrack so initial note onset + hall shimmer develop fully
+            let frames = sr as usize * 3;
+            let mut energy = 0.0_f64;
+            let mut peak = 0.0_f32;
+            for _ in 0..frames {
+                let (l, r) = engine.next_stereo();
+                assert!(l.is_finite() && r.is_finite(), "Non-finite sample in mood {:?}", mood);
+                let l_lim = soft_clip(l);
+                let r_lim = soft_clip(r);
+                peak = peak.max(l_lim.abs().max(r_lim.abs()));
+                energy += (l_lim as f64) * (l_lim as f64) + (r_lim as f64) * (r_lim as f64);
+            }
+            let rms = (energy / (frames as f64 * 2.0)).sqrt() as f32;
+            println!("music mood {:?}: rms={:.5}, peak={:.4}", mood, rms, peak);
+            assert!(
+                rms > 0.004,
+                "Music mood {:?} should produce rich harmonic energy (rms={:.5})",
+                mood,
+                rms
+            );
+            assert!(peak <= 1.0, "Music mood {:?} clipped past 1.0 (peak={:.4})", mood, peak);
+        }
+
+        // Verify mood resolver priorities cleanly
+        assert_eq!(MusicEngine::resolve_mood(true, 1.0, 0.0, -20.0), MusicMood::Menu);
+        assert_eq!(MusicEngine::resolve_mood(false, 0.5, 0.0, -20.0), MusicMood::Underwater);
+        assert_eq!(MusicEngine::resolve_mood(false, 0.0, 0.1, 30.0), MusicMood::Cave);
+        assert_eq!(MusicEngine::resolve_mood(false, 0.0, 1.0, 2.0), MusicMood::Night);
+        assert_eq!(MusicEngine::resolve_mood(false, 0.0, 1.0, 25.0), MusicMood::Daylight);
+
+        // Verify music_volume == 0.0 in AudioMixer silences music completely (while 0.72 produces audio)
+        let mut mixer = AudioMixer::new(sr);
+        mixer.set_volumes(1.0, 0.0, false); // SFX = 0 so only music contributes
+        mixer.set_music_state(true, 18.0);
+        mixer.set_music_volume(0.72);
+        let mut loud = vec![0.0_f32; sr as usize * 2]; // 1.0 s stereo
+        mixer.render_interleaved_stereo(&mut loud);
+        let loud_rms = (loud.iter().map(|&s| s * s).sum::<f32>() / loud.len() as f32).sqrt();
+        assert!(loud_rms > 0.004, "Mixer with music_volume=0.72 should output music (rms={:.5})", loud_rms);
+
+        mixer.set_music_volume(0.0);
+        let mut ramp = vec![0.0_f32; 16_384 * 2];
+        mixer.render_interleaved_stereo(&mut ramp);
+        let mut silent = vec![0.0_f32; 4096 * 2];
+        mixer.render_interleaved_stereo(&mut silent);
+        let silent_peak = silent.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+        assert!(
+            silent_peak < 1e-5,
+            "Setting music_volume = 0.0 must silence music cleanly (peak={:.6})",
+            silent_peak
+        );
+
+        // Verify pausing silences active music completely to exact 0.0
+        mixer.set_music_volume(0.72);
+        let mut wake = vec![0.0_f32; 8192 * 2];
+        mixer.render_interleaved_stereo(&mut wake);
+        mixer.set_paused(true);
+        let mut p_ramp = vec![0.0_f32; 256 * 2];
+        mixer.render_interleaved_stereo(&mut p_ramp);
+        let mut p_silent = vec![0.0_f32; 2048 * 2];
+        mixer.render_interleaved_stereo(&mut p_silent);
+        assert_eq!(
+            p_silent.iter().fold(0.0_f32, |a, &s| a.max(s.abs())),
+            0.0,
+            "Paused mixer must silence active music to exact 0.0"
+        );
+    }
+
+    #[test]
+    fn stereo_reverb_cave_tail_has_measurably_longer_decay_than_open_sky() {
+        let sr = 48_000_u32;
+
+        // Direct StereoReverb tail check (cave fb=0.80 vs outdoor fb=0.34)
+        let measure_reverb_tail = |fb: f32, damp: f32| -> f32 {
+            let mut rev = StereoReverb::new(sr as f32);
+            let mut tail_energy = 0.0_f32;
+            let total = (sr as usize * 3) / 4; // 0.75 s
+            let tail_start = sr as usize / 4;  // 0.25 s..0.75 s
+            for i in 0..total {
+                let imp = if i == 0 { 1.0 } else { 0.0 };
+                let (wl, wr) = rev.process_stereo(imp, imp, fb, damp);
+                assert!(wl.is_finite() && wr.is_finite());
+                if i >= tail_start {
+                    tail_energy += wl * wl + wr * wr;
+                }
+            }
+            (tail_energy / ((total - tail_start) as f32 * 2.0)).sqrt()
+        };
+        let open_rev_tail = measure_reverb_tail(0.34, 0.54);
+        let cave_rev_tail = measure_reverb_tail(0.80, 0.38);
+        println!(
+            "StereoReverb tail RMS (0.25..0.75s): open={:.6}, cave={:.6} (ratio={:.1}x)",
+            open_rev_tail,
+            cave_rev_tail,
+            cave_rev_tail / open_rev_tail.max(1e-9)
+        );
+        assert!(
+            cave_rev_tail > open_rev_tail * 8.0,
+            "Cave StereoReverb tail must decay much longer than open sky (open={:.6}, cave={:.6})",
+            open_rev_tail,
+            cave_rev_tail
+        );
+
+        // End-to-end AudioMixer cave vs open-sky Stone hit tail comparison (subtracting idle ambience floor)
+        let measure_mixer_hit_tail = |sky_light: f32| -> f32 {
+            let measure_tail = |trigger_hit: bool| -> f32 {
+                let mut mixer = AudioMixer::new(sr);
+                mixer.set_volumes(1.0, 1.0, false);
+                mixer.set_environment(sky_light, if sky_light < 0.1 { -280.0 } else { 16.0 });
+                let mut settle = vec![0.0_f32; (sr as usize * 3 / 2) * 2];
+                mixer.render_interleaved_stereo(&mut settle);
+
+                if trigger_hit {
+                    mixer.trigger_at(
+                        SoundId::BlockHit(SoundMaterial::Stone),
+                        Vec3::new(0.0, 0.0, -1.0),
+                        0.95,
+                        0.0,
+                    );
+                }
+                let mut attack = vec![0.0_f32; (sr as usize / 5) * 2]; // 0.20 s
+                mixer.render_interleaved_stereo(&mut attack);
+                let mut tail = vec![0.0_f32; (sr as usize * 2 / 5) * 2]; // 0.20..0.60 s
+                mixer.render_interleaved_stereo(&mut tail);
+
+                let hp_c = BiquadCoeffs::highpass(sr as f32, 220.0, crate::dsp::BUTTERWORTH_Q);
+                let mut hp = BiquadFilter::default();
+                let mut energy = 0.0_f32;
+                for f in 0..(tail.len() / 2) {
+                    let m = 0.5 * (tail[f * 2] + tail[f * 2 + 1]);
+                    let y = hp.process(m, &hp_c);
+                    energy += y * y;
+                }
+                energy / (tail.len() as f32 * 0.5)
+            };
+
+            let with_hit = measure_tail(true);
+            let baseline = measure_tail(false);
+            (with_hit - baseline).max(0.0).sqrt()
+        };
+
+        let open_tail = measure_mixer_hit_tail(1.0);
+        let cave_tail = measure_mixer_hit_tail(0.0);
+        println!(
+            "AudioMixer BlockHit(Stone) net reverb tail RMS (>220 Hz, 0.20..0.60s): open={:.6}, cave={:.6} (ratio={:.1}x)",
+            open_tail,
+            cave_tail,
+            cave_tail / open_tail.max(1e-9)
+        );
+        assert!(
+            cave_tail > open_tail * 5.0,
+            "Deep cave mixer reverb tail must strongly exceed open sky (open={:.6}, cave={:.6})",
+            open_tail,
+            cave_tail
+        );
+    }
+
+    #[test]
+    fn flowing_water_ambience_responds_to_proximity_flow_and_stereo_pan() {
+        let sr = 48_000_u32;
+        let mut mixer = AudioMixer::new(sr);
+        mixer.set_volumes(1.0, 1.0, false);
+        mixer.set_environment(0.0, -50.0); // Hush outdoor breeze so stream response is isolated cleanly
+        let mut settle = vec![0.0_f32; sr as usize * 2];
+        mixer.render_interleaved_stereo(&mut settle);
+
+        // Baseline dry (water proximity = 0.0)
+        mixer.set_water_ambience(0.0, 0.0, 0.0);
+        let mut dry = vec![0.0_f32; 8192 * 2];
+        mixer.render_interleaved_stereo(&mut dry);
+        let dry_rms = (dry.iter().map(|&s| s * s).sum::<f32>() / dry.len() as f32).sqrt();
+
+        // Near calm pond on the right (prox = 0.85, flow = 0.15, pan = +0.8)
+        mixer.set_water_ambience(0.85, 0.15, 0.80);
+        let mut ramp_calm = vec![0.0_f32; 16_384 * 2];
+        mixer.render_interleaved_stereo(&mut ramp_calm);
+        let mut calm = vec![0.0_f32; 16_384 * 2];
+        mixer.render_interleaved_stereo(&mut calm);
+        let calm_rms = (calm.iter().map(|&s| s * s).sum::<f32>() / calm.len() as f32).sqrt();
+
+        // Near rushing waterfall on the right (prox = 1.0, flow = 1.0, pan = +0.8)
+        mixer.set_water_ambience(1.0, 1.0, 0.80);
+        let mut ramp_rush = vec![0.0_f32; 16_384 * 2];
+        mixer.render_interleaved_stereo(&mut ramp_rush);
+        let mut rush = vec![0.0_f32; 16_384 * 2];
+        mixer.render_interleaved_stereo(&mut rush);
+        assert!(rush.iter().all(|s| s.is_finite()));
+        let rush_rms = (rush.iter().map(|&s| s * s).sum::<f32>() / rush.len() as f32).sqrt();
+        let rush_el: f32 = rush.iter().step_by(2).map(|&s| s * s).sum();
+        let rush_er: f32 = rush.iter().skip(1).step_by(2).map(|&s| s * s).sum();
+        println!(
+            "Water ambience RMS: dry={:.5}, calm={:.5}, rush={:.5} (pan R/L={:.1}x)",
+            dry_rms,
+            calm_rms,
+            rush_rms,
+            rush_er / rush_el.max(1e-9)
+        );
+        assert!(
+            calm_rms > dry_rms * 3.0,
+            "Water proximity must clearly activate flowing-water ambience (dry={:.5}, calm={:.5})",
+            dry_rms,
+            calm_rms
+        );
+        assert!(
+            rush_rms > calm_rms * 1.4,
+            "Higher water flow intensity must increase stream energy (calm={:.5}, rush={:.5})",
+            calm_rms,
+            rush_rms
+        );
+        assert!(
+            rush_er > rush_el * 3.5,
+            "Positive stereo_pan must pan flowing water cleanly to the right ear (L={:.4}, R={:.4})",
+            rush_el,
+            rush_er
         );
     }
 }

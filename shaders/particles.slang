@@ -14,6 +14,15 @@ struct VSOutput {
 [shader("vertex")]
 VSOutput vsMain(uint vertexId : SV_VertexID) {
     VSOutput outv;
+    // Strict outdoor skylight gate: NEVER render floating dust or fireflies inside caves/chapels!
+    float playerSky = uFrame.qualityParams.w;
+    if (playerSky <= 0.35) {
+        outv.clipPos = float4(2.0, 2.0, 2.0, 1.0);
+        outv.uv = float2(0.0, 0.0);
+        outv.color = float4(0.0, 0.0, 0.0, 0.0);
+        return outv;
+    }
+
     uint quadIdx = vertexId / 6u;
     uint cornerIdx = vertexId % 6u;
 
@@ -31,7 +40,7 @@ VSOutput vsMain(uint vertexId : SV_VertexID) {
     );
 
     float t = uFrame.cameraPos.w;
-    // Wrap particle volume cleanly in a 34m box following the camera
+    // Wrap particle volume cleanly in a 34m box following the camera & valley terrain height
     float box = 34.0;
     float3 drift = float3(
         sin(t * (0.45 + seed.x * 0.5) + id) * 1.8 + t * 0.35,
@@ -41,31 +50,34 @@ VSOutput vsMain(uint vertexId : SV_VertexID) {
     float3 rawPos = seed * box + drift;
     float3 rel = frac((rawPos - uFrame.cameraPos.xyz) / box + 0.5) - 0.5;
     float3 worldPos = uFrame.cameraPos.xyz + rel * box;
-    // Keep particles above flat woodland ground (y = 16.4 .. 28.0)
-    worldPos.y = 16.5 + frac(seed.y + t * 0.015 * (0.5 - seed.x)) * 12.0;
+    // Smoothly anchor particle band around camera / valley hills (never floating under clearing!)
+    worldPos.y = max(uFrame.cameraPos.y - 6.0, 16.3) + frac(seed.y + t * 0.015 * (0.5 - seed.x)) * 13.0;
 
-    // Extract camera right & up vectors from inverse view-projection / camera basis
     float3 toCam = normalize(uFrame.cameraPos.xyz - worldPos);
     float3 right = normalize(cross(float3(0.0, 1.0, 0.0), toCam));
     float3 up = cross(toCam, right);
 
-    float night = smoothstep(0.16, -0.06, uFrame.sunDir.y);
-    float isFirefly = step(0.45, seed.x);
-    float size = lerp(0.036, 0.055, isFirefly * night);
+    // Delicate tiny sunlit pollen/dust specks by day (0.022..0.030m); glowing warm gold/emerald
+    // fireflies at dusk & night (0.042..0.058m, L.y < 0.12)!
+    float night = smoothstep(0.12, -0.06, uFrame.sunDir.y);
+    float isFirefly = step(0.42, seed.x);
+    float daySize = lerp(0.022, 0.030, seed.z);
+    float nightSize = lerp(0.042, 0.058, seed.z);
+    float size = lerp(daySize, nightSize, isFirefly * night);
 
     float3 billboardPos = worldPos + (right * c.x + up * c.y) * size;
     outv.clipPos = mul(uFrame.viewProj, float4(billboardPos, 1.0));
     outv.uv = c;
 
-    // Day: soft sunlit golden dust motes; Twilight/Night: pulsing HDR fireflies!
-    float pulse = 0.45 + 0.55 * sin(t * (2.6 + seed.z * 3.2) + id * 4.1);
+    float pulse = 0.42 + 0.58 * sin(t * (2.6 + seed.z * 3.2) + id * 4.1);
     float sunVis = sampleShadowFast(uShadowNear, uFrame.lightViewProjNear, worldPos);
-    float distFade = 1.0 - smoothstep(10.0, 16.5, length(worldPos - uFrame.cameraPos.xyz));
+    float distFade = 1.0 - smoothstep(9.5, 16.5, length(worldPos - uFrame.cameraPos.xyz));
+    float skyFade = smoothstep(0.35, 0.65, playerSky);
 
-    float3 dayCol = float3(2.8, 2.2, 1.25) * sunVis * smoothstep(-0.05, 0.15, uFrame.sunDir.y);
-    float3 nightCol = lerp(float3(3.6, 2.4, 0.55), float3(1.2, 3.4, 1.4), step(0.72, seed.z)) * (0.4 + 0.6 * isFirefly) * night;
+    float3 dayCol = float3(1.90, 1.62, 1.05) * sunVis * smoothstep(-0.04, 0.14, uFrame.sunDir.y);
+    float3 nightCol = lerp(float3(3.4, 2.25, 0.50), float3(1.15, 3.15, 1.30), step(0.70, seed.z)) * (0.42 + 0.58 * isFirefly) * night;
     float3 col = lerp(dayCol, nightCol, night) * pulse;
-    float alpha = distFade * pulse * lerp(0.55 * sunVis, 0.95, night);
+    float alpha = distFade * skyFade * pulse * lerp(0.38 * sunVis, 0.92, night);
 
     outv.color = float4(col, alpha);
     return outv;

@@ -6,6 +6,7 @@ use crate::flat_world::{
 use devand_core::world_meta::{save_world_meta, unix_now, world_dir, GameMode, WorldMeta};
 use devand_physics::{CameraMode, MoveInput, PlayerController};
 use devand_voxel::{
+    fluid::{FLUID_COMP_PER_BLOCK, FLUID_MAX_LEVEL},
     micro_cell_aabb, raycast_world, storage::load_chunk_zstd, BlockId, BlockSampler, Chunk,
     ChunkMesh, FloraKind, RaycastHit, VoxelWorld, WoodlandPropMesh, CHUNK_SIZE,
 };
@@ -21,6 +22,11 @@ pub struct PlayerTag;
 /// Pure data-only simulation sound events consumed by the audio engine (`devand_audio`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SimSoundEvent {
+    BlockHit {
+        pos: Vec3,
+        block: BlockId,
+        progress: f32,
+    },
     BlockBreak {
         pos: Vec3,
         block: BlockId,
@@ -59,7 +65,8 @@ pub enum SimSoundEvent {
 
 /// Pure data-only tactile 3D block-break chip burst event consumed by `devand_render`.
 /// Carries the broken block identity/origin, per-face PBR `face_tiles`, real-world `sky_light` (`0.0..=1.0`),
-/// landing `floor_y`, shatter resolution, and material restitution for realistic micro-voxel fragmentation.
+/// landing `floor_y`, shatter resolution, material restitution, physical `density`, and local `water_surface_y`
+/// (`f32::NEG_INFINITY` when dry) for Archimedes buoyancy vs sinking of shattered micro-voxels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BreakChipEvent {
     pub pos: Vec3,
@@ -73,6 +80,8 @@ pub struct BreakChipEvent {
     pub floor_y: f32,
     pub shatter_res: u8,
     pub restitution: f32,
+    pub density: f32,
+    pub water_surface_y: f32,
 }
 
 type MiningTargetKey = (IVec3, Option<u32>, Option<IVec3>);
@@ -147,6 +156,7 @@ pub struct TesseraSim {
     player_air: f32,
     mining_target: Option<MiningTargetKey>,
     mining_progress: f32,
+    mining_hit_accum: f32,
     water_tick_accum: f32,
 }
 
@@ -185,6 +195,7 @@ impl TesseraSim {
             player_air: 10.0,
             mining_target: None,
             mining_progress: 0.0,
+            mining_hit_accum: 0.0,
             water_tick_accum: 0.0,
         };
         sim.load_survival_state_from_meta();
@@ -451,11 +462,11 @@ impl TesseraSim {
     /// Fixed 60 Hz simulation step + bounded cellular water flow + Story survival health/air + movement audio events.
     pub fn tick(&mut self, mut input: MoveInput, dt: f32, is_playing: bool) {
         if is_playing {
-            // Bounded cellular water simulation (every 0.15 s, max 48 frontier updates)
+            // Conservative cellular fluid simulation at 20 Hz (exact mass conservation; sleeps at 0 active cells)
             self.water_tick_accum += dt;
-            if self.water_tick_accum >= 0.15 {
-                self.water_tick_accum %= 0.15;
-                self.voxel_world.step_water_flow(48);
+            if self.water_tick_accum >= 0.05 {
+                self.water_tick_accum %= 0.05;
+                self.voxel_world.step_water_flow(512);
             }
 
             let is_story = self.world_meta.game_mode.is_story();
@@ -670,6 +681,10 @@ impl TesseraSim {
     fn push_break_chip(&mut self, pos: Vec3, block: BlockId, block_origin: IVec3, is_micro: bool) {
         let sky_light = self.voxel_world.sample_sky_light_at(pos);
         let floor_y = self.sample_chip_floor_y(pos);
+        let water_surface_y = self
+            .voxel_world
+            .sample_fluid_surface_at(pos)
+            .unwrap_or(f32::NEG_INFINITY);
         self.break_chip_events.push(BreakChipEvent {
             pos,
             block,
@@ -682,6 +697,8 @@ impl TesseraSim {
             floor_y,
             shatter_res: block.shatter_res(),
             restitution: block.restitution(),
+            density: block.density(),
+            water_surface_y,
         });
     }
 
@@ -689,11 +706,14 @@ impl TesseraSim {
     pub fn cancel_mining(&mut self) {
         self.mining_target = None;
         self.mining_progress = 0.0;
+        self.mining_hit_accum = 0.0;
     }
 
     /// Advances data-driven progressive mining (returns `true` on the tick the target breaks).
     /// Uses `1.0×` base `BlockDef::hardness_secs` in `Story` and brisk `0.32×` (min `0.02s`) in `Freeplay`.
-    /// Resets automatically whenever aim switches to a different block, flora plant, or micro-voxel cell.
+    /// Resets automatically whenever aim switches to a different block, flora plant, or micro-voxel cell,
+    /// and emits periodic tactile `SimSoundEvent::BlockHit` strikes every `0.22s` (plus initial contact
+    /// on non-instant blocks with `hardness > 0.14s`).
     pub fn step_mining(&mut self, dt: f32) -> bool {
         let Some(hit) = self.aimed_hit else {
             self.cancel_mining();
@@ -707,17 +727,39 @@ impl TesseraSim {
         if self.mining_target != Some(key) {
             self.mining_target = Some(key);
             self.mining_progress = 0.0;
+            self.mining_hit_accum = 0.0;
         }
+        let prev_progress = self.mining_progress;
         let mode_scale = if self.world_meta.game_mode.is_story() {
             1.0
         } else {
             0.32
         };
         let hardness = (base_hardness * mode_scale).max(0.02);
-        self.mining_progress = (self.mining_progress + dt.max(0.0) / hardness).clamp(0.0, 1.0);
+        let dt_clamped = dt.max(0.0);
+        self.mining_progress = (self.mining_progress + dt_clamped / hardness).clamp(0.0, 1.0);
         if self.mining_progress >= 1.0 {
             self.cancel_mining();
             return self.break_aimed_block();
+        }
+        let hit_pos = (hit.selection_min + hit.selection_max) * 0.5;
+        if prev_progress == 0.0 && hardness > 0.14 {
+            self.sound_events.push(SimSoundEvent::BlockHit {
+                pos: hit_pos,
+                block: hit.block_id,
+                progress: self.mining_progress,
+            });
+            self.mining_hit_accum = 0.0;
+        } else {
+            self.mining_hit_accum += dt_clamped;
+            if self.mining_hit_accum >= 0.22 {
+                self.mining_hit_accum %= 0.22;
+                self.sound_events.push(SimSoundEvent::BlockHit {
+                    pos: hit_pos,
+                    block: hit.block_id,
+                    progress: self.mining_progress,
+                });
+            }
         }
         false
     }
@@ -941,6 +983,22 @@ impl TesseraSim {
             return false;
         }
 
+        // Pouring water adds a full fluid load into AIR or onto existing WATER (spilling into free neighbors)
+        if block.is_water() {
+            let leftover = self
+                .voxel_world
+                .add_fluid_mass(target, FLUID_MAX_LEVEL, true);
+            if leftover < FLUID_MAX_LEVEL {
+                self.consume_survival_block(block);
+                self.sound_events.push(SimSoundEvent::WaterSplash {
+                    pos: target.as_vec3() + Vec3::splat(0.5),
+                    intensity: 0.28,
+                });
+                return true;
+            }
+            return false;
+        }
+
         // Prevent placing any solid block (full cube OR sculpted composite/subvoxel) overlapping the player
         // or intersecting an existing sculpted tree trunk
         if block.is_solid() {
@@ -1006,9 +1064,6 @@ impl TesseraSim {
                 }
                 let local_r = dx.abs().max(dz.abs());
                 for cy in [-1, 0, 1] {
-                    if cy == 1 && local_r > 3 {
-                        continue;
-                    }
                     let coord = IVec3::new(center_cx + dx, cy, center_cz + dz);
                     if !self.voxel_world.has_chunk(coord) {
                         needed.push(coord);
@@ -1116,6 +1171,61 @@ impl TesseraSim {
         std::mem::take(&mut self.unloaded_chunks)
     }
 
+    /// Scans a coarse local fluid neighborhood around `eye` (`dx, dz in (-12..=12).step_by(2)`,
+    /// `dy in -4..=4`) and returns `(proximity: 0.0..=1.0, flow_intensity: 0.0..=1.0, stereo_pan: -1.0..=1.0)`
+    /// driven by fluid mass (`get_fluid_mass`) and local current speed (`sample_water_current`).
+    pub fn sample_water_ambience(&self, eye: Vec3, right: Vec3) -> (f32, f32, f32) {
+        let origin = eye.floor().as_ivec3();
+        let right_dir = right.normalize_or_zero();
+        let max_dist = 13.5_f32;
+        let mut prox_accum = 0.0_f32;
+        let mut weight_sum = 0.0_f32;
+        let mut pan_accum = 0.0_f32;
+        let mut flow_weighted_sum = 0.0_f32;
+        let mut max_flow = 0.0_f32;
+
+        for dy in -4..=4 {
+            for dz in (-12..=12).step_by(2) {
+                for dx in (-12..=12).step_by(2) {
+                    let p = origin + IVec3::new(dx, dy, dz);
+                    let mass = self.voxel_world.get_fluid_mass(p);
+                    if mass == 0 {
+                        continue;
+                    }
+                    let center = p.as_vec3() + Vec3::splat(0.5);
+                    let delta = center - eye;
+                    let dist = delta.length().max(0.5);
+                    if dist > max_dist {
+                        continue;
+                    }
+                    let falloff = (1.0 - dist / max_dist).clamp(0.0, 1.0);
+                    let fill = (mass as f32 / FLUID_MAX_LEVEL as f32).clamp(0.25, 1.0);
+                    let w = falloff * falloff * fill;
+                    prox_accum += w;
+                    weight_sum += w;
+
+                    let dir = delta / dist;
+                    pan_accum += dir.dot(right_dir) * w;
+
+                    let speed = self.voxel_world.sample_water_current(center).length();
+                    let local_flow = (speed / 2.2).clamp(0.0, 1.0);
+                    flow_weighted_sum += local_flow * w;
+                    max_flow = max_flow.max(local_flow * falloff);
+                }
+            }
+        }
+
+        if weight_sum <= 1e-6 {
+            return (0.0, 0.0, 0.0);
+        }
+
+        let proximity = (1.0 - (-prox_accum * 0.28).exp()).clamp(0.0, 1.0);
+        let flow_intensity =
+            (0.55 * (flow_weighted_sum / weight_sum) + 0.45 * max_flow).clamp(0.0, 1.0);
+        let stereo_pan = (pan_accum / weight_sum).clamp(-1.0, 1.0);
+        (proximity, flow_intensity, stereo_pan)
+    }
+
     /// Parallel Rayon dirty chunk meshing with optional per-frame budget (`Some(12..=16)` during
     /// gameplay to eliminate frame hitches while flying, or `None` for unlimited initial spawn meshing).
     pub fn take_dirty_meshes(&mut self, max_meshes_per_frame: Option<usize>) -> Vec<ChunkMesh> {
@@ -1160,6 +1270,367 @@ impl TesseraSim {
 
     pub fn worlds_dir(&self) -> &Path {
         &self.worlds_root
+    }
+
+    /// Number of currently active (non-equilibrium) fluid cells being simulated.
+    #[inline]
+    pub fn active_fluid_cells(&self) -> usize {
+        self.voxel_world.active_fluid_count()
+    }
+
+    /// Stamps one of 5 deterministic hydrodynamic showcase scenes near the spawn plaza/pond,
+    /// advances the cellular solver to its optimal visual frame, and returns the recommended
+    /// camera `(player_feet_pos, yaw_deg, pitch_deg)`.
+    ///
+    /// Supported demos: `"waterfall"`, `"dam-break"`, `"u-tube"`, `"puddle"`, `"buoyant-wood"`.
+    pub fn setup_fluid_demo(&mut self, demo_name: &str) -> Option<([f32; 3], f32, f32)> {
+        let base_y = FLAT_SURFACE_Y;
+        let aim_camera = |feet: [f32; 3], target: Vec3| -> ([f32; 3], f32, f32) {
+            let eye = Vec3::from_array(feet) + Vec3::Y * 1.62;
+            let d = target - eye;
+            let yaw_deg = d.z.atan2(d.x).to_degrees();
+            let horiz = (d.x * d.x + d.z * d.z).sqrt().max(1e-4);
+            let pitch_deg = d.y.atan2(horiz).to_degrees().clamp(-80.0, 80.0);
+            (feet, yaw_deg, pitch_deg)
+        };
+
+        match demo_name.trim().to_ascii_lowercase().as_str() {
+            "waterfall" => {
+                // Sunlit carved stone aqueduct on the east bank of the woodland pond pouring WEST (-X)
+                // across a wide 3-block spillway (`z = 8..=10`) straight down into the deep basin (`x = 10`).
+                // Pouring in -X aligns with bottom-up (y, x, z) solver ordering so the spillway lip
+                // refills on the exact same tick it falls — zero midair pulsing gaps across 25+ frames!
+                for y in base_y..=(base_y + 7) {
+                    for z in 6..=12 {
+                        for x in 10..=16 {
+                            self.voxel_world
+                                .set_block(IVec3::new(x, y, z), BlockId::AIR, false);
+                        }
+                    }
+                }
+                // Carved stone support pillars anchoring the aqueduct onto the east pond rim
+                for dy in 0..=3 {
+                    self.voxel_world
+                        .set_block(IVec3::new(12, base_y + dy, 7), BlockId::CARVED_PILLAR, false);
+                    self.voxel_world
+                        .set_block(IVec3::new(12, base_y + dy, 11), BlockId::CARVED_PILLAR, false);
+                    self.voxel_world
+                        .set_block(IVec3::new(15, base_y + dy, 7), BlockId::CARVED_PILLAR, false);
+                    self.voxel_world
+                        .set_block(IVec3::new(15, base_y + dy, 11), BlockId::CARVED_PILLAR, false);
+                }
+                // Sealed back wall (`x = 16`, `z = 7..=11`, `dy = 3..=6`) & elevated reservoir floor (`y = base_y + 3`, `x = 11..=15`)
+                for dy in 3..=6 {
+                    for z in 7..=11 {
+                        let b = if (z + dy) % 2 == 0 {
+                            BlockId::MOSSY_STONE
+                        } else {
+                            BlockId::STONE
+                        };
+                        self.voxel_world
+                            .set_block(IVec3::new(16, base_y + dy, z), b, false);
+                    }
+                }
+                for x in 11..=15 {
+                    for z in 7..=11 {
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y + 3, z), BlockId::STONE, false);
+                    }
+                }
+                // Side guide parapets (`z = 7` and `z = 11`, `x = 10..=15`, `dy = 4..=6`) framing the 3-block spillway mouth
+                for x in 10..=15 {
+                    for dy in 4..=6 {
+                        let b = if dy == 6 {
+                            BlockId::MOSSY_STONE
+                        } else {
+                            BlockId::STONE
+                        };
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y + dy, 7), b, false);
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y + dy, 11), b, false);
+                    }
+                }
+                // Warm Lantern Posts crowning the spillway shoulders
+                self.voxel_world
+                    .set_block(IVec3::new(11, base_y + 7, 7), BlockId::LANTERN_POST, false);
+                self.voxel_world
+                    .set_block(IVec3::new(11, base_y + 7, 11), BlockId::LANTERN_POST, false);
+
+                // Deep upper reservoir (`x = 11..=15`, `z = 8..=10`, `y = base_y + 4..=6`)
+                // + pre-seeded full falling curtain (`x = 10`, `z = 8..=10`, `y = base_y..=base_y + 5`)
+                for x in 11..=15 {
+                    for z in 8..=10 {
+                        self.voxel_world.set_fluid_mass(
+                            IVec3::new(x, base_y + 4, z),
+                            FLUID_MAX_LEVEL + FLUID_COMP_PER_BLOCK * 3,
+                            true,
+                        );
+                        self.voxel_world.set_fluid_mass(
+                            IVec3::new(x, base_y + 5, z),
+                            FLUID_MAX_LEVEL + FLUID_COMP_PER_BLOCK,
+                            true,
+                        );
+                        self.voxel_world.set_fluid_mass(
+                            IVec3::new(x, base_y + 6, z),
+                            FLUID_MAX_LEVEL,
+                            true,
+                        );
+                    }
+                }
+                for y in base_y..=(base_y + 5) {
+                    for z in 8..=10 {
+                        self.voxel_world
+                            .set_fluid_mass(IVec3::new(10, y, z), FLUID_MAX_LEVEL, true);
+                    }
+                }
+                for _ in 0..4 {
+                    self.voxel_world.step_water_flow(512);
+                }
+                // Stand near the timber pier looking east across the emerald pond straight at the sunlit waterfall
+                Some(aim_camera(
+                    [3.8, (base_y + 1) as f32 + 0.5, 11.4],
+                    Vec3::new(10.5, base_y as f32 + 2.1, 9.2),
+                ))
+            }
+
+            "dam-break" => {
+                // Elevated stone reservoir + open gate + stepped flume discharging a sloped surge wave east
+                // with 100% watertight containment walls (zero spill onto surrounding grass!)
+                for y in base_y..=(base_y + 6) {
+                    for z in 14..=19 {
+                        for x in -4..=8 {
+                            self.voxel_world.set_block(IVec3::new(x, y, z), BlockId::AIR, false);
+                        }
+                    }
+                }
+                // Solid stone bed beneath the entire flume & catch basin
+                for z in 15..=18 {
+                    for x in -4..=7 {
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y - 1, z), BlockId::STONE, false);
+                    }
+                }
+                // Back reservoir bulkhead (`x = -4`) & downstream catch dam (`x = 7`)
+                for z in 15..=18 {
+                    for dy in 0..=4 {
+                        self.voxel_world
+                            .set_block(IVec3::new(-4, base_y + dy, z), BlockId::MOSSY_STONE, false);
+                    }
+                    for dy in 0..=2 {
+                        self.voxel_world
+                            .set_block(IVec3::new(7, base_y + dy, z), BlockId::STONE, false);
+                    }
+                }
+                // Elevated reservoir floor (`x = -3..=-1`) & stepped ramp (`x = 0`, `x = 1`)
+                for z in 16..=17 {
+                    for x in -3..=-1 {
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y, z), BlockId::STONE, false);
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y + 1, z), BlockId::STONE, false);
+                    }
+                    self.voxel_world
+                        .set_block(IVec3::new(0, base_y, z), BlockId::MOSSY_STONE, false);
+                    self.voxel_world
+                        .set_block(IVec3::new(0, base_y + 1, z), BlockId::STONE, false);
+                    self.voxel_world
+                        .set_block(IVec3::new(1, base_y, z), BlockId::MOSSY_STONE, false);
+                }
+                // Rear wall (`z = 15`) & stepped front cutaway wall (`z = 18`) raised >= 1 block above channel floor
+                for x in -3..=6 {
+                    let rear_h = if x <= 0 { 4 } else { 2 };
+                    for dy in 0..=rear_h {
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y + dy, 15), BlockId::STONE, false);
+                    }
+                    let front_h = if x <= -1 {
+                        4
+                    } else if x == 0 {
+                        3
+                    } else if x == 1 {
+                        2
+                    } else {
+                        1
+                    };
+                    for dy in 0..=front_h {
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y + dy, 18), BlockId::MOSSY_STONE, false);
+                    }
+                }
+                // Fill elevated reservoir (`x = -3..=-1, y = base_y + 2..=4`) with gate open at `x = 0`
+                for z in 16..=17 {
+                    for x in -3..=-1 {
+                        for d in 0..3u8 {
+                            let y = base_y + 4 - d as i32;
+                            let mass = FLUID_MAX_LEVEL + d * FLUID_COMP_PER_BLOCK;
+                            self.voxel_world.set_fluid_mass(IVec3::new(x, y, z), mass, true);
+                        }
+                    }
+                }
+                // Advance solver mid-surge so the inclined wave is racing cleanly down the stepped ramp
+                for _ in 0..9 {
+                    self.voxel_world.step_water_flow(512);
+                }
+                Some(aim_camera(
+                    [2.2, 21.0, 22.8],
+                    Vec3::new(0.8, base_y as f32 + 1.4, 16.5),
+                ))
+            }
+
+            "u-tube" => {
+                // Communicating vessels: twin vertical stone wells (`x = -2..=-1` left head shaft,
+                // `x = 1` right rising basin, `z = 15..=16`) separated by a 1-block-thick stone
+                // divider (`x = 0`) over a sealed underwater connecting tunnel (`y = base_y`).
+                // Left shaft starts filled (`dy = 1..=3`) while the right well starts empty above
+                // `base_y`; hydrostatic compression drives water under `x = 0` and raises a bright
+                // sunlit turquoise surface cleanly inside the right well with zero grass overflow!
+                for y in base_y..=(base_y + 6) {
+                    for z in 13..=19 {
+                        for x in -4..=4 {
+                            self.voxel_world
+                                .set_block(IVec3::new(x, y, z), BlockId::AIR, false);
+                        }
+                    }
+                }
+                // Watertight stone floor + 2 warm submerged Amber Lanterns illuminating both wells from below
+                for z in 14..=17 {
+                    for x in -3..=2 {
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y - 1, z), BlockId::STONE, false);
+                    }
+                }
+                self.voxel_world
+                    .set_block(IVec3::new(-1, base_y - 1, 15), BlockId::AMBER_LANTERN, false);
+                self.voxel_world
+                    .set_block(IVec3::new(1, base_y - 1, 16), BlockId::AMBER_LANTERN, false);
+
+                // Perimeter walls & 1-block center divider (`x = 0`):
+                // Left head tower rises to `dy = 4` (high hydrostatic head, zero overflow);
+                // center divider seals `dy = 1..=4`; right basin outer walls sit at `dy = 2`
+                // so bright sunlight shines directly onto the raised turquoise water surface!
+                for z in 14..=17 {
+                    for x in -3..=2 {
+                        let is_left_shaft = (-2..=-1).contains(&x) && (15..=16).contains(&z);
+                        let is_right_shaft = x == 1 && (15..=16).contains(&z);
+                        if is_left_shaft || is_right_shaft {
+                            continue;
+                        }
+                        let is_center_divider = x == 0 && (15..=16).contains(&z);
+                        if is_center_divider {
+                            // Leave `y = base_y` open as the connecting underwater tunnel; seal `dy = 1..=4`
+                            for dy in 1..=4 {
+                                let b = if dy == 4 {
+                                    BlockId::MOSSY_STONE
+                                } else {
+                                    BlockId::STONE
+                                };
+                                self.voxel_world
+                                    .set_block(IVec3::new(x, base_y + dy, z), b, false);
+                            }
+                        } else {
+                            let max_dy = if x <= 0 { 4 } else { 2 };
+                            for dy in 0..=max_dy {
+                                let b = if dy == max_dy {
+                                    BlockId::MOSSY_STONE
+                                } else {
+                                    BlockId::STONE
+                                };
+                                self.voxel_world
+                                    .set_block(IVec3::new(x, base_y + dy, z), b, false);
+                            }
+                        }
+                    }
+                }
+                // Fill connecting tunnel (`y = base_y`, `x = -2..=1`) + tall left head column (`dy = 1..=4`);
+                // right well (`x = 1, dy >= 1`) starts completely empty and rises purely via hydrostatic pressure!
+                for z in 15..=16 {
+                    for x in -2..=1 {
+                        self.voxel_world.set_fluid_mass(
+                            IVec3::new(x, base_y, z),
+                            FLUID_MAX_LEVEL + FLUID_COMP_PER_BLOCK * 5,
+                            true,
+                        );
+                    }
+                    for x in -2..=-1 {
+                        for d in 0..4u8 {
+                            let y = base_y + 4 - d as i32;
+                            let mass = FLUID_MAX_LEVEL + d * FLUID_COMP_PER_BLOCK;
+                            self.voxel_world.set_fluid_mass(IVec3::new(x, y, z), mass, true);
+                        }
+                    }
+                }
+                for _ in 0..360 {
+                    self.voxel_world.step_water_flow(512);
+                }
+                Some(aim_camera(
+                    [0.0, 21.8, 18.6],
+                    Vec3::new(-0.2, base_y as f32 + 1.6, 15.6),
+                ))
+            }
+
+            "puddle" => {
+                // Smooth carved stone pad on the sunlit plaza with 2 poured fluid loads spread into a thin glistening puddle
+                for z in -1..=3 {
+                    for x in -2..=2 {
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y - 1, z), BlockId::STONE, false);
+                        self.voxel_world
+                            .set_block(IVec3::new(x, base_y, z), BlockId::AIR, false);
+                    }
+                }
+                self.voxel_world
+                    .add_fluid_mass(IVec3::new(0, base_y, 1), FLUID_MAX_LEVEL, true);
+                self.voxel_world
+                    .add_fluid_mass(IVec3::new(1, base_y, 1), FLUID_MAX_LEVEL, true);
+                for _ in 0..10 {
+                    self.voxel_world.step_water_flow(512);
+                }
+                Some(aim_camera(
+                    [0.5, base_y as f32, 4.6],
+                    Vec3::new(0.5, base_y as f32 + 0.08, 1.0),
+                ))
+            }
+
+            "buoyant-wood" => {
+                // Place and shatter WOOD (density 0.72 -> floats!) at (7, base_y, 9) and STONE
+                // (density 2.60 -> sinks!) at (9, base_y, 8) centrally over the deep sunlit pond
+                let wood_pos = IVec3::new(7, base_y, 9);
+                let stone_pos = IVec3::new(9, base_y, 8);
+                self.voxel_world.set_block(wood_pos, BlockId::WOOD, false);
+                self.voxel_world.set_block(stone_pos, BlockId::STONE, false);
+                // Grounded shore stepping stone beneath the vantage camera so view stays rock-steady during settle
+                self.voxel_world
+                    .set_block(IVec3::new(4, base_y, 12), BlockId::MOSSY_STONE, false);
+                self.break_chip_events.clear();
+
+                self.voxel_world.set_block(wood_pos, BlockId::AIR, false);
+                self.push_break_chip(
+                    Vec3::new(wood_pos.x as f32 + 0.5, base_y as f32 + 0.12, wood_pos.z as f32 + 0.5),
+                    BlockId::WOOD,
+                    wood_pos,
+                    false,
+                );
+                self.voxel_world.set_block(stone_pos, BlockId::AIR, false);
+                self.push_break_chip(
+                    Vec3::new(
+                        stone_pos.x as f32 + 0.5,
+                        base_y as f32 + 0.12,
+                        stone_pos.z as f32 + 0.5,
+                    ),
+                    BlockId::STONE,
+                    stone_pos,
+                    false,
+                );
+
+                Some(aim_camera(
+                    [4.5, 17.2, 12.2],
+                    Vec3::new(7.9, 15.8, 8.6),
+                ))
+            }
+
+            _ => None,
+        }
     }
 }
 
@@ -2087,6 +2558,474 @@ mod tests {
         assert!(
             !sim.place_block_at_aim(BlockId::STONE),
             "Solid block placement inside an existing tree trunk cell MUST be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn fluid_hydrostatic_pond_dam_break_mass_conservation_pouring_displacement_and_chips() {
+        let mut sim = test_sim("fluid_hydro");
+        let base_y = FLAT_SURFACE_Y;
+
+        // 1. Stamped woodland pond starts at exact hydrostatic equilibrium (64 -> 66 -> 68, 0 active cells)
+        assert_eq!(
+            sim.active_fluid_cells(),
+            0,
+            "Initial hydrostatic pond should start at rest with 0 active fluid cells"
+        );
+        assert_eq!(
+            sim.voxel_world.get_fluid_mass(IVec3::new(7, base_y - 1, 9)),
+            FLUID_MAX_LEVEL
+        );
+        assert_eq!(
+            sim.voxel_world.get_fluid_mass(IVec3::new(7, base_y - 2, 9)),
+            FLUID_MAX_LEVEL + FLUID_COMP_PER_BLOCK
+        );
+        assert_eq!(
+            sim.voxel_world.get_fluid_mass(IVec3::new(7, base_y - 3, 9)),
+            FLUID_MAX_LEVEL + FLUID_COMP_PER_BLOCK * 2
+        );
+
+        // 2. Continuous RMB water pouring into a watertight 1x1x4 stone well
+        let well_x = 0;
+        let well_z = 19;
+        sim.voxel_world
+            .set_block(IVec3::new(well_x, base_y - 1, well_z), BlockId::STONE, false);
+        for dy in 0..4 {
+            for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                sim.voxel_world.set_block(
+                    IVec3::new(well_x + dx, base_y + dy, well_z + dz),
+                    BlockId::STONE,
+                    false,
+                );
+            }
+            sim.voxel_world
+                .set_block(IVec3::new(well_x, base_y + dy, well_z), BlockId::AIR, false);
+        }
+
+        let well_target = IVec3::new(well_x, base_y, well_z);
+        sim.set_game_mode(GameMode::Story);
+        sim.add_survival_block(BlockId::WATER, 3);
+        let mass_before_pour = sim.voxel_world.total_fluid_mass();
+        let _ = sim.drain_sound_events();
+
+        sim.aimed_hit = Some(RaycastHit {
+            block_pos: IVec3::new(well_x, base_y - 1, well_z),
+            place_pos: well_target,
+            normal: IVec3::Y,
+            block_id: BlockId::STONE,
+            is_tree: false,
+            distance: 2.0,
+            hit_point: Vec3::new(well_x as f32 + 0.5, base_y as f32, well_z as f32 + 0.5),
+            selection_min: IVec3::new(well_x, base_y - 1, well_z).as_vec3(),
+            selection_max: IVec3::new(well_x, base_y - 1, well_z).as_vec3() + Vec3::ONE,
+            flora_id: None,
+            micro_cell: None,
+            micro_place_cell: None,
+        });
+        assert!(sim.place_block_at_aim(BlockId::WATER));
+        assert!(
+            sim.place_block_at_aim(BlockId::WATER),
+            "Pouring a 2nd WATER load onto existing WATER inside a well must succeed"
+        );
+        assert!(sim.place_block_at_aim(BlockId::WATER));
+        assert_eq!(sim.block_count(BlockId::WATER), 0);
+        assert_eq!(
+            sim.voxel_world.total_fluid_mass() - mass_before_pour,
+            (FLUID_MAX_LEVEL as u64) * 3,
+            "Three poured loads must add exact 3 * FLUID_MAX_LEVEL mass"
+        );
+        let pour_sounds = sim.drain_sound_events();
+        let splash_count = pour_sounds
+            .iter()
+            .filter(|e| matches!(e, SimSoundEvent::WaterSplash { intensity, .. } if (*intensity - 0.28).abs() < 1e-4))
+            .count();
+        assert_eq!(splash_count, 3);
+
+        // 3. Dam-break wave & strict mass conservation in a walled 5x1 stone channel
+        sim.set_game_mode(GameMode::Freeplay);
+        let ch_z = 24;
+        for x in -1..=6 {
+            for z in (ch_z - 1)..=(ch_z + 1) {
+                sim.voxel_world
+                    .set_block(IVec3::new(x, base_y - 1, z), BlockId::STONE, false);
+                for dy in 0..=3 {
+                    let is_wall = x == -1 || x == 6 || z == ch_z - 1 || z == ch_z + 1;
+                    let b = if is_wall { BlockId::STONE } else { BlockId::AIR };
+                    sim.voxel_world.set_block(IVec3::new(x, base_y + dy, z), b, false);
+                }
+            }
+        }
+        // Dam bulkhead at x = 1 holding water in x = 0 (`y = base_y..=base_y + 1`)
+        sim.voxel_world
+            .set_block(IVec3::new(1, base_y, ch_z), BlockId::STONE, false);
+        sim.voxel_world
+            .set_block(IVec3::new(1, base_y + 1, ch_z), BlockId::STONE, false);
+        sim.voxel_world
+            .set_fluid_mass(IVec3::new(0, base_y, ch_z), FLUID_MAX_LEVEL + FLUID_COMP_PER_BLOCK, false);
+        sim.voxel_world
+            .set_fluid_mass(IVec3::new(0, base_y + 1, ch_z), FLUID_MAX_LEVEL, false);
+
+        let mass_before_dam = sim.voxel_world.total_fluid_mass();
+        // Open the dam gate and run the 20 Hz solver!
+        sim.voxel_world
+            .set_block(IVec3::new(1, base_y, ch_z), BlockId::AIR, true);
+        sim.voxel_world
+            .set_block(IVec3::new(1, base_y + 1, ch_z), BlockId::AIR, true);
+        for _ in 0..40 {
+            sim.voxel_world.step_water_flow(512);
+        }
+        assert_eq!(
+            sim.voxel_world.total_fluid_mass(),
+            mass_before_dam,
+            "Dam-break cellular flow MUST strictly conserve total fluid mass"
+        );
+        assert!(
+            sim.voxel_world.get_fluid_mass(IVec3::new(3, base_y, ch_z)) > 0,
+            "Opened dam must spread water downstream across the basin"
+        );
+
+        // 4. Archimedes displacement: placing STONE into basin water preserves global fluid mass
+        let mass_before_archimedes = sim.voxel_world.total_fluid_mass();
+        let wet_cell = IVec3::new(0, base_y, ch_z);
+        assert!(sim.voxel_world.get_fluid_mass(wet_cell) > 0);
+        sim.aimed_hit = Some(RaycastHit {
+            block_pos: IVec3::new(0, base_y - 1, ch_z),
+            place_pos: wet_cell,
+            normal: IVec3::Y,
+            block_id: BlockId::STONE,
+            is_tree: false,
+            distance: 2.0,
+            hit_point: Vec3::new(0.5, base_y as f32, ch_z as f32 + 0.5),
+            selection_min: IVec3::new(0, base_y - 1, ch_z).as_vec3(),
+            selection_max: IVec3::new(0, base_y - 1, ch_z).as_vec3() + Vec3::ONE,
+            flora_id: None,
+            micro_cell: None,
+            micro_place_cell: None,
+        });
+        assert!(sim.place_block_at_aim(BlockId::STONE));
+        assert_eq!(sim.voxel_world.get_block(wet_cell), BlockId::STONE);
+        assert_eq!(
+            sim.voxel_world.total_fluid_mass(),
+            mass_before_archimedes,
+            "Placing STONE inside open water must displace fluid via Archimedes without losing mass"
+        );
+
+        // 5. BreakChipEvent carries physical density & water_surface_y (finite over pond, -inf on dry land)
+        let _ = sim.drain_break_chips();
+        let over_pond = IVec3::new(7, base_y, 9);
+        sim.voxel_world.set_block(over_pond, BlockId::WOOD, false);
+        sim.aimed_hit = raycast_world(
+            &sim.voxel_world,
+            Vec3::new(7.5, base_y as f32 + 2.5, 9.5),
+            Vec3::NEG_Y,
+            5.0,
+        );
+        assert!(sim.break_aimed_block());
+
+        let dry_pos = IVec3::new(0, base_y, 12);
+        sim.voxel_world.set_block(dry_pos, BlockId::STONE, false);
+        sim.aimed_hit = raycast_world(
+            &sim.voxel_world,
+            Vec3::new(0.5, base_y as f32 + 2.5, 12.5),
+            Vec3::NEG_Y,
+            5.0,
+        );
+        assert!(sim.break_aimed_block());
+
+        let chips = sim.drain_break_chips();
+        assert_eq!(chips.len(), 2);
+        assert!((chips[0].density - BlockId::WOOD.density()).abs() < 1e-4);
+        assert!(
+            chips[0].water_surface_y.is_finite() && chips[0].water_surface_y > (base_y - 1) as f32,
+            "WOOD broken over pond must carry finite pond water_surface_y, got {}",
+            chips[0].water_surface_y
+        );
+        assert!((chips[1].density - BlockId::STONE.density()).abs() < 1e-4);
+        assert!(
+            chips[1].water_surface_y == f32::NEG_INFINITY,
+            "STONE broken over dry plaza must carry f32::NEG_INFINITY water_surface_y"
+        );
+
+        let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn fluid_demos_stamp_clean_states_and_valid_cameras() {
+        let base_y = FLAT_SURFACE_Y;
+        for name in ["waterfall", "dam-break", "u-tube", "puddle", "buoyant-wood"] {
+            let mut sim = test_sim(&format!("demo_{}", name.replace('-', "_")));
+            let cam = sim
+                .setup_fluid_demo(name)
+                .unwrap_or_else(|| panic!("setup_fluid_demo({name}) must return Some"));
+            assert!(cam.0.iter().all(|v| v.is_finite()) && cam.1.is_finite() && cam.2.is_finite());
+
+            match name {
+                "waterfall" => {
+                    // Continuous 3-block-wide curtain across ALL vertical levels (y = base_y+1..=+4)
+                    // both immediately after setup AND after 8 more live capture ticks (~24 frames at 60 FPS)!
+                    for phase in 0..2 {
+                        if phase == 1 {
+                            for _ in 0..8 {
+                                sim.voxel_world.step_water_flow(512);
+                            }
+                        }
+                        for z in 8..=10 {
+                            for dy in 1..=4 {
+                                assert!(
+                                    sim.voxel_world.get_fluid_mass(IVec3::new(10, base_y + dy, z)) > 0,
+                                    "Waterfall curtain had midair gap at phase={phase}, z={z}, dy={dy}"
+                                );
+                            }
+                        }
+                    }
+                }
+                "dam-break" => {
+                    assert!(
+                        sim.voxel_world.get_fluid_mass(IVec3::new(1, base_y + 1, 16)) > 0
+                            || sim.voxel_world.get_fluid_mass(IVec3::new(2, base_y, 16)) > 0,
+                        "Dam-break demo should have a surging wave flowing down the stepped ramp"
+                    );
+                    // Zero water leakage outside front/rear stone containment walls (`z = 14`, `z = 19`)
+                    for x in -4..=7 {
+                        for dy in 0..=4 {
+                            assert_eq!(
+                                sim.voxel_world.get_fluid_mass(IVec3::new(x, base_y + dy, 19)),
+                                0,
+                                "Dam-break water MUST NOT spill outside front wall at x={x}, dy={dy}"
+                            );
+                            assert_eq!(
+                                sim.voxel_world.get_fluid_mass(IVec3::new(x, base_y + dy, 14)),
+                                0,
+                                "Dam-break water MUST NOT spill outside rear wall at x={x}, dy={dy}"
+                            );
+                        }
+                    }
+                }
+                "u-tube" => {
+                    // Right vertical shaft started empty above `base_y` and must rise substantially via hydrostatic pressure!
+                    let right_dy0 = sim.voxel_world.get_fluid_mass(IVec3::new(1, base_y, 15));
+                    let right_dy1 = sim.voxel_world.get_fluid_mass(IVec3::new(1, base_y + 1, 15));
+                    let right_dy2 = sim.voxel_world.get_fluid_mass(IVec3::new(1, base_y + 2, 15));
+                    let tun_dy0 = sim.voxel_world.get_fluid_mass(IVec3::new(0, base_y, 15));
+                    let left_dy0 = sim.voxel_world.get_fluid_mass(IVec3::new(-1, base_y, 15));
+                    let left_dy1 = sim.voxel_world.get_fluid_mass(IVec3::new(-1, base_y + 1, 15));
+                    let left_dy2 = sim.voxel_world.get_fluid_mass(IVec3::new(-1, base_y + 2, 15));
+                    let left_dy3 = sim.voxel_world.get_fluid_mass(IVec3::new(-1, base_y + 3, 15));
+                    println!(
+                        "u-tube levels after 360 ticks: left=(dy0:{left_dy0}, dy1:{left_dy1}, dy2:{left_dy2}, dy3:{left_dy3}) tun0:{tun_dy0} right=(dy0:{right_dy0}, dy1:{right_dy1}, dy2:{right_dy2}) active:{}",
+                        sim.active_fluid_cells()
+                    );
+                    assert!(
+                        right_dy1 >= 50 || right_dy2 > 0,
+                        "U-tube hydrostatic pressure must visibly raise right shaft (got dy1={right_dy1}, dy2={right_dy2})"
+                    );
+                    // Zero water leakage onto surrounding grass (`z = 13`, `z = 18`, `x = -4`, `x = 3`) or over `dy = 4` divider
+                    for dy in 0..=5 {
+                        for x in -4..=3 {
+                            assert_eq!(
+                                sim.voxel_world.get_fluid_mass(IVec3::new(x, base_y + dy, 18)),
+                                0,
+                                "U-tube must NOT leak past front wall at x={x}, dy={dy}"
+                            );
+                            assert_eq!(
+                                sim.voxel_world.get_fluid_mass(IVec3::new(x, base_y + dy, 13)),
+                                0,
+                                "U-tube must NOT leak past rear wall at x={x}, dy={dy}"
+                            );
+                        }
+                        for z in 14..=17 {
+                            assert_eq!(
+                                sim.voxel_world.get_fluid_mass(IVec3::new(-4, base_y + dy, z)),
+                                0
+                            );
+                            assert_eq!(
+                                sim.voxel_world.get_fluid_mass(IVec3::new(3, base_y + dy, z)),
+                                0
+                            );
+                        }
+                    }
+                    for z in 15..=16 {
+                        assert_eq!(
+                            sim.voxel_world.get_fluid_mass(IVec3::new(0, base_y + 5, z)),
+                            0,
+                            "U-tube must never overflow over the central divider"
+                        );
+                    }
+                }
+                "puddle" => {
+                    let spread_cells = (-2..=2)
+                        .flat_map(|x| (-1..=3).map(move |z| IVec3::new(x, base_y, z)))
+                        .filter(|&p| sim.voxel_world.get_fluid_mass(p) > 0)
+                        .count();
+                    assert!(
+                        spread_cells >= 4,
+                        "Puddle demo should spread into a thin multi-cell film (got {spread_cells})"
+                    );
+                }
+                "buoyant-wood" => {
+                    let chips = sim.drain_break_chips();
+                    assert_eq!(chips.len(), 2);
+                    assert_eq!(chips[0].block, BlockId::WOOD);
+                    assert!(chips[0].density < 0.95 && chips[0].water_surface_y.is_finite());
+                    assert_eq!(chips[1].block, BlockId::STONE);
+                    assert!(chips[1].density >= 0.95 && chips[1].water_surface_y.is_finite());
+                }
+                _ => {}
+            }
+            let _ = std::fs::remove_dir_all(sim.worlds_dir());
+        }
+
+        let mut sim = test_sim("demo_unknown");
+        assert!(sim.setup_fluid_demo("nonexistent").is_none());
+        let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn v094_mining_block_hit_water_ambience_and_valley_hills() {
+        let mut sim = test_sim("v094_audio_hills");
+        let base_y = FLAT_SURFACE_Y;
+
+        // 1. Progressive BlockHit sound emission during multi-tick STONE mining (Story mode, hardness = 1.12s)
+        let stone_pos = IVec3::new(3, base_y, 12);
+        sim.voxel_world.set_block(stone_pos, BlockId::STONE, false);
+        sim.set_game_mode(GameMode::Story);
+        sim.aimed_hit = raycast_world(
+            &sim.voxel_world,
+            Vec3::new(
+                stone_pos.x as f32 + 0.5,
+                stone_pos.y as f32 + 2.5,
+                stone_pos.z as f32 + 0.5,
+            ),
+            Vec3::NEG_Y,
+            5.0,
+        );
+        let _ = sim.drain_sound_events();
+
+        let mut hit_progresses = Vec::new();
+        let mut broke = false;
+        for _ in 0..24 {
+            if sim.step_mining(0.06) {
+                broke = true;
+            }
+            for ev in sim.drain_sound_events() {
+                if let SimSoundEvent::BlockHit {
+                    block, progress, ..
+                } = ev
+                {
+                    assert_eq!(block, BlockId::STONE);
+                    hit_progresses.push(progress);
+                }
+            }
+            if broke {
+                break;
+            }
+        }
+        assert!(broke, "STONE should break after ~1.12s in Story mode");
+        assert!(
+            hit_progresses.len() >= 3,
+            "Multi-tick STONE mining must emit initial + periodic BlockHit sounds (got {hit_progresses:?})"
+        );
+        assert!(
+            hit_progresses.windows(2).all(|w| w[1] > w[0]),
+            "BlockHit progress must increase monotonically: {hit_progresses:?}"
+        );
+
+        // Instant flora breaks (hardness <= 0.14s) must NOT spam BlockHit events
+        let fern_kind = FloraKind::from_block_id(BlockId::FERN).expect("FERN must be flora");
+        let flora =
+            sim.prop_mesh
+                .add_flora_exact(Vec3::new(3.5, base_y as f32, 11.5), fern_kind, 42);
+        sim.voxel_world
+            .insert_flora_entry(flora.id, flora.aabb_min, flora.aabb_max, BlockId::FERN);
+        let center = (flora.aabb_min + flora.aabb_max) * 0.5;
+        sim.aimed_hit = Some(RaycastHit {
+            block_pos: center.floor().as_ivec3(),
+            place_pos: center.floor().as_ivec3(),
+            normal: IVec3::Y,
+            block_id: flora.block_id(),
+            is_tree: false,
+            distance: 2.0,
+            hit_point: center,
+            selection_min: flora.aabb_min,
+            selection_max: flora.aabb_max,
+            flora_id: Some(flora.id),
+            micro_cell: None,
+            micro_place_cell: None,
+        });
+        let _ = sim.drain_sound_events();
+        assert!(!sim.step_mining(0.04));
+        assert!(sim.step_mining(0.10));
+        let flora_hits = sim
+            .drain_sound_events()
+            .into_iter()
+            .filter(|ev| matches!(ev, SimSoundEvent::BlockHit { .. }))
+            .count();
+        assert_eq!(flora_hits, 0, "Instant flora breaks must not emit BlockHit");
+
+        // 2. Spatial water ambience: strong proximity & rightward pan beside woodland pond vs ~0 on dry meadow
+        let (pond_prox, pond_flow, pond_pan) =
+            sim.sample_water_ambience(Vec3::new(3.5, base_y as f32 + 1.6, 9.5), Vec3::X);
+        assert!(
+            pond_prox > 0.35,
+            "Standing beside woodland pond should report strong water proximity (got {pond_prox})"
+        );
+        assert!(
+            pond_pan > 0.15,
+            "Pond located to listener's +X right should pan right (got {pond_pan})"
+        );
+        assert!(
+            (0.0..=1.0).contains(&pond_flow),
+            "Flow intensity must remain normalized in 0..=1 (got {pond_flow})"
+        );
+
+        let (dry_prox, dry_flow, dry_pan) =
+            sim.sample_water_ambience(Vec3::new(-12.0, base_y as f32 + 1.6, -8.0), Vec3::X);
+        assert!(
+            dry_prox < 0.05 && dry_flow < 0.05 && dry_pan.abs() < 0.05,
+            "Dry meadow far from water must report near-zero ambience (got prox={dry_prox}, flow={dry_flow}, pan={dry_pan})"
+        );
+
+        // Active waterfall / surging channel must report measurable flow_intensity > 0
+        assert!(sim.setup_fluid_demo("waterfall").is_some());
+        for _ in 0..4 {
+            sim.voxel_world.step_water_flow(512);
+        }
+        let (rush_prox, rush_flow, _) =
+            sim.sample_water_ambience(Vec3::new(8.5, base_y as f32 + 2.0, 9.5), Vec3::X);
+        assert!(
+            rush_prox > 0.35 && rush_flow > 0.05,
+            "Active waterfall must report strong proximity & flow (got prox={rush_prox}, flow={rush_flow})"
+        );
+
+        // 3. Rolling valley hills: clearing inside r <= 28.5 around (2.0, 4.0) stays flat at FLAT_SURFACE_Y,
+        // while outer valley coordinates rise well above FLAT_SURFACE_Y
+        for (wx, wz) in [(2, 4), (0, 0), (14, 14), (-10, 8), (20, 4)] {
+            assert_eq!(
+                crate::flat_world::terrain_surface_y(wx, wz),
+                FLAT_SURFACE_Y,
+                "Clearing coordinate ({wx}, {wz}) must stay flat at {FLAT_SURFACE_Y}"
+            );
+        }
+        let mut max_outer_y = FLAT_SURFACE_Y;
+        let mut elevated_samples = 0usize;
+        for wx in (-120..=120).step_by(12) {
+            for wz in (-120..=120).step_by(12) {
+                let dx = wx as f32 - 2.0;
+                let dz = wz as f32 - 4.0;
+                if (dx * dx + dz * dz).sqrt() > 45.0 {
+                    let y = crate::flat_world::terrain_surface_y(wx, wz);
+                    if y > FLAT_SURFACE_Y {
+                        elevated_samples += 1;
+                    }
+                    max_outer_y = max_outer_y.max(y);
+                }
+            }
+        }
+        assert!(
+            elevated_samples >= 10 && max_outer_y > FLAT_SURFACE_Y + 4,
+            "Outer valley hillsides must rise above FLAT_SURFACE_Y={FLAT_SURFACE_Y} (elevated={elevated_samples}, max_y={max_outer_y})"
         );
 
         let _ = std::fs::remove_dir_all(sim.worlds_dir());

@@ -72,8 +72,8 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         float cirrus = smoothstep(0.54, 0.84, streak1 * 0.72 + streak2 * 0.28)
                      * smoothstep(0.03, 0.26, dir.y) * daylight;
         float sunsetWarm = 1.0 - smoothstep(0.06, 0.22, sunDir.y);
-        float3 cirrusCol = lerp(float3(0.98, 1.02, 1.08), sunColor * float3(1.25, 0.86, 0.56), sunsetWarm);
-        col = lerp(col, cirrusCol, cirrus * 0.30);
+        float3 cirrusCol = lerp(float3(0.94, 0.99, 1.08), sunColor * float3(1.28, 0.84, 0.52), sunsetWarm);
+        col = lerp(col, cirrusCol, cirrus * 0.24);
     }
 
     // Crisp multi-magnitude starry dusk & night sky (primary constellations + fine starfield!)

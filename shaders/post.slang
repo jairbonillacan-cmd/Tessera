@@ -36,6 +36,11 @@ float3 agxDefaultContrastApprox(float3 x) {
            - 0.00232;
 }
 
+float srgbToLinearChannel(float c) {
+    float s = saturate(c);
+    return (s <= 0.04045) ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4);
+}
+
 float3 agxPunchyTonemap(float3 val) {
     static const float3x3 agxMat = float3x3(
         0.842479062253094,  0.0784335999999992, 0.0792237451477643,
@@ -52,17 +57,19 @@ float3 agxPunchyTonemap(float3 val) {
     const float maxEv = 4.026069;
 
     val = max(val, float3(1e-6, 1e-6, 1e-6));
-    val = mul(val, agxMat);
+    // Rows of agxMat/agxMatInv sum to 1.0 (column-vector transform -> mul(mat, val) in Slang!)
+    val = mul(agxMat, val);
     val = clamp(log2(max(val, float3(1e-6, 1e-6, 1e-6))), minEv, maxEv);
     val = (val - minEv) / (maxEv - minEv);
     val = agxDefaultContrastApprox(val);
-    val = mul(val, agxMatInv);
+    val = mul(agxMatInv, val);
     val = saturate(val);
 
-    // Clean, honest Troy Sobotka AgX filmic curve (ZERO mid-dark gamma crush — airy shadows,
-    // luminous sunlit foliage, crisp highlights, subtle natural 1.04 saturation!)
+    // Authentic Troy Sobotka AgX Punchy CDL look: crisp velvet shadows, vibrant foliage & bark,
+    // pure neutral whites, and smooth golden highlight rolloff with zero grey haze veil!
+    val = pow(max(val, float3(0.0, 0.0, 0.0)), float3(1.24, 1.24, 1.26));
     float l = dot(val, float3(0.2126, 0.7152, 0.0722));
-    val = lerp(float3(l, l, l), val, 1.04);
+    val = lerp(float3(l, l, l), val, 1.24);
     return saturate(val);
 }
 
@@ -124,6 +131,11 @@ float4 fsPost(VSOutput inp) : SV_Target0 {
     }
 
     // CRITICAL: Swapchain is VK_FORMAT_B8G8R8A8_SRGB (hardware encodes linear -> sRGB).
-    float3 linearOut = pow(max(displaySrgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+    // Apply exact piecewise IEC 61966-2-1 sRGB->linear EOTF so dark shadows match AgX exactly!
+    float3 linearOut = float3(
+        srgbToLinearChannel(displaySrgb.r),
+        srgbToLinearChannel(displaySrgb.g),
+        srgbToLinearChannel(displaySrgb.b)
+    );
     return float4(linearOut, 1.0);
 }

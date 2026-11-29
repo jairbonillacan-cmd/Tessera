@@ -1,5 +1,8 @@
 use crate::block::{BlockId, SubVoxelCell, SubVoxelGrid, SUBVOXEL_CELL_SIZE, SUBVOXEL_RES};
 use crate::chunk::{Chunk, ChunkStorage, CHUNK_SIZE};
+use crate::fluid::{
+    fluid_level_height, FLUID_EMPTY, FLUID_MAX_LEVEL, FLUID_MIN_SURFACE_HEIGHT,
+};
 use crate::micro::{
     normalize_micro_coord, MicroBlockGrid, MICRO_CELL_SIZE, MICRO_RES, MICRO_RES_I32,
 };
@@ -115,6 +118,76 @@ impl VoxelVertex {
             packed_meta,
         }
     }
+
+    /// Packs a volumetric cellular water vertex:
+    /// - `uv`: horizontal flow velocity `[vel.x, vel.z]` clamped to `[-4.0..=4.0]` m/s
+    /// - bits `0..3`: `normal_idx`
+    /// - bits `3..11`: `tiles::WATER`
+    /// - bits `11..13`: `3` (`ao`)
+    /// - bits `13..21`: quantized flow speed (`0..=255` -> `0.0..=4.0` m/s)
+    /// - bits `24..28`: propagated `sky_light` (`0..=15`)
+    /// - bits `28..32`: quantized cellular depth `depth_u4` (`1..=15`)
+    #[inline]
+    pub fn water(
+        pos: [f32; 3],
+        vel_xz: [f32; 2],
+        normal_idx: u8,
+        flow_speed_mps: f32,
+        sky_light: u8,
+        mass: u8,
+    ) -> Self {
+        let speed_u8 = ((flow_speed_mps / 4.0).clamp(0.0, 1.0) * 255.0).round() as u32;
+        let depth_u4 = (((mass.min(FLUID_MAX_LEVEL) as f32) / (FLUID_MAX_LEVEL as f32)) * 14.0)
+            .round() as u32
+            + 1;
+        let packed_meta = (normal_idx as u32 & 0x7)
+            | ((crate::block::tiles::WATER as u32) << 3)
+            | (3u32 << 11)
+            | ((speed_u8 & 0xFF) << 13)
+            | ((sky_light as u32 & 0xF) << 24)
+            | ((depth_u4 & 0xF) << 28);
+        Self {
+            pos,
+            uv: [vel_xz[0].clamp(-4.0, 4.0), vel_xz[1].clamp(-4.0, 4.0)],
+            packed_meta,
+        }
+    }
+
+    /// Packs a top (`+Y`, `normal_idx = 2`) free-surface cellular water vertex with smooth
+    /// C0-continuous per-vertex slope `(dh_dx, dh_dz)` in bits `3..11` (`sx_q` in `3..7`,
+    /// `sz_q` in `7..11`, exact zero centered at `7`) for crease-free water normals.
+    #[inline]
+    pub fn water_top(
+        pos: [f32; 3],
+        vel_xz: [f32; 2],
+        slope_xz: [f32; 2],
+        flow_speed_mps: f32,
+        sky_light: u8,
+        mass: u8,
+    ) -> Self {
+        let sx_q = ((slope_xz[0].clamp(-1.0, 1.0) * 0.5 + 0.5) * 14.0)
+            .round()
+            .clamp(0.0, 14.0) as u32;
+        let sz_q = ((slope_xz[1].clamp(-1.0, 1.0) * 0.5 + 0.5) * 14.0)
+            .round()
+            .clamp(0.0, 14.0) as u32;
+        let slope_bits = (sx_q & 0xF) | ((sz_q & 0xF) << 4);
+        let speed_u8 = ((flow_speed_mps / 4.0).clamp(0.0, 1.0) * 255.0).round() as u32;
+        let depth_u4 = (((mass.min(FLUID_MAX_LEVEL) as f32) / (FLUID_MAX_LEVEL as f32)) * 14.0)
+            .round() as u32
+            + 1;
+        let packed_meta = 2u32
+            | (slope_bits << 3)
+            | (3u32 << 11)
+            | ((speed_u8 & 0xFF) << 13)
+            | ((sky_light as u32 & 0xF) << 24)
+            | ((depth_u4 & 0xF) << 28);
+        Self {
+            pos,
+            uv: [vel_xz[0].clamp(-4.0, 4.0), vel_xz[1].clamp(-4.0, 4.0)],
+            packed_meta,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -163,6 +236,18 @@ pub trait BlockSampler: Sync {
     /// Optional fast-path direct chunk lookup for zero-HashMap 3x3x3 neighborhood caching & underground skylight checks.
     fn get_chunk(&self, _chunk_coord: IVec3) -> Option<&Chunk> {
         None
+    }
+    /// Reads cellular fluid mass (`0..=FLUID_MAX_MASS`) at `world_pos`.
+    fn get_fluid_mass(&self, world_pos: IVec3) -> u8 {
+        if self.get_block(world_pos).is_water() {
+            FLUID_MAX_LEVEL
+        } else {
+            FLUID_EMPTY
+        }
+    }
+    /// Reads 3D cellular fluid velocity (m/s) at `world_pos`.
+    fn get_fluid_velocity(&self, _world_pos: IVec3) -> Vec3 {
+        Vec3::ZERO
     }
 }
 
@@ -241,6 +326,43 @@ impl<'a, S: BlockSampler> ChunkNeighborhood<'a, S> {
                 .map_or(BlockId::AIR, |c| c.get(lx, ly, lz));
         }
         self.sampler.get_block(wp)
+    }
+
+    #[inline]
+    fn get_fluid_mass(&self, wp: IVec3) -> u8 {
+        if !self.use_fast_chunks {
+            return self.sampler.get_fluid_mass(wp);
+        }
+        let cs = CHUNK_SIZE as i32;
+        let rx = wp.x - self.origin.x;
+        let ry = wp.y - self.origin.y;
+        let rz = wp.z - self.origin.z;
+        if rx >= -cs && rx < 2 * cs && ry >= -cs && ry < 2 * cs && rz >= -cs && rz < 2 * cs {
+            let (dx, lx) = if rx < 0 {
+                (0usize, (rx + cs) as usize)
+            } else if rx < cs {
+                (1usize, rx as usize)
+            } else {
+                (2usize, (rx - cs) as usize)
+            };
+            let (dy, ly) = if ry < 0 {
+                (0usize, (ry + cs) as usize)
+            } else if ry < cs {
+                (1usize, ry as usize)
+            } else {
+                (2usize, (ry - cs) as usize)
+            };
+            let (dz, lz) = if rz < 0 {
+                (0usize, (rz + cs) as usize)
+            } else if rz < cs {
+                (1usize, rz as usize)
+            } else {
+                (2usize, (rz - cs) as usize)
+            };
+            return self.chunks[dx + 3 * (dz + 3 * dy)]
+                .map_or(0, |c| c.fluid_mass(lx, ly, lz));
+        }
+        self.sampler.get_fluid_mass(wp)
     }
 
     /// Returns whether `wp` blocks skylight. Crucially, ANY unloaded block with `wp.y < FLAT_TERRAIN_SURFACE_Y`
@@ -802,17 +924,18 @@ pub fn mesh_chunk<S: BlockSampler>(chunk: &Chunk, sampler: &S) -> ChunkMesh {
                 );
             }
 
-            // Step 4: Mesh exposed volumetric water surfaces (recessed +0.86m top + exposed side curtains & bottom!)
+            // Step 4: Smoothed 4-corner free-surface cellular water meshing + seamless trapezoidal side walls
             let emit_water_quad = |mesh: &mut ChunkMesh,
                                    corners: [[f32; 3]; 4],
-                                   uvs: [[f32; 2]; 4],
+                                   vel_xz: [f32; 2],
                                    normal_idx: u8,
-                                   sky: u8| {
+                                   flow_speed: f32,
+                                   sky: u8,
+                                   mass: u8| {
                 let base = mesh.water_vertices.len() as u32;
-                let tile = crate::block::tiles::WATER;
-                for i in 0..4 {
-                    mesh.water_vertices.push(VoxelVertex::with_all(
-                        corners[i], uvs[i], normal_idx, tile, 3, 0.05, false, false, false, sky,
+                for corner in corners {
+                    mesh.water_vertices.push(VoxelVertex::water(
+                        corner, vel_xz, normal_idx, flow_speed, sky, mass,
                     ));
                 }
                 mesh.water_indices.extend_from_slice(&[
@@ -833,35 +956,76 @@ pub fn mesh_chunk<S: BlockSampler>(chunk: &Chunk, sampler: &S) -> ChunkMesh {
 
             for &(wx, wy, wz) in water_positions.iter() {
                 let wp = origin + IVec3::new(wx as i32, wy as i32, wz as i32);
-                let above = nb.get_block(wp + IVec3::Y);
+                let mass = chunk.fluid_mass(wx, wy, wz);
+                if mass == 0 {
+                    continue;
+                }
+
+                let above_block = nb.get_block(wp + IVec3::Y);
+                let above_mass = nb.get_fluid_mass(wp + IVec3::Y);
+                let above_has_water = above_mass > 0;
+                let above_opaque = above_block.is_opaque_full_cube();
+
+                let c = compute_water_corners(&nb, wp);
+                let vel = sampler.get_fluid_velocity(wp);
+                let vel_xz = [vel.x, vel.z];
+                let base_speed = vel.length();
+
                 let x0 = wx as f32;
                 let x1 = x0 + 1.0;
                 let y0 = wy as f32;
                 let z0 = wz as f32;
                 let z1 = z0 + 1.0;
-                let y_top = if above.is_water() { y0 + 1.0 } else { y0 + 0.86 };
-                let v_h = y_top - y0;
 
-                // Top +Y surface (normal_idx = 2) at wy + 0.86 when exposed above
-                if !above.is_water() && !above.is_opaque_full_cube() {
+                // Top +Y smoothed 4-corner free surface (normal_idx = 2) with C0-continuous per-vertex slopes
+                if !above_has_water && !above_opaque {
                     let sky = sky_field.get_local(wx as i32, wy as i32 + 1, wz as i32);
-                    emit_water_quad(
-                        &mut mesh,
-                        [
-                            [x0, y_top, z0],
-                            [x1, y_top, z0],
-                            [x1, y_top, z1],
-                            [x0, y_top, z1],
-                        ],
-                        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
-                        2,
-                        sky,
-                    );
+                    // Detect waterfall splash turbulence when an adjacent upper column plunges beside us
+                    let corner_lift = c[0] >= 0.99 || c[1] >= 0.99 || c[2] >= 0.99 || c[3] >= 0.99;
+                    let top_speed = if corner_lift && base_speed > 0.05 {
+                        base_speed.max(1.25)
+                    } else {
+                        base_speed
+                    };
+                    let top_corners = [
+                        ([x0, y0 + c[0], z0], wp.x, wp.z, c[0]),
+                        ([x1, y0 + c[1], z0], wp.x + 1, wp.z, c[1]),
+                        ([x1, y0 + c[2], z1], wp.x + 1, wp.z + 1, c[2]),
+                        ([x0, y0 + c[3], z1], wp.x, wp.z + 1, c[3]),
+                    ];
+                    let base = mesh.water_vertices.len() as u32;
+                    for (corner_pos, gx, gz, ch) in top_corners {
+                        let slope = compute_water_corner_slope(
+                            &nb,
+                            gx,
+                            wp.y,
+                            gz,
+                            wp.y as f32 + ch,
+                        );
+                        mesh.water_vertices.push(VoxelVertex::water_top(
+                            corner_pos, vel_xz, slope, top_speed, sky, mass,
+                        ));
+                    }
+                    mesh.water_indices.extend_from_slice(&[
+                        base,
+                        base + 2,
+                        base + 1,
+                        base,
+                        base + 3,
+                        base + 2,
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
                 }
 
                 // Bottom -Y face (normal_idx = 3) when exposed below
-                let below = nb.get_block(wp - IVec3::Y);
-                if !below.is_water() && !below.is_opaque_full_cube() {
+                let below_block = nb.get_block(wp - IVec3::Y);
+                let below_mass = nb.get_fluid_mass(wp - IVec3::Y);
+                if below_mass == 0 && !below_block.is_opaque_full_cube() {
                     let sky = sky_field.get_local(wx as i32, wy as i32 - 1, wz as i32);
                     emit_water_quad(
                         &mut mesh,
@@ -871,79 +1035,74 @@ pub fn mesh_chunk<S: BlockSampler>(chunk: &Chunk, sampler: &S) -> ChunkMesh {
                             [x1, y0, z1],
                             [x0, y0, z1],
                         ],
-                        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                        vel_xz,
                         3,
+                        base_speed,
                         sky,
+                        mass,
                     );
                 }
 
-                // Vertical side curtains (+X: 0, -X: 1, +Z: 4, -Z: 5) when adjacent to non-water non-opaque blocks
-                let nb_px = nb.get_block(wp + IVec3::X);
-                if !nb_px.is_water() && !nb_px.is_opaque_full_cube() {
-                    let sky = sky_field.get_local(wx as i32 + 1, wy as i32, wz as i32);
-                    emit_water_quad(
-                        &mut mesh,
-                        [
-                            [x1, y0, z0],
-                            [x1, y0, z1],
-                            [x1, y_top, z1],
-                            [x1, y_top, z0],
-                        ],
-                        [[0.0, v_h], [1.0, v_h], [1.0, 0.0], [0.0, 0.0]],
-                        0,
-                        sky,
-                    );
-                }
+                // Trapezoidal vertical side walls (+X: 0, -X: 1, +Z: 4, -Z: 5)
+                // Emitted against non-opaque non-water neighbors OR lower neighboring water to seal steps/cascades
+                let side_specs: [(IVec3, u8, f32, f32, usize, usize, [f32; 2], [f32; 2]); 4] = [
+                    // +X: edge (1,0)->(1,1) = c[1], c[2]; neighbor's -X edge = nb_c[0], nb_c[3]
+                    (IVec3::X, 0, c[1], c[2], 0, 3, [x1, z0], [x1, z1]),
+                    // -X: edge (0,0)->(0,1) = c[0], c[3]; neighbor's +X edge = nb_c[1], nb_c[2]
+                    (IVec3::NEG_X, 1, c[0], c[3], 1, 2, [x0, z0], [x0, z1]),
+                    // +Z: edge (0,1)->(1,1) = c[3], c[2]; neighbor's -Z edge = nb_c[0], nb_c[1]
+                    (IVec3::Z, 4, c[3], c[2], 0, 1, [x0, z1], [x1, z1]),
+                    // -Z: edge (0,0)->(1,0) = c[0], c[1]; neighbor's +Z edge = nb_c[3], nb_c[2]
+                    (IVec3::NEG_Z, 5, c[0], c[1], 3, 2, [x0, z0], [x1, z0]),
+                ];
 
-                let nb_nx = nb.get_block(wp - IVec3::X);
-                if !nb_nx.is_water() && !nb_nx.is_opaque_full_cube() {
-                    let sky = sky_field.get_local(wx as i32 - 1, wy as i32, wz as i32);
-                    emit_water_quad(
-                        &mut mesh,
-                        [
-                            [x0, y0, z0],
-                            [x0, y0, z1],
-                            [x0, y_top, z1],
-                            [x0, y_top, z0],
-                        ],
-                        [[0.0, v_h], [1.0, v_h], [1.0, 0.0], [0.0, 0.0]],
-                        1,
-                        sky,
-                    );
-                }
+                for (dir, n_idx, h_a, h_b, nb_ia, nb_ib, pa, pb) in side_specs {
+                    let np = wp + dir;
+                    let nb_block = nb.get_block(np);
+                    if nb_block.is_opaque_full_cube() {
+                        continue;
+                    }
+                    let nb_mass = nb.get_fluid_mass(np);
+                    let (bot_a, bot_b, emit) = if nb_mass == 0 {
+                        (0.0f32, 0.0f32, true)
+                    } else {
+                        let nb_c = compute_water_corners(&nb, np);
+                        let nb_ha = nb_c[nb_ia];
+                        let nb_hb = nb_c[nb_ib];
+                        if h_a > nb_ha + 0.015 || h_b > nb_hb + 0.015 {
+                            (nb_ha.min(h_a), nb_hb.min(h_b), true)
+                        } else {
+                            (0.0, 0.0, false)
+                        }
+                    };
 
-                let nb_pz = nb.get_block(wp + IVec3::Z);
-                if !nb_pz.is_water() && !nb_pz.is_opaque_full_cube() {
-                    let sky = sky_field.get_local(wx as i32, wy as i32, wz as i32 + 1);
-                    emit_water_quad(
-                        &mut mesh,
-                        [
-                            [x0, y0, z1],
-                            [x1, y0, z1],
-                            [x1, y_top, z1],
-                            [x0, y_top, z1],
-                        ],
-                        [[0.0, v_h], [1.0, v_h], [1.0, 0.0], [0.0, 0.0]],
-                        4,
-                        sky,
-                    );
-                }
-
-                let nb_nz = nb.get_block(wp - IVec3::Z);
-                if !nb_nz.is_water() && !nb_nz.is_opaque_full_cube() {
-                    let sky = sky_field.get_local(wx as i32, wy as i32, wz as i32 - 1);
-                    emit_water_quad(
-                        &mut mesh,
-                        [
-                            [x0, y0, z0],
-                            [x1, y0, z0],
-                            [x1, y_top, z0],
-                            [x0, y_top, z0],
-                        ],
-                        [[1.0, v_h], [0.0, v_h], [0.0, 0.0], [1.0, 0.0]],
-                        5,
-                        sky,
-                    );
+                    if emit {
+                        let sky = sky_field.get_local(
+                            wx as i32 + dir.x,
+                            wy as i32 + dir.y,
+                            wz as i32 + dir.z,
+                        );
+                        // Plunging waterfall side curtains carry crisp foam turbulence
+                        let side_speed = if above_has_water && (vel.y < -0.10 || nb_mass == 0) {
+                            base_speed.max(1.45)
+                        } else {
+                            base_speed
+                        };
+                        emit_water_quad(
+                            &mut mesh,
+                            [
+                                [pa[0], y0 + bot_a, pa[1]],
+                                [pb[0], y0 + bot_b, pb[1]],
+                                [pb[0], y0 + h_b, pb[1]],
+                                [pa[0], y0 + h_a, pa[1]],
+                            ],
+                            vel_xz,
+                            n_idx,
+                            side_speed,
+                            sky,
+                            mass,
+                        );
+                    }
                 }
             }
         }
@@ -958,6 +1117,129 @@ pub fn mesh_chunk<S: BlockSampler>(chunk: &Chunk, sampler: &S) -> ChunkMesh {
     });
 
     mesh
+}
+
+/// Computes smoothed 4-corner water surface heights `[h00, h10, h11, h01]` in `[0.08..=1.0]`
+/// for a water cell at `wp`:
+/// - Submerged cells (`wp + Y` has water) return `[1.0; 4]` so columns seal seamlessly.
+/// - Free-surface cells average `fluid_level_height` across occupied cells touching each corner.
+/// - Corner lift to `1.0` activates ONLY when a solid step at `q` supports upper water (`q + Y`)
+///   and `my_mass >= 16` (preventing pyramid spikes or floating fins at free-falling waterfall bases!).
+/// - Gentle `-0.04` waterfall lip applies ONLY when `wp` itself rests on a solid block underneath.
+fn compute_water_corners<S: BlockSampler>(nb: &ChunkNeighborhood<'_, S>, wp: IVec3) -> [f32; 4] {
+    if nb.get_fluid_mass(wp + IVec3::Y) > 0 {
+        return [1.0; 4];
+    }
+
+    const CORNER_CELLS: [([i32; 2], [i32; 2]); 4] = [
+        ([-1, 0], [-1, 0]), // (0, 0)
+        ([0, 1], [-1, 0]),  // (1, 0)
+        ([0, 1], [0, 1]),   // (1, 1)
+        ([-1, 0], [0, 1]),  // (0, 1)
+    ];
+
+    let my_mass = nb.get_fluid_mass(wp);
+    let solid_below_me = nb.get_block(wp - IVec3::Y).is_opaque_full_cube();
+    let mut heights = [FLUID_MIN_SURFACE_HEIGHT; 4];
+
+    for (ci, &(dxs, dzs)) in CORNER_CELLS.iter().enumerate() {
+        let mut sum = 0.0f32;
+        let mut count = 0u32;
+        let mut touches_upper_water = false;
+        let mut has_waterfall_lip = false;
+
+        for &dx in &dxs {
+            for &dz in &dzs {
+                let q = wp + IVec3::new(dx, 0, dz);
+                if nb.get_block(q).is_opaque_full_cube()
+                    && nb.get_fluid_mass(q + IVec3::Y) > 0
+                    && my_mass >= 16
+                {
+                    touches_upper_water = true;
+                    break;
+                }
+                let qm = nb.get_fluid_mass(q);
+                if qm > 0 {
+                    sum += fluid_level_height(qm, false);
+                    count += 1;
+                } else if solid_below_me && !nb.get_block(q).is_opaque_full_cube() {
+                    let q_below = q - IVec3::Y;
+                    if nb.get_fluid_mass(q_below) == 0
+                        && !nb.get_block(q_below).is_opaque_full_cube()
+                    {
+                        has_waterfall_lip = true;
+                    }
+                }
+            }
+            if touches_upper_water {
+                break;
+            }
+        }
+
+        if touches_upper_water {
+            heights[ci] = 1.0;
+        } else if count > 0 {
+            let mut h = sum / count as f32;
+            if has_waterfall_lip {
+                h = (h - 0.04).max(FLUID_MIN_SURFACE_HEIGHT);
+            }
+            heights[ci] = h;
+        }
+    }
+    heights
+}
+
+/// Samples the continuous water surface world-Y for a quadrant column `(x, z)` around layer `wy`,
+/// ignoring isolated free-falling columns (`m_above2 > 0`) so slope normals stay smooth & artifact-free.
+fn sample_corner_quad_col_y<S: BlockSampler>(
+    nb: &ChunkNeighborhood<'_, S>,
+    x: i32,
+    wy: i32,
+    z: i32,
+    fallback_y: f32,
+) -> f32 {
+    let p_cur = IVec3::new(x, wy, z);
+    let m_cur = nb.get_fluid_mass(p_cur);
+    let p_above = IVec3::new(x, wy + 1, z);
+    let m_above = nb.get_fluid_mass(p_above);
+    let m_above2 = nb.get_fluid_mass(IVec3::new(x, wy + 2, z));
+
+    if nb.get_block(p_cur).is_opaque_full_cube() && m_above > 0 && m_above2 == 0 {
+        return (wy + 1) as f32 + fluid_level_height(m_above, false);
+    }
+    if m_cur > 0 {
+        if m_above > 0 && m_above2 == 0 {
+            return (wy + 1) as f32 + fluid_level_height(m_above, false);
+        }
+        return wy as f32 + fluid_level_height(m_cur, false);
+    }
+    if !nb.get_block(p_cur).is_opaque_full_cube() {
+        let m_below = nb.get_fluid_mass(IVec3::new(x, wy - 1, z));
+        if m_below > 0 {
+            return (wy - 1) as f32 + fluid_level_height(m_below, false);
+        }
+    }
+    fallback_y
+}
+
+/// Computes C0-continuous per-vertex water surface slope `(dh_dx, dh_dz)` in `[-1.0..=1.0]`
+/// at shared world corner `(gx, gz)` on layer `wy` using central differences across the 4
+/// touching quadrant columns.
+fn compute_water_corner_slope<S: BlockSampler>(
+    nb: &ChunkNeighborhood<'_, S>,
+    gx: i32,
+    wy: i32,
+    gz: i32,
+    fallback_y: f32,
+) -> [f32; 2] {
+    let h00 = sample_corner_quad_col_y(nb, gx - 1, wy, gz - 1, fallback_y);
+    let h10 = sample_corner_quad_col_y(nb, gx, wy, gz - 1, fallback_y);
+    let h01 = sample_corner_quad_col_y(nb, gx - 1, wy, gz, fallback_y);
+    let h11 = sample_corner_quad_col_y(nb, gx, wy, gz, fallback_y);
+
+    let dh_dx = (0.5 * (h10 + h11) - 0.5 * (h00 + h01)).clamp(-1.0, 1.0);
+    let dh_dz = (0.5 * (h01 + h11) - 0.5 * (h00 + h10)).clamp(-1.0, 1.0);
+    [dh_dx, dh_dz]
 }
 
 #[inline]
@@ -1607,6 +1889,7 @@ mod tests {
     #[test]
     fn water_mesher_emits_volumetric_side_and_bottom_faces_with_proper_culling() {
         // Case 1: Floating isolated water block emits all 6 faces (24 verts, 72 double-sided indices)
+        // with waterfall lip (-0.04 -> 0.84), exact WATER tile, sky=15, and depth_u4=15!
         let mut world = VoxelWorld::new();
         world.set_block(IVec3::new(4, 20, 4), BlockId::WATER, false);
         let chunk = world.get_chunk(IVec3::ZERO).expect("chunk").clone();
@@ -1618,30 +1901,43 @@ mod tests {
         let mut seen_normals = [0usize; 6];
         for v in &mesh.water_vertices {
             let n_idx = (v.packed_meta & 0x7) as usize;
-            let tile = ((v.packed_meta >> 3) & 0xFF) as u8;
             let sky = ((v.packed_meta >> 24) & 0xF) as u8;
-            assert_eq!(tile, crate::block::tiles::WATER);
+            let depth_u4 = ((v.packed_meta >> 28) & 0xF) as u8;
+            if n_idx == 2 {
+                // Top +Y face packs smooth slope (sx_q, sz_q) in bits 3..11 (exact 7 == 0.0 for flat)
+                let sx_q = (v.packed_meta >> 3) & 0xF;
+                let sz_q = (v.packed_meta >> 7) & 0xF;
+                assert_eq!((sx_q, sz_q), (7, 7), "Flat isolated water top must pack zero slope (7, 7)");
+            } else {
+                let tile = ((v.packed_meta >> 3) & 0xFF) as u8;
+                assert_eq!(tile, crate::block::tiles::WATER);
+            }
             assert_eq!(sky, 15, "Open-sky isolated water block must have sky=15");
+            assert_eq!(depth_u4, 15, "Full mass=64 water cell must pack depth_u4=15");
             seen_normals[n_idx] += 1;
             assert!(
-                v.pos[1] >= 20.0 - 1e-4 && v.pos[1] <= 20.86 + 1e-4,
-                "Exposed water block Y should span [20.0, 20.86], got {}",
+                v.pos[1] >= 20.0 - 1e-4 && v.pos[1] <= 20.88 + 1e-4,
+                "Exposed water block Y should span [20.0, 20.88], got {}",
                 v.pos[1]
             );
         }
         assert_eq!(seen_normals, [4, 4, 4, 4, 4, 4]);
 
-        // Case 2: 2-high water column on solid stone floor + stone wall on +X of lower cell
+        // Case 2: 2-high water column on solid stone floor + stone wall on +X of lower cell + calm stone rim
         let mut world2 = VoxelWorld::new();
-        world2.set_block(IVec3::new(8, 19, 8), BlockId::STONE, false);
+        for z in 7..=9 {
+            for x in 7..=9 {
+                world2.set_block(IVec3::new(x, 19, z), BlockId::STONE, false);
+            }
+        }
         world2.set_block(IVec3::new(9, 20, 8), BlockId::STONE, false);
-        world2.set_block(IVec3::new(8, 20, 8), BlockId::WATER, false);
-        world2.set_block(IVec3::new(8, 21, 8), BlockId::WATER, false);
+        world2.set_fluid_mass(IVec3::new(8, 20, 8), 66, false);
+        world2.set_fluid_mass(IVec3::new(8, 21, 8), 64, false);
         let chunk2 = world2.get_chunk(IVec3::ZERO).expect("chunk2").clone();
         let mesh2 = mesh_chunk(&chunk2, &world2);
 
         // Lower water cell: -X, +Z, -Z (3 faces, reaching full y=21.0; +Y water, -Y stone, +X stone culled)
-        // Upper water cell: +Y, +X, -X, +Z, -Z (5 faces, reaching y=21.86; -Y water culled)
+        // Upper water cell: +Y, +X, -X, +Z, -Z (5 faces, reaching y=21.84 over air lip; -Y water culled)
         assert_eq!(mesh2.water_vertices.len(), 8 * 4);
         assert_eq!(mesh2.water_indices.len(), 8 * 12);
 
@@ -1657,15 +1953,100 @@ mod tests {
             "Submerged water side walls must reach y_top = wy + 1.0 (got {lower_side_max_y})"
         );
 
-        // Verify upper water surface stays recessed at wy + 0.86 = 21.86
-        let upper_max_y = mesh2
+        // Case 3: Calm recessed pond cell surrounded by stone walls stays perfectly level at +0.88,
+        // while an adjacent partial cell (mass=16) creates a smooth sloped surface & lower depth_u4!
+        let mut world3 = VoxelWorld::new();
+        for z in 1..=5 {
+            for x in 1..=6 {
+                world3.set_block(IVec3::new(x, 15, z), BlockId::STONE, false);
+                if x == 1 || x == 6 || z == 1 || z == 5 {
+                    world3.set_block(IVec3::new(x, 16, z), BlockId::STONE, false);
+                }
+            }
+        }
+        world3.set_fluid_mass(IVec3::new(2, 16, 3), 64, false);
+        world3.set_fluid_mass(IVec3::new(3, 16, 3), 16, false);
+        let chunk3 = world3.get_chunk(IVec3::ZERO).expect("chunk3").clone();
+        let mesh3 = mesh_chunk(&chunk3, &world3);
+
+        let top_verts: Vec<&VoxelVertex> = mesh3
             .water_vertices
             .iter()
+            .filter(|v| (v.packed_meta & 0x7) == 2)
+            .collect();
+        assert_eq!(top_verts.len(), 8);
+        let mut depths: Vec<u8> = top_verts
+            .iter()
+            .map(|v| ((v.packed_meta >> 28) & 0xF) as u8)
+            .collect();
+        depths.sort_unstable();
+        depths.dedup();
+        assert!(
+            depths.len() == 2 && depths[0] < depths[1] && depths[1] == 15,
+            "Partial (16) and full (64) water cells must pack distinct depth_u4 values (got {depths:?})"
+        );
+        // Back edge of full cell (x=2) touches only itself & stone wall -> exact 16.88;
+        // shared edge (x=3) averages 0.88 and 0.28 -> 16.58!
+        let max_y_back = top_verts
+            .iter()
+            .filter(|v| (v.pos[0] - 2.0).abs() < 1e-4)
+            .map(|v| v.pos[1])
+            .fold(0.0f32, f32::max);
+        let shared_y = top_verts
+            .iter()
+            .find(|v| (v.pos[0] - 3.0).abs() < 1e-4)
+            .expect("shared edge vert")
+            .pos[1];
+        assert!((max_y_back - 16.88).abs() < 1e-4, "Expected 16.88, got {max_y_back}");
+        assert!(
+            shared_y > 16.50 && shared_y < 16.70,
+            "Shared edge between 64 and 16 should smoothly average around 16.58 (got {shared_y})"
+        );
+        // Verify C0-continuous slope packing on the shared edge (both cells emit identical negative dh_dx < 7)
+        let shared_slopes: Vec<(u32, u32)> = top_verts
+            .iter()
+            .filter(|v| (v.pos[0] - 3.0).abs() < 1e-4 && (v.pos[2] - 3.0).abs() < 1e-4)
+            .map(|v| ((v.packed_meta >> 3) & 0xF, (v.packed_meta >> 7) & 0xF))
+            .collect();
+        assert_eq!(shared_slopes.len(), 2);
+        assert_eq!(
+            shared_slopes[0], shared_slopes[1],
+            "Adjacent water quads must share identical per-vertex slopes (zero diagonal crease!)"
+        );
+        assert!(
+            shared_slopes[0].0 < 7,
+            "Downward +X slope (64 -> 16) must encode sx_q < 7, got {:?}",
+            shared_slopes[0]
+        );
+
+        // Case 4: Waterfall column plunging into open pond MUST NOT lift surrounding pond corners to 1.0!
+        let mut world4 = VoxelWorld::new();
+        for z in 1..=5 {
+            for x in 1..=5 {
+                world4.set_block(IVec3::new(x, 14, z), BlockId::STONE, false);
+                if x == 1 || x == 5 || z == 1 || z == 5 {
+                    world4.set_block(IVec3::new(x, 15, z), BlockId::STONE, false);
+                } else {
+                    world4.set_fluid_mass(IVec3::new(x, 15, z), 64, false);
+                }
+            }
+        }
+        // Free-falling waterfall column hitting center (3, 15, 3) from y=16..=18
+        world4.set_fluid_mass(IVec3::new(3, 16, 3), 64, false);
+        world4.set_fluid_mass(IVec3::new(3, 17, 3), 64, false);
+        world4.set_fluid_mass(IVec3::new(3, 18, 3), 64, false);
+        let chunk4 = world4.get_chunk(IVec3::ZERO).expect("chunk4").clone();
+        let mesh4 = mesh_chunk(&chunk4, &world4);
+
+        let pond_top_max_y = mesh4
+            .water_vertices
+            .iter()
+            .filter(|v| (v.packed_meta & 0x7) == 2 && v.pos[1] < 16.5)
             .map(|v| v.pos[1])
             .fold(0.0f32, f32::max);
         assert!(
-            (upper_max_y - 21.86).abs() < 1e-4,
-            "Top water surface must stay at wy + 0.86 (got {upper_max_y})"
+            (pond_top_max_y - 15.88).abs() < 1e-4,
+            "Pond cells adjacent to a free-falling waterfall must stay flat at 15.88 (no pyramid spike! got {pond_top_max_y})"
         );
     }
 }

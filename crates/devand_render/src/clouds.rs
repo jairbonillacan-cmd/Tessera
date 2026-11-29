@@ -24,10 +24,10 @@ pub struct CloudLayerSpec {
 }
 
 /// Three altitude-smart synchronized 5-tier 3D volumetric cloud decks spanning the tall `-512..+512` sky:
-/// - Layer 0 (y = 112..126): Low Fair-Weather Cumulus -> spacious above trees, soft shadow (~34%),
-///   dissolves softly when soaring high above `y > 320`.
+/// - Layer 0 (y = 94..112.2): Low Fair-Weather Cumulus -> frames horizontal valley vistas safely above
+///   `y <= 52` rolling hills, soft shadow (~34%), dissolves softly when soaring high above `y > 320`.
 /// - Layer 1 (y = 212..246): Mid Towering Cumulus -> majestic 5-tier sculpted cumulus crowns &
-///   cool sky-blue clefted undersides, strong dramatic shadow (~74%).
+///   cool cerulean-indigo clefted undersides, strong dramatic shadow (~74%).
 /// - Layer 2 (y = 360..378): High Stratospheric Altocumulus -> delicate high deck sharpening as you climb,
 ///   subtle shadow (~24%).
 /// Parameters mirror `shaders/common.slang` 1:1 so 3D cloud geometry, layered ground shadows,
@@ -36,23 +36,23 @@ pub const CLOUD_LAYERS: [CloudLayerSpec; 3] = [
     CloudLayerSpec {
         index: 0,
         name: "Low Fair-Weather Cumulus",
-        altitude: 112.0,
-        tier_heights: [0.0, 2.8, 5.6, 8.6, 11.4, 14.0],
-        cell_size: 9.0,
-        grid_half: 36,
+        altitude: 94.0,
+        tier_heights: [0.0, 3.4, 7.0, 10.8, 14.5, 18.2],
+        cell_size: 10.5,
+        grid_half: 46,
         freq: 0.0135,
         seed_offset: [0.0, 0.0],
         drift: [1.45, 0.44],
-        threshold_lo: 0.54,
-        threshold_hi: 0.72,
+        threshold_lo: 0.48,
+        threshold_hi: 0.69,
     },
     CloudLayerSpec {
         index: 1,
         name: "Mid Towering Cumulus",
         altitude: 212.0,
         tier_heights: [0.0, 6.5, 13.5, 20.5, 27.5, 34.0],
-        cell_size: 15.0,
-        grid_half: 34,
+        cell_size: 16.0,
+        grid_half: 40,
         freq: 0.0080,
         seed_offset: [73.1, 117.4],
         drift: [2.25, 0.72],
@@ -528,9 +528,9 @@ mod tests {
             );
         }
 
-        // Verify altitude specs match Layer 0 (112..126), Layer 1 (212..246), Layer 2 (360..378)
-        assert_eq!(CLOUD_LAYERS[0].altitude, 112.0);
-        assert_eq!(CLOUD_LAYERS[0].altitude + CLOUD_LAYERS[0].tier_heights[5], 126.0);
+        // Verify altitude specs match Layer 0 (94..112.2), Layer 1 (212..246), Layer 2 (360..378)
+        assert_eq!(CLOUD_LAYERS[0].altitude, 94.0);
+        assert!((CLOUD_LAYERS[0].altitude + CLOUD_LAYERS[0].tier_heights[5] - 112.2).abs() < 1e-4);
         assert_eq!(CLOUD_LAYERS[1].altitude, 212.0);
         assert_eq!(CLOUD_LAYERS[1].altitude + CLOUD_LAYERS[1].tier_heights[5], 246.0);
         assert_eq!(CLOUD_LAYERS[2].altitude, 360.0);

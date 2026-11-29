@@ -48,16 +48,16 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float layerIdx = pc.offsetAndLayer.w;
     float camY = uFrame.cameraPos.y;
 
-    // Altitude-smart dissolve & distant horizon fade (solid alpha = 1.0 inside core body -> ZERO overdraw!)
+    // Altitude-smart dissolve & distant horizon fade (strictly finishes inside mesh radius even off-center!)
     float nearFade = smoothstep(2.0, 12.5, camDist);
     float horizDist = length(inp.worldPos.xz - uFrame.cameraPos.xz);
-    float maxFade = (layerIdx < 0.5) ? 310.0 : ((layerIdx < 1.5) ? 495.0 : 690.0);
-    float farFade = 1.0 - smoothstep(maxFade * 0.58, maxFade, horizDist);
+    float maxFade = (layerIdx < 0.5) ? 430.0 : ((layerIdx < 1.5) ? 550.0 : 620.0);
+    float farFade = 1.0 - smoothstep(maxFade * 0.60, maxFade, horizDist);
 
-    // Layer 0 (Low Fair-Weather Cumulus, y=112..126) dissolves gracefully when soaring way up (y > 265..335)
+    // Layer 0 (Low Fair-Weather Cumulus, y=94..112.2) dissolves gracefully when soaring way up (y > 265..335)
     float altFade = (layerIdx < 0.5) ? (1.0 - smoothstep(265.0, 335.0, camY)) : 1.0;
 
-    float finalAlpha = saturate(farFade * nearFade * altFade);
+    float finalAlpha = saturate(farFade * smoothstep(0.02, 0.28, farFade) * nearFade * altFade);
     if (finalAlpha < 0.015) {
         discard;
     }
@@ -111,35 +111,35 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         );
     }
 
-    // Crisp snowy-white sunlit cloud crowns with cool sky-blue clefted bellies (below 1.78 bloom threshold!):
+    // Sculpted snowy-white sunlit cloud crowns vs rich cerulean-indigo shadow bellies (below 1.78 bloom!):
     float3 crownTint = (layerIdx < 0.5)
-        ? float3(1.32, 1.34, 1.38)
-        : ((layerIdx < 1.5) ? float3(1.40, 1.40, 1.43) : float3(1.36, 1.38, 1.44));
-    float3 litColor = lerp(crownTint, sunColor * float3(1.50, 1.02, 0.68), twilight * 0.72)
-                    * (0.10 + 0.90 * daylight) * lerp(0.72, 1.0, upperShadow);
+        ? float3(1.48, 1.49, 1.52)
+        : ((layerIdx < 1.5) ? float3(1.54, 1.54, 1.56) : float3(1.46, 1.48, 1.54));
+    float3 litColor = lerp(crownTint, sunColor * float3(1.58, 1.00, 0.62), twilight * 0.76)
+                    * (0.10 + 0.90 * daylight) * lerp(0.70, 1.0, upperShadow);
 
     float3 skyAmb = evalPhysicalSkyHDR(float3(0.0, 0.52, 0.0), L);
     float3 baseShadeDay = lerp(
-        skyAmb * float3(0.66, 0.78, 0.96) + float3(0.22, 0.34, 0.50) * daylight,
-        float3(0.34, 0.26, 0.42),
-        twilight * daylight * 0.55
+        skyAmb * float3(0.54, 0.68, 0.98) + float3(0.14, 0.24, 0.44) * daylight,
+        float3(0.28, 0.22, 0.42),
+        twilight * daylight * 0.60
     );
-    float3 undersideCol = lerp(baseShadeDay * 0.90, litColor * 0.74, saturate(0.22 + fluff * 0.30 + silverLining * 0.22));
-    float3 nightShade = float3(0.022, 0.036, 0.078);
-    float3 shadeColor = lerp(nightShade, lerp(baseShadeDay, undersideCol, isUnderside * 0.68), daylight) * cleftAo;
+    float3 undersideCol = lerp(baseShadeDay * 0.86, litColor * 0.70, saturate(0.20 + fluff * 0.30 + silverLining * 0.24));
+    float3 nightShade = float3(0.018, 0.032, 0.072);
+    float3 shadeColor = lerp(nightShade, lerp(baseShadeDay, undersideCol, isUnderside * 0.70), daylight) * cleftAo;
 
-    float lightMix = smoothstep(0.06, 0.94, saturate((topMask * 0.60 + ndotl * 0.44) * powder * lerp(0.84, 1.0, cleftAo)));
+    float lightMix = smoothstep(0.08, 0.92, saturate((topMask * 0.58 + ndotl * 0.46) * powder * lerp(0.80, 1.0, cleftAo)));
     float3 col = lerp(shadeColor, litColor, lightMix);
-    col += sunColor * float3(0.74, 0.72, 0.66) * silverLining * (0.46 + 0.34 * (1.0 - vertSmooth * 0.45));
+    col += sunColor * float3(0.82, 0.80, 0.74) * silverLining * (0.50 + 0.34 * (1.0 - vertSmooth * 0.45));
 
-    // Ultra-smooth horizon aerial-haze mist blending into the physical sky dome!
-    float3 hazeCol = evalAerialHazeHDR(viewDir, L);
+    // Exact physical sky dome blending (prevents horizon haze tinting overhead zenith clouds!)
+    float3 hazeCol = evalPhysicalSkyHDR(viewDir, L);
     if (layerIdx > 1.5 && camY < 355.0) {
         float climbCrisp = smoothstep(40.0, 310.0, camY);
         float stratosphericPresence = lerp(0.68, 0.96, climbCrisp);
         col = lerp(hazeCol, col, stratosphericPresence);
     }
-    float horizonBlend = pow(smoothstep(0.0, 0.92, farFade), 0.84);
+    float horizonBlend = pow(smoothstep(0.0, 0.94, farFade), 0.78);
     col = lerp(hazeCol, col, horizonBlend);
 
     // Apply volumetric inside-cloud mist & underwater fog seamlessly!

@@ -159,10 +159,12 @@ float3 evalGodRaysHDR(
     float3 rayDir = ray / totalDist;
 
     float cosTheta = dot(rayDir, sunDir);
+    float sunDot = saturate(cosTheta);
     float g = 0.72;
     float g2 = g * g;
-    float phase = (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.055), 1.5));
-    phase = clamp(phase, 0.02, 2.25);
+    float hgPhase = (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.055), 1.5));
+    float forwardShaft = pow(sunDot, 4.0) * 0.90 + pow(sunDot, 16.0) * 0.55;
+    float phase = clamp(hgPhase * 0.65 + forwardShaft * 0.85, 0.02, 2.65);
 
     int steps = (shaderTier >= 1.5) ? 12 : 6;
     float stepLen = marchDist / float(steps);
@@ -193,7 +195,7 @@ float3 evalGodRaysHDR(
     float daylight = smoothstep(-0.08, 0.14, sunDir.y);
     float3 sunColor = evalNaturalSunColor(sunDir.y);
     float3 shaftTint = sunColor * float3(1.22, 1.14, 0.96);
-    return shaftTint * density * phase * strength * daylight * 0.30 * tierScale;
+    return shaftTint * density * phase * strength * daylight * 0.56 * tierScale;
 }
 
 [shader("fragment")]
@@ -227,7 +229,7 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float3 N = geomN;
     if (!isCutout && camDist < normalMaxDist) {
         float3 nTex = uNormalArray.Sample(arrayUv).xyz * 2.0 - 1.0;
-        float normalStrength = (1.0 - smoothstep(normalMaxDist * 0.45, normalMaxDist, camDist)) * 0.78;
+        float normalStrength = (1.0 - smoothstep(normalMaxDist * 0.45, normalMaxDist, camDist)) * 0.94;
         nTex.xy *= normalStrength;
         N = normalize(T * nTex.x + B * nTex.y + geomN * max(nTex.z, 0.2));
     }
@@ -313,11 +315,11 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         )
         : 1.0;
 
-    // Subtle crevice contact darkening on Voxel AO corners (extra crisp on Ultra shadows!)
-    float creviceMin = (shadowTier >= 3.5) ? 0.72 : 0.80;
+    // Deep dimensional crevice contact darkening on Voxel AO corners (extra crisp on Ultra shadows!)
+    float creviceMin = (shadowTier >= 3.5) ? 0.58 : 0.68;
     float creviceContact = lerp(creviceMin, 1.0, smoothstep(0.24, 0.82, inp.ao));
     float sunVis = geomShadow * cloudShadow;
-    float shadow = sunVis * lerp(0.90, 1.0, creviceContact) * sunSkyGate;
+    float shadow = sunVis * lerp(0.86, 1.0, creviceContact) * sunSkyGate;
 
     // Direct Cook-Torrance GGX PBR lighting + Wrap Diffuse for lush translucent foliage!
     float3 directLight;
@@ -345,32 +347,32 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         sssContrib = albedo * sunColor * (backlit * 1.15 + edgeTrans) * sssLit * (0.85 + 0.35 * sunIntensity * 0.35);
     }
 
-    // Luminous Cool Sky-Blue Hemisphere Ambient + Warm Sunlit Ground-Bounce GI
-    // Classic warm-sun vs cool-sky separation keeps outdoor shadows airy, real & crisp,
+    // Crisp warm-sun vs cool cerulean-sky hemisphere separation:
+    // keeps shaded stone joints, chapel overhangs & forest glades dimensional & velvet-rich,
     // while sealed deep caves (skyFactor == 0) stay genuinely pitch-dark!
     float hemi = N.y * 0.5 + 0.5;
-    float3 skyDomeDay = float3(0.34, 0.50, 0.72);
-    float3 skyDomeNight = float3(0.022, 0.036, 0.072);
-    float3 skyFill = lerp(skyDomeNight, skyDomeDay, daylight) * lerp(0.76, 1.0, cloudShadow) * skyFactor;
+    float3 skyDomeDay = float3(0.27, 0.43, 0.69);
+    float3 skyDomeNight = float3(0.020, 0.034, 0.070);
+    float3 skyFill = lerp(skyDomeNight, skyDomeDay, daylight) * lerp(0.74, 1.0, cloudShadow) * skyFactor;
 
     float3 groundBounce;
     if (shaderTier >= 0.5) {
         float meadowMix = saturate(0.35 + 0.65 * fbm2D(inp.worldPos.xz * 0.042));
-        float3 warmEarthBounce = float3(0.24, 0.21, 0.16);
-        float3 freshMeadowBounce = float3(0.18, 0.23, 0.15);
+        float3 warmEarthBounce = float3(0.20, 0.17, 0.12);
+        float3 freshMeadowBounce = float3(0.15, 0.21, 0.12);
         float antiSolar = saturate(dot(N, -L) * 0.25 + 0.75);
         float3 bounceDay = lerp(warmEarthBounce, freshMeadowBounce, meadowMix * 0.55)
                          * lerp(float3(1.0, 1.0, 1.0), sunColor, 0.55)
                          * lerp(0.65, 1.0, cloudShadow)
                          * antiSolar;
-        groundBounce = lerp(float3(0.012, 0.018, 0.034), bounceDay, daylight) * skyFactor;
+        groundBounce = lerp(float3(0.010, 0.016, 0.032), bounceDay, daylight) * skyFactor;
     } else {
-        groundBounce = lerp(float3(0.012, 0.018, 0.034), float3(0.21, 0.20, 0.16), daylight) * skyFactor;
+        groundBounce = lerp(float3(0.010, 0.016, 0.032), float3(0.18, 0.17, 0.13), daylight) * skyFactor;
     }
     float3 caveFloor = float3(0.0018, 0.0020, 0.0028);
 
-    float faceShade = isCutout ? 0.98 : ((abs(geomN.x) > 0.5) ? 0.91 : ((abs(geomN.z) > 0.5) ? 0.95 : ((geomN.y < -0.5) ? 0.82 : 1.0)));
-    float combinedAo = lerp(1.0, inp.ao, uFrame.params.y * 0.86) * lerp(0.66, 1.0, microAo) * lerp(0.88, 1.0, creviceContact);
+    float faceShade = isCutout ? 0.98 : ((abs(geomN.x) > 0.5) ? 0.90 : ((abs(geomN.z) > 0.5) ? 0.94 : ((geomN.y < -0.5) ? 0.80 : 1.0)));
+    float combinedAo = lerp(1.0, inp.ao, uFrame.params.y * 0.95) * lerp(0.48, 1.0, microAo) * lerp(0.84, 1.0, creviceContact);
 
     float3 ambient = (caveFloor + lerp(groundBounce, skyFill, hemi)) * faceShade * combinedAo;
 
@@ -455,11 +457,13 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         float fogStart = uFrame.skyZenith.w * 1.24;
         float fogEnd = uFrame.skyHorizon.w;
         float fogT = smoothstep(fogStart, fogEnd, camDist);
-        float heightMist = exp(-max(inp.worldPos.y - 16.0, 0.0) * 0.016);
+        // Subtle distant low-lying valley mist (camDist > 34m) separating hillside silhouettes cleanly!
+        float valleyDist = smoothstep(34.0, 150.0, camDist);
+        float lowValley = exp(-max(inp.worldPos.y - 17.0, 0.0) * 0.085);
         float forestMist = (shaderTier >= 0.5)
-            ? (1.0 - exp(-camDist * 0.0040)) * 0.26 * daylight * skyFactor * (0.55 + 0.45 * heightMist)
+            ? valleyDist * (0.12 + 0.28 * lowValley) * daylight * skyFactor
             : 0.0;
-        float totalFog = clamp(max(fogT * 0.94, forestMist), 0.0, 0.94) * airWeight;
+        float totalFog = clamp(max(fogT * 0.92, forestMist), 0.0, 0.92) * airWeight;
 
         float3 outdoorFog = (shaderTier >= 1.5) ? evalAerialHazeHDR(-V, L) : evalPhysicalSkyHDR(-V, L);
         float3 caveMist = float3(0.0016, 0.0020, 0.0032);

@@ -17,6 +17,7 @@ pub enum SoundId {
     MicroPlace(SoundMaterial),
     Footstep(SoundMaterial),
     Land(SoundMaterial),
+    BlockHit(SoundMaterial),
     Jump,
     WaterSplash,
     SwimStroke,
@@ -27,7 +28,7 @@ pub enum SoundId {
 }
 
 impl SoundId {
-    pub const COUNT: usize = SoundMaterial::COUNT * 6 + 7;
+    pub const COUNT: usize = SoundMaterial::COUNT * 7 + 7;
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -38,13 +39,14 @@ impl SoundId {
             Self::MicroPlace(m) => SoundMaterial::COUNT * 3 + m.index(),
             Self::Footstep(m) => SoundMaterial::COUNT * 4 + m.index(),
             Self::Land(m) => SoundMaterial::COUNT * 5 + m.index(),
-            Self::Jump => SoundMaterial::COUNT * 6,
-            Self::WaterSplash => SoundMaterial::COUNT * 6 + 1,
-            Self::SwimStroke => SoundMaterial::COUNT * 6 + 2,
-            Self::UiClick => SoundMaterial::COUNT * 6 + 3,
-            Self::HotbarTick => SoundMaterial::COUNT * 6 + 4,
-            Self::InventoryOpen => SoundMaterial::COUNT * 6 + 5,
-            Self::InventoryClose => SoundMaterial::COUNT * 6 + 6,
+            Self::BlockHit(m) => SoundMaterial::COUNT * 6 + m.index(),
+            Self::Jump => SoundMaterial::COUNT * 7,
+            Self::WaterSplash => SoundMaterial::COUNT * 7 + 1,
+            Self::SwimStroke => SoundMaterial::COUNT * 7 + 2,
+            Self::UiClick => SoundMaterial::COUNT * 7 + 3,
+            Self::HotbarTick => SoundMaterial::COUNT * 7 + 4,
+            Self::InventoryOpen => SoundMaterial::COUNT * 7 + 5,
+            Self::InventoryClose => SoundMaterial::COUNT * 7 + 6,
         }
     }
 
@@ -76,6 +78,9 @@ impl SoundId {
         }
         for m in SoundMaterial::ALL {
             list.push(Self::Land(m));
+        }
+        for m in SoundMaterial::ALL {
+            list.push(Self::BlockHit(m));
         }
         list.push(Self::Jump);
         list.push(Self::WaterSplash);
@@ -389,6 +394,7 @@ fn synthesize_clip(id: SoundId, sample_rate: u32, seed: u64) -> SoundClip {
         SoundId::MicroPlace(mat) => synth_place(mat, sample_rate, true, &mut rng),
         SoundId::Footstep(mat) => synth_footstep(mat, sample_rate, &mut rng),
         SoundId::Land(mat) => synth_land(mat, sample_rate, &mut rng),
+        SoundId::BlockHit(mat) => synth_block_hit(mat, sample_rate, &mut rng),
         SoundId::Jump => synth_jump(sample_rate, &mut rng),
         SoundId::WaterSplash => synth_water_splash(sample_rate, &mut rng),
         SoundId::SwimStroke => synth_swim_stroke(sample_rate, &mut rng),
@@ -927,91 +933,98 @@ fn synth_footstep(
     let p_var = rng.range(0.94, 1.07);
     match mat {
         SoundMaterial::Grass => {
-            let mut buf = new_buf(sample_rate, 0.115);
-            add_body_thump(&mut buf, sr, 0.0, 0.060, 94.0 * p_var, 44.0, 44.0, 0.56);
+            // 2-stage heel-cushion + soft toe-roll turf brush
+            let mut buf = new_buf(sample_rate, 0.13);
+            add_body_thump(&mut buf, sr, 0.0, 0.058, 96.0 * p_var, 44.0, 44.0, 0.62);
+            add_body_thump(&mut buf, sr, 0.024, 0.044, 82.0 * p_var, 40.0, 56.0, 0.30);
             add_swept_noise(
                 &mut buf,
                 sr,
-                0.003,
-                0.092,
-                1_250.0 * p_var,
-                1_950.0 * p_var,
+                0.004,
+                0.098,
+                1_220.0 * p_var,
+                1_980.0 * p_var,
                 0.90,
-                0.48,
+                0.50,
                 rng,
             );
-            (buf, 0.44, 0.05, 3_000.0)
+            (buf, 0.46, 0.05, 3_050.0)
         }
         SoundMaterial::Dirt => {
-            let mut buf = new_buf(sample_rate, 0.115);
-            add_body_thump(&mut buf, sr, 0.0, 0.062, 92.0 * p_var, 42.0, 42.0, 0.62);
+            // Heel plant + toe soil roll crunch
+            let mut buf = new_buf(sample_rate, 0.13);
+            add_body_thump(&mut buf, sr, 0.0, 0.062, 94.0 * p_var, 42.0, 42.0, 0.68);
+            add_body_thump(&mut buf, sr, 0.025, 0.042, 80.0 * p_var, 38.0, 58.0, 0.32);
             add_noise_texture(
                 &mut buf,
                 sr,
                 0.003,
-                0.078,
+                0.084,
                 FilterKind::BandPass,
                 620.0 * p_var,
                 0.95,
-                0.009,
-                32.0,
-                0.52,
+                0.008,
+                31.0,
+                0.54,
                 rng,
             );
             add_granular_scatter(
                 &mut buf,
                 sr,
-                4,
+                5,
                 0.010,
-                0.074,
-                400.0 * p_var,
-                1_300.0 * p_var,
+                0.082,
+                380.0 * p_var,
+                1_340.0 * p_var,
                 1.45,
                 0.018,
-                0.28,
+                0.30,
                 rng,
             );
-            (buf, 0.46, 0.05, 2_800.0)
+            (buf, 0.48, 0.05, 2_850.0)
         }
         SoundMaterial::Stone => {
-            // Subtle muted boot tap on quarry stone (zero metallic ping)
-            let mut buf = new_buf(sample_rate, 0.092);
-            add_body_thump(&mut buf, sr, 0.0, 0.046, 134.0 * p_var, 62.0, 60.0, 0.64);
+            // Crisp heel-toe boot tap on quarry stone (zero metallic ring)
+            let mut buf = new_buf(sample_rate, 0.105);
+            add_body_thump(&mut buf, sr, 0.0, 0.046, 138.0 * p_var, 62.0, 58.0, 0.68);
+            add_body_thump(&mut buf, sr, 0.022, 0.034, 118.0 * p_var, 56.0, 74.0, 0.34);
             add_noise_texture(
                 &mut buf,
                 sr,
                 0.001,
-                0.038,
+                0.040,
                 FilterKind::BandPass,
-                1_320.0 * p_var,
+                1_340.0 * p_var,
                 0.95,
-                0.003,
-                72.0,
-                0.52,
+                0.0025,
+                70.0,
+                0.54,
                 rng,
             );
-            (buf, 0.46, 0.08, 3_000.0)
+            add_granular_scatter(&mut buf, sr, 2, 0.018, 0.052, 900.0, 2_100.0, 1.5, 0.014, 0.22, rng);
+            (buf, 0.48, 0.08, 3_050.0)
         }
         SoundMaterial::Wood => {
-            // Warm, short, muted hollow plank step
-            let mut buf = new_buf(sample_rate, 0.102);
+            // Warm hollow oak plank heel-toe step
+            let mut buf = new_buf(sample_rate, 0.115);
             let f1 = rng.range(156.0, 186.0);
-            add_damped_cavity(&mut buf, sr, 0.0, 0.068, f1, 56.0, 0.66, 0.0);
-            add_damped_cavity(&mut buf, sr, 0.0, 0.048, f1 * 2.12, 82.0, 0.22, 0.4);
+            add_damped_cavity(&mut buf, sr, 0.0, 0.070, f1, 54.0, 0.70, 0.0);
+            add_damped_cavity(&mut buf, sr, 0.0, 0.048, f1 * 2.12, 80.0, 0.24, 0.4);
+            add_damped_cavity(&mut buf, sr, 0.024, 0.052, f1 * 0.94, 68.0, 0.34, 0.8);
             add_noise_texture(
                 &mut buf,
                 sr,
                 0.003,
-                0.042,
+                0.044,
                 FilterKind::BandPass,
                 920.0 * p_var,
                 1.05,
                 0.005,
-                62.0,
-                0.34,
+                60.0,
+                0.36,
                 rng,
             );
-            (buf, 0.46, 0.08, 2_750.0)
+            (buf, 0.48, 0.08, 2_800.0)
         }
         SoundMaterial::Foliage => {
             // Soft leafy woodland brush
@@ -1044,8 +1057,8 @@ fn synth_footstep(
         }
         SoundMaterial::CrystalAmber => {
             // Soft muted boot tap on iron/thick glass (zero bell!)
-            let mut buf = new_buf(sample_rate, 0.096);
-            add_body_thump(&mut buf, sr, 0.0, 0.048, 142.0 * p_var, 68.0, 58.0, 0.60);
+            let mut buf = new_buf(sample_rate, 0.102);
+            add_body_thump(&mut buf, sr, 0.0, 0.048, 144.0 * p_var, 68.0, 58.0, 0.64);
             add_damped_cavity(
                 &mut buf,
                 sr,
@@ -1060,12 +1073,12 @@ fn synth_footstep(
                 &mut buf,
                 sr,
                 0.001,
-                0.032,
+                0.034,
                 FilterKind::BandPass,
                 1_120.0 * p_var,
                 1.0,
                 0.003,
-                80.0,
+                78.0,
                 0.44,
                 rng,
             );
@@ -1102,6 +1115,157 @@ fn synth_footstep(
     }
 }
 
+/// Tactile progressive mining tap (`BlockHit`) tailored to each material — crisp, dry, and
+/// designed to climb naturally in pitch (`0.94 -> 1.10`) as mining progress nears `1.0`.
+fn synth_block_hit(
+    mat: SoundMaterial,
+    sample_rate: u32,
+    rng: &mut Rng,
+) -> (Vec<f32>, f32, f32, f32) {
+    let sr = sample_rate as f32;
+    let p_var = rng.range(0.95, 1.06);
+
+    match mat {
+        SoundMaterial::Stone => {
+            // Crisp chisel-on-stone clink + dry rocky grit scrape (warm & tactile, zero bell)
+            let mut buf = new_buf(sample_rate, 0.088);
+            add_body_thump(&mut buf, sr, 0.0, 0.048, 178.0 * p_var, 76.0, 62.0, 0.74);
+            add_damped_cavity(&mut buf, sr, 0.0, 0.038, rng.range(520.0, 620.0) * p_var, 115.0, 0.24, 0.0);
+            add_noise_texture(
+                &mut buf,
+                sr,
+                0.0,
+                0.026,
+                FilterKind::BandPass,
+                2_050.0 * p_var,
+                1.05,
+                0.0005,
+                110.0,
+                0.88,
+                rng,
+            );
+            add_granular_scatter(&mut buf, sr, 4, 0.005, 0.056, 950.0, 2_850.0, 1.6, 0.015, 0.38, rng);
+            (buf, 0.70, 0.08, 4_400.0)
+        }
+        SoundMaterial::Wood => {
+            // Resonant dry axe-on-oak thock + fibrous timber bite
+            let mut buf = new_buf(sample_rate, 0.090);
+            let f1 = rng.range(210.0, 244.0);
+            add_damped_cavity(&mut buf, sr, 0.0, 0.068, f1, 66.0, 0.78, 0.0);
+            add_damped_cavity(&mut buf, sr, 0.0, 0.046, f1 * 2.15, 92.0, 0.34, 0.5);
+            add_body_thump(&mut buf, sr, 0.0, 0.054, 152.0 * p_var, 82.0, 56.0, 0.56);
+            add_noise_texture(
+                &mut buf,
+                sr,
+                0.0,
+                0.028,
+                FilterKind::BandPass,
+                1_380.0 * p_var,
+                1.2,
+                0.0007,
+                105.0,
+                0.56,
+                rng,
+            );
+            (buf, 0.68, 0.08, 3_900.0)
+        }
+        SoundMaterial::Dirt => {
+            // Compact shovel/hand soil bite + dry loam crumbs
+            let mut buf = new_buf(sample_rate, 0.090);
+            add_body_thump(&mut buf, sr, 0.0, 0.058, 112.0 * p_var, 48.0, 48.0, 0.80);
+            add_noise_texture(
+                &mut buf,
+                sr,
+                0.001,
+                0.052,
+                FilterKind::BandPass,
+                640.0 * p_var,
+                0.95,
+                0.002,
+                46.0,
+                0.64,
+                rng,
+            );
+            add_granular_scatter(&mut buf, sr, 4, 0.005, 0.058, 340.0, 1_220.0, 1.5, 0.016, 0.36, rng);
+            (buf, 0.66, 0.06, 3_400.0)
+        }
+        SoundMaterial::Grass => {
+            // Crisp turf shovel slice + muted soil tap
+            let mut buf = new_buf(sample_rate, 0.090);
+            add_body_thump(&mut buf, sr, 0.0, 0.054, 118.0 * p_var, 52.0, 50.0, 0.72);
+            add_swept_noise(
+                &mut buf,
+                sr,
+                0.0,
+                0.068,
+                1_180.0 * p_var,
+                2_150.0 * p_var,
+                0.95,
+                0.62,
+                rng,
+            );
+            (buf, 0.64, 0.06, 4_100.0)
+        }
+        SoundMaterial::Foliage => {
+            // Crisp leafy cut + soft twig snip
+            let mut buf = new_buf(sample_rate, 0.080);
+            add_swept_noise(
+                &mut buf,
+                sr,
+                0.0,
+                0.068,
+                1_650.0 * p_var,
+                2_750.0 * p_var,
+                0.95,
+                0.64,
+                rng,
+            );
+            add_noise_texture(
+                &mut buf,
+                sr,
+                0.003,
+                0.018,
+                FilterKind::BandPass,
+                1_580.0 * p_var,
+                1.4,
+                0.0007,
+                150.0,
+                0.40,
+                rng,
+            );
+            (buf, 0.56, 0.05, 4_800.0)
+        }
+        SoundMaterial::CrystalAmber => {
+            // Damped glass-and-iron tap (short woody-glass cavity, zero jackpot ring!)
+            let mut buf = new_buf(sample_rate, 0.090);
+            add_body_thump(&mut buf, sr, 0.0, 0.052, 172.0 * p_var, 80.0, 56.0, 0.76);
+            let f = rng.range(405.0, 455.0) * p_var;
+            add_damped_cavity(&mut buf, sr, 0.0, 0.062, f, 74.0, 0.30, 0.0);
+            add_noise_texture(
+                &mut buf,
+                sr,
+                0.0,
+                0.026,
+                FilterKind::BandPass,
+                1_360.0 * p_var,
+                1.05,
+                0.0007,
+                96.0,
+                0.56,
+                rng,
+            );
+            (buf, 0.66, 0.08, 3_400.0)
+        }
+        SoundMaterial::Water => {
+            // Light liquid surface slap
+            let mut buf = new_buf(sample_rate, 0.098);
+            add_swept_noise(&mut buf, sr, 0.0, 0.082, 540.0 * p_var, 1_320.0 * p_var, 0.90, 0.66, rng);
+            add_soft_gurgle(&mut buf, sr, 0.010, 0.036, 260.0, 470.0, 0.22);
+            (buf, 0.58, 0.06, 3_200.0)
+        }
+    }
+}
+
 fn synth_land(
     mat: SoundMaterial,
     sample_rate: u32,
@@ -1109,15 +1273,16 @@ fn synth_land(
 ) -> (Vec<f32>, f32, f32, f32) {
     let sr = sample_rate as f32;
     let (mut base, _, wet, lpf) = synth_footstep(mat, sample_rate, rng);
-    let target_len = ((0.175 * sr) as usize).max(base.len());
+    let target_len = ((0.19 * sr) as usize).max(base.len());
     base.resize(target_len, 0.0);
-    // Grounded impact weight beneath the surface texture
-    add_body_thump(&mut base, sr, 0.0, 0.115, 108.0, 38.0, 28.0, 0.92);
+    // Grounded two-foot weight settle beneath the surface texture
+    add_body_thump(&mut base, sr, 0.0, 0.125, 114.0, 36.0, 26.0, 0.96);
+    add_body_thump(&mut base, sr, 0.022, 0.085, 86.0, 38.0, 36.0, 0.42);
     add_noise_texture(
-        &mut base, sr, 0.002, 0.080, FilterKind::LowPass, 560.0, BUTTERWORTH_Q, 0.003, 32.0, 0.48,
+        &mut base, sr, 0.002, 0.086, FilterKind::LowPass, 580.0, BUTTERWORTH_Q, 0.003, 30.0, 0.50,
         rng,
     );
-    (base, 0.78, wet + 0.03, lpf)
+    (base, 0.80, wet + 0.03, lpf)
 }
 
 fn synth_jump(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f32) {
@@ -1131,21 +1296,20 @@ fn synth_jump(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f32) {
 
 fn synth_water_splash(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f32) {
     let sr = sample_rate as f32;
-    let mut buf = new_buf(sample_rate, 0.40);
-    // Warm water plunge displacement
-    add_body_thump(&mut buf, sr, 0.0, 0.14, 132.0, 44.0, 22.0, 0.70);
-    // Lush organic foaming splash
-    add_swept_noise(&mut buf, sr, 0.0, 0.34, 480.0, 1_550.0, 0.75, 0.80, rng);
+    let mut buf = new_buf(sample_rate, 0.44);
+    // Deeper water plunge displacement + lively foaming spray
+    add_body_thump(&mut buf, sr, 0.0, 0.155, 136.0, 40.0, 20.0, 0.78);
+    add_swept_noise(&mut buf, sr, 0.0, 0.36, 460.0, 1_620.0, 0.74, 0.82, rng);
     add_noise_texture(
-        &mut buf, sr, 0.012, 0.28, FilterKind::BandPass, 1_850.0, 0.90, 0.018, 12.0, 0.44, rng,
+        &mut buf, sr, 0.014, 0.30, FilterKind::BandPass, 1_880.0, 0.90, 0.018, 11.5, 0.46, rng,
     );
     // Subtle warm low-mid submerged bubble rumble
-    for i in 0..5 {
-        let start = 0.020 + i as f32 * 0.045 + rng.range(0.0, 0.022);
-        let f0 = rng.range(210.0, 380.0);
-        add_soft_gurgle(&mut buf, sr, start, rng.range(0.036, 0.060), f0, f0 * 1.68, 0.20);
+    for i in 0..6 {
+        let start = 0.018 + i as f32 * 0.044 + rng.range(0.0, 0.022);
+        let f0 = rng.range(205.0, 385.0);
+        add_soft_gurgle(&mut buf, sr, start, rng.range(0.036, 0.062), f0, f0 * 1.68, 0.21);
     }
-    (buf, 0.80, 0.12, 3_600.0)
+    (buf, 0.82, 0.12, 3_650.0)
 }
 
 fn synth_swim_stroke(sample_rate: u32, rng: &mut Rng) -> (Vec<f32>, f32, f32, f32) {

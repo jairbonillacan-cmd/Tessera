@@ -1,6 +1,7 @@
 pub mod block;
 pub mod chunk;
 pub mod flora;
+pub mod fluid;
 pub mod mesher;
 pub mod micro;
 pub mod raycast;
@@ -13,6 +14,7 @@ pub use block::{
 };
 pub use chunk::{Chunk, ChunkStorage, CHUNK_SIZE, CHUNK_VOLUME};
 pub use flora::{FloraInstance, FloraKind, TreeSpecies, WoodlandPropMesh};
+pub use fluid::*;
 pub use mesher::{
     is_column_sunlit_from, BlockSampler, ChunkMesh, EmitterLight, VoxelVertex,
     FLAT_TERRAIN_SURFACE_Y, WORLD_MAX_SKY_CHUNK_Y,
