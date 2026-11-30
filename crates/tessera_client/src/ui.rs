@@ -108,6 +108,8 @@ pub enum UiAction {
     },
     ReturnToMainMenu,
     SettingsChanged,
+    DayCycleToggled,
+    SunManualChanged,
     SkinConfigChanged,
     SkinLiveRgbaChanged,
     ChatSubmitted(String),
@@ -1242,34 +1244,39 @@ fn draw_settings_modal(
                                 }
                                 SettingsTab::Atmosphere => {
                                     draw_settings_section_title(ui, "ILUMINACIÓN SOLAR Y CLIMA");
+                                    let mut cycle_toggled = false;
                                     draw_two_col_bool(
                                         ui,
                                         row_w,
                                         "Ciclo Día / Noche",
                                         &mut settings.day_cycle_enabled,
+                                        &mut cycle_toggled,
+                                    );
+                                    if cycle_toggled {
+                                        actions.push(UiAction::DayCycleToggled);
+                                        changed = true;
+                                    }
+                                    draw_two_col_slider(
+                                        ui,
+                                        row_w,
+                                        "Velocidad del Ciclo",
+                                        &mut settings.day_cycle_speed,
+                                        devand_core::day_cycle::DAY_CYCLE_SPEED_MIN
+                                            ..=devand_core::day_cycle::DAY_CYCLE_SPEED_MAX,
+                                        "×",
+                                        1,
                                         &mut changed,
                                     );
-                                    if settings.day_cycle_enabled {
-                                        draw_two_col_slider(
-                                            ui,
-                                            row_w,
-                                            "Velocidad del Ciclo",
-                                            &mut settings.day_cycle_speed,
-                                            0.2..=6.0,
-                                            "×",
-                                            1,
-                                            &mut changed,
-                                        );
-                                    }
+                                    let mut sun_manual_ch = false;
                                     draw_two_col_slider(
                                         ui,
                                         row_w,
                                         "Elevación Solar",
                                         &mut settings.sun_elevation,
-                                        -12.0..=82.0,
+                                        devand_core::day_cycle::CYCLE_MIN_ELEVATION_DEG..=82.0,
                                         "°",
                                         0,
-                                        &mut changed,
+                                        &mut sun_manual_ch,
                                     );
                                     draw_two_col_slider(
                                         ui,
@@ -1279,8 +1286,13 @@ fn draw_settings_modal(
                                         0.0..=360.0,
                                         "°",
                                         0,
-                                        &mut changed,
+                                        &mut sun_manual_ch,
                                     );
+                                    if sun_manual_ch {
+                                        settings.day_cycle_enabled = false;
+                                        actions.push(UiAction::SunManualChanged);
+                                        changed = true;
+                                    }
                                     let mut gr_ch = false;
                                     draw_two_col_slider(
                                         ui,
@@ -2828,6 +2840,26 @@ fn draw_voxium_debug_hud(
         ),
         ui_theme::HUESO_DIM,
     );
+    let day_state = sim.day_cycle_state();
+    let cycle_status = if settings.day_cycle_enabled {
+        format!("{:.1}x", settings.day_cycle_speed)
+    } else {
+        "paused".to_string()
+    };
+    paint_plain_hud_line(
+        &painter,
+        x,
+        &mut y,
+        &format!(
+            "time {} · {} · sun {:.1}° / {:.0}° · cycle {}",
+            day_state.clock_hh_mm,
+            day_state.phase.label(settings.language),
+            settings.sun_elevation,
+            settings.sun_azimuth,
+            cycle_status
+        ),
+        ui_theme::HUESO,
+    );
     if let Some(held) = sim.selected_stack() {
         paint_plain_hud_line(
             &painter,
@@ -3301,6 +3333,32 @@ mod tests {
         assert_eq!(
             f3_panels, plain_panels,
             "F3 debug HUD must emit zero background rectangles/panels (plain={plain_panels}, with_f3={f3_panels})"
+        );
+
+        // Verify F3 HUD prints world clock HH:MM and current phase label
+        fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+            fn walk(shape: &Shape, out: &mut Vec<String>) {
+                match shape {
+                    Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                    Shape::Vec(v) => {
+                        for c in v {
+                            walk(c, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in shapes {
+                walk(&cs.shape, out);
+            }
+        }
+        let mut texts = Vec::new();
+        collect_texts(&with_f3.shapes, &mut texts);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("time 07:30") && t.contains("Day")),
+            "F3 HUD must show HH:MM and phase label, got: {texts:?}"
         );
     }
 }

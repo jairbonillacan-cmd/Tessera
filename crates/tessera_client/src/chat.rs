@@ -1,5 +1,9 @@
 use crate::ui_theme;
 use devand_core::config::GameSettings;
+use devand_core::day_cycle::{
+    clamp_cycle_speed, eval_day_cycle, phase_from_sun, preset_to_phase, CYCLE_MIN_ELEVATION_DEG,
+    DAY_CYCLE_SPEED_MAX, DAY_CYCLE_SPEED_MIN,
+};
 use devand_physics::CameraMode;
 use devand_render::cloud_layer_at_pos;
 use devand_voxel::BlockId;
@@ -207,12 +211,14 @@ pub fn execute_chat_line(
                 ChatTone::System,
             );
             chat.push(
-                "/time <dawn|day|noon|sunset|dusk|night>   Set sky time",
+                "/time <dawn|morning|day|noon|sunset|dusk|night>   Set sky time",
                 ChatTone::System,
             );
             chat.push("/sun <elev> [azim]   Set exact sun angles", ChatTone::System);
             chat.push(
-                "/daycycle <on|off> [speed]   Toggle day/night cycle",
+                format!(
+                    "/daycycle <on|off> [{DAY_CYCLE_SPEED_MIN:.1}..{DAY_CYCLE_SPEED_MAX:.0}]   Toggle day/night cycle"
+                ),
                 ChatTone::System,
             );
             chat.push("/fly [on|off]   Toggle flight mode", ChatTone::System);
@@ -338,49 +344,61 @@ pub fn execute_chat_line(
         "/time" => {
             let Some(&preset) = args.first() else {
                 chat.push(
-                    "Usage: /time <dawn|morning|day|noon|sunset|dusk|night>",
+                    "Usage: /time <dawn|morning|day|noon|sunset|dusk|night|midnight>",
                     ChatTone::Warning,
                 );
                 return false;
             };
-            let matched = match preset.to_lowercase().as_str() {
-                "dawn" => Some((6.5, 224.0)),
-                "morning" | "golden" => Some((18.5, 232.0)),
-                "day" => Some((42.0, 210.0)),
-                "noon" => Some((72.0, 180.0)),
-                "sunset" => Some((5.0, 255.0)),
-                "dusk" | "twilight" => Some((-2.5, 240.0)),
-                "night" | "midnight" => Some((-14.0, 220.0)),
-                _ => None,
-            };
-            if let Some((elev, azim)) = matched {
-                settings.sun_elevation = elev;
-                settings.sun_azimuth = azim;
+            if let Some(phase) = preset_to_phase(preset) {
+                sim.set_world_time_phase(phase);
+                let sample = eval_day_cycle(phase);
+                settings.sun_elevation = sample.sun_elevation_deg;
+                settings.sun_azimuth = sample.sun_azimuth_deg;
                 settings.day_cycle_enabled = false;
                 settings_changed = true;
                 chat.push(
-                    format!("Time set to '{preset}' (sun {elev:.1}°, azim {azim:.0}°)"),
+                    format!(
+                        "Time set to '{preset}' ({} · {} · sun {:.1}°, azim {:.0}°)",
+                        sample.clock_hh_mm,
+                        sample.phase.label(settings.language),
+                        sample.sun_elevation_deg,
+                        sample.sun_azimuth_deg
+                    ),
                     ChatTone::Success,
                 );
             } else {
                 chat.push(
-                    "Unknown time preset. Try: dawn, morning, day, noon, sunset, dusk, night.",
+                    "Unknown time preset. Try: dawn, morning, day, noon, sunset, dusk, night, midnight.",
                     ChatTone::Error,
                 );
             }
         }
         "/sun" => {
-            if let Some(elev) = args.first().and_then(|s| s.parse::<f32>().ok()) {
-                settings.sun_elevation = elev.clamp(-25.0, 88.0);
-                if let Some(azim) = args.get(1).and_then(|s| s.parse::<f32>().ok()) {
-                    settings.sun_azimuth = azim.rem_euclid(360.0);
-                }
+            if let Some(elev) = args
+                .first()
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+            {
+                let clamped_elev = elev.clamp(CYCLE_MIN_ELEVATION_DEG, 88.0);
+                let custom_azim = args
+                    .get(1)
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .map(|a| a.rem_euclid(360.0));
+                let new_phase = phase_from_sun(clamped_elev, custom_azim, sim.world_time_phase());
+                sim.set_world_time_phase(new_phase);
+                let sample = eval_day_cycle(new_phase);
+                settings.sun_elevation = clamped_elev;
+                settings.sun_azimuth = custom_azim.unwrap_or(sample.sun_azimuth_deg);
                 settings.day_cycle_enabled = false;
                 settings_changed = true;
                 chat.push(
                     format!(
-                        "Sun set to elev {:.1}°, azim {:.1}°",
-                        settings.sun_elevation, settings.sun_azimuth
+                        "Sun set to elev {:.1}°, azim {:.1}° ({} · {})",
+                        settings.sun_elevation,
+                        settings.sun_azimuth,
+                        sample.clock_hh_mm,
+                        sample.phase.label(settings.language)
                     ),
                     ChatTone::Success,
                 );
@@ -394,32 +412,63 @@ pub fn execute_chat_line(
         "/daycycle" => {
             let Some(&mode) = args.first() else {
                 settings.day_cycle_enabled = !settings.day_cycle_enabled;
+                let state = sim.day_cycle_state();
                 chat.push(
                     format!(
-                        "Day/Night cycle: {}",
-                        if settings.day_cycle_enabled { "ON" } else { "OFF" }
+                        "Day/Night cycle: {} (speed {:.1}x · {} · {})",
+                        if settings.day_cycle_enabled { "ON" } else { "OFF" },
+                        settings.day_cycle_speed,
+                        state.clock_hh_mm,
+                        state.phase.label(settings.language)
                     ),
                     ChatTone::Success,
                 );
                 return true;
             };
             match mode.to_lowercase().as_str() {
-                "on" | "true" | "1" => settings.day_cycle_enabled = true,
-                "off" | "false" | "0" => settings.day_cycle_enabled = false,
-                _ => {
-                    chat.push("Usage: /daycycle <on|off> [speed]", ChatTone::Warning);
-                    return false;
+                "on" | "true" | "1" => {
+                    settings.day_cycle_enabled = true;
+                    if let Some(spd) = args.get(1).and_then(|s| s.parse::<f32>().ok()) {
+                        settings.day_cycle_speed = clamp_cycle_speed(spd);
+                    }
+                }
+                "off" | "false" | "0" => {
+                    settings.day_cycle_enabled = false;
+                    if let Some(spd) = args.get(1).and_then(|s| s.parse::<f32>().ok()) {
+                        settings.day_cycle_speed = clamp_cycle_speed(spd);
+                    }
+                }
+                "speed" => {
+                    let Some(spd) = args.get(1).and_then(|s| s.parse::<f32>().ok()) else {
+                        chat.push(
+                            format!("Usage: /daycycle speed <{DAY_CYCLE_SPEED_MIN:.1}..{DAY_CYCLE_SPEED_MAX:.0}>"),
+                            ChatTone::Warning,
+                        );
+                        return false;
+                    };
+                    settings.day_cycle_speed = clamp_cycle_speed(spd);
+                }
+                other => {
+                    if let Ok(spd) = other.parse::<f32>() {
+                        settings.day_cycle_speed = clamp_cycle_speed(spd);
+                    } else {
+                        chat.push(
+                            format!("Usage: /daycycle <on|off> [{DAY_CYCLE_SPEED_MIN:.1}..{DAY_CYCLE_SPEED_MAX:.0}]"),
+                            ChatTone::Warning,
+                        );
+                        return false;
+                    }
                 }
             }
-            if let Some(spd) = args.get(1).and_then(|s| s.parse::<f32>().ok()) {
-                settings.day_cycle_speed = spd.clamp(0.1, 8.0);
-            }
             settings_changed = true;
+            let state = sim.day_cycle_state();
             chat.push(
                 format!(
-                    "Day/Night cycle {} (speed {:.1}x)",
+                    "Day/Night cycle {} (speed {:.1}x · {} · {})",
                     if settings.day_cycle_enabled { "ON" } else { "OFF" },
-                    settings.day_cycle_speed
+                    settings.day_cycle_speed,
+                    state.clock_hh_mm,
+                    state.phase.label(settings.language)
                 ),
                 ChatTone::Success,
             );
@@ -1007,7 +1056,7 @@ mod tests {
         execute_chat_line("/tp 0 -9999 0", &mut chat, &mut sim, &mut settings, 0.0);
         assert!(sim.player().pos.y >= WORLD_MIN_Y as f32);
 
-        // Time preset & cloud shadow tuning
+        // Time preset, `/sun`, `/daycycle` synchronization & cloud shadow tuning
         assert!(execute_chat_line(
             "/time sunset",
             &mut chat,
@@ -1016,6 +1065,44 @@ mod tests {
             0.0
         ));
         assert!(settings.sun_elevation < 15.0);
+        assert!(!settings.day_cycle_enabled);
+        assert_eq!(
+            sim.day_cycle_state().phase,
+            devand_core::day_cycle::DayPhase::Sunset
+        );
+        // Resuming `/daycycle on 20` continues seamlessly from sunset without jumping
+        let sunset_elev = settings.sun_elevation;
+        let sunset_azim = settings.sun_azimuth;
+        assert!(execute_chat_line(
+            "/daycycle on 20",
+            &mut chat,
+            &mut sim,
+            &mut settings,
+            0.0
+        ));
+        assert!(settings.day_cycle_enabled);
+        assert!((settings.day_cycle_speed - 20.0).abs() < 1e-4);
+        let resumed = sim.advance_world_time(0.016, settings.day_cycle_speed);
+        assert!((resumed.sun_elevation_deg - sunset_elev).abs() < 0.25);
+        assert!(
+            devand_core::day_cycle::shortest_angle_delta_deg(resumed.sun_azimuth_deg, sunset_azim)
+                .abs()
+                < 0.5
+        );
+
+        // `/sun 28` syncs cycle phase to 28° and resuming does not jump
+        assert!(execute_chat_line(
+            "/sun 28",
+            &mut chat,
+            &mut sim,
+            &mut settings,
+            0.0
+        ));
+        assert!(!settings.day_cycle_enabled);
+        assert!((settings.sun_elevation - 28.0).abs() < 1e-3);
+        let from_sun = sim.day_cycle_state();
+        assert!((from_sun.sun_elevation_deg - 28.0).abs() < 1e-3);
+        assert!((from_sun.sun_azimuth_deg - settings.sun_azimuth).abs() < 1e-3);
         assert!(execute_chat_line(
             "/clouds 0.9",
             &mut chat,

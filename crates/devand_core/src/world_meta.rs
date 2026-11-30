@@ -1,3 +1,4 @@
+use crate::day_cycle::{normalize_phase, DEFAULT_WORLD_PHASE};
 use crate::ENGINE_VERSION;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -51,6 +52,10 @@ fn default_air() -> f32 {
     10.0
 }
 
+fn default_world_time_phase() -> f64 {
+    DEFAULT_WORLD_PHASE
+}
+
 pub const HOTBAR_SLOTS: usize = 9;
 pub const BACKPACK_SLOTS: usize = 27;
 
@@ -75,6 +80,8 @@ pub struct WorldMeta {
     pub backpack_slots: Vec<Option<(String, u32)>>,
     #[serde(default)]
     pub inventory_initialized: bool,
+    #[serde(default = "default_world_time_phase")]
+    pub world_time_phase: f64,
     pub created_unix: u64,
     pub last_played_unix: u64,
     pub player_pos: [f32; 3],
@@ -98,6 +105,7 @@ impl Default for WorldMeta {
             hotbar_slots: Vec::new(),
             backpack_slots: Vec::new(),
             inventory_initialized: false,
+            world_time_phase: default_world_time_phase(),
             created_unix: now,
             last_played_unix: now,
             player_pos: [0.5, 18.0, 10.5],
@@ -155,7 +163,8 @@ pub fn list_worlds(worlds_dir: &Path) -> Vec<WorldMeta> {
         }
         let meta_file = path.join("world.ron");
         if let Ok(raw) = std::fs::read_to_string(&meta_file) {
-            if let Ok(meta) = ron::from_str::<WorldMeta>(&raw) {
+            if let Ok(mut meta) = ron::from_str::<WorldMeta>(&raw) {
+                meta.world_time_phase = normalize_phase(meta.world_time_phase);
                 worlds.push(meta);
             }
         }
@@ -209,6 +218,7 @@ pub fn create_world_with_mode(
         hotbar_slots: Vec::new(),
         backpack_slots: Vec::new(),
         inventory_initialized: false,
+        world_time_phase: default_world_time_phase(),
         created_unix: now,
         last_played_unix: now,
         player_pos: [0.5, 18.0, 10.5],
@@ -245,6 +255,7 @@ pub fn reset_world_chunks(worlds_dir: &Path, id: &str) -> std::io::Result<()> {
             meta.hotbar_slots.clear();
             meta.backpack_slots.clear();
             meta.inventory_initialized = false;
+            meta.world_time_phase = default_world_time_phase();
             meta.last_played_unix = unix_now();
             save_world_meta(worlds_dir, &meta)?;
         }
@@ -292,8 +303,9 @@ mod tests {
         assert!((parsed.player_health - 20.0).abs() < 1e-6);
         assert!((parsed.player_air - 10.0).abs() < 1e-6);
         assert!(parsed.survival_counts.is_empty());
+        assert!((parsed.world_time_phase - DEFAULT_WORLD_PHASE).abs() < 1e-9);
 
-        // Story mode WorldMeta roundtrip preserves health, air, and survival_counts
+        // Story mode WorldMeta roundtrip preserves health, air, survival_counts, and world_time_phase
         let mut story = WorldMeta::default();
         story.id = "story-realm".to_string();
         story.name = "Story Realm".to_string();
@@ -301,6 +313,7 @@ mod tests {
         story.player_health = 14.5;
         story.player_air = 6.25;
         story.survival_counts = vec![("wood".to_string(), 12), ("stone".to_string(), 48)];
+        story.world_time_phase = 0.655;
 
         let raw = ron::to_string(&story).expect("WorldMeta should serialize");
         let rt: WorldMeta = ron::from_str(&raw).expect("WorldMeta should deserialize");
@@ -308,8 +321,9 @@ mod tests {
         assert!((rt.player_health - 14.5).abs() < 1e-6);
         assert!((rt.player_air - 6.25).abs() < 1e-6);
         assert_eq!(rt.survival_counts, story.survival_counts);
+        assert!((rt.world_time_phase - 0.655).abs() < 1e-9);
 
-        // create_world_with_mode persists Story mode to disk cleanly
+        // create_world_with_mode persists Story mode and initial 07:30 world_time_phase to disk cleanly
         let tmp_dir = std::env::temp_dir().join(format!(
             "tessera_world_meta_test_{}_{}",
             std::process::id(),
@@ -318,9 +332,11 @@ mod tests {
         let created = create_world_with_mode(&tmp_dir, "Survival Test", 77, GameMode::Story)
             .expect("create_world_with_mode should succeed");
         assert_eq!(created.game_mode, GameMode::Story);
+        assert!((created.world_time_phase - DEFAULT_WORLD_PHASE).abs() < 1e-9);
         let listed = list_worlds(&tmp_dir);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].game_mode, GameMode::Story);
+        assert!((listed[0].world_time_phase - DEFAULT_WORLD_PHASE).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

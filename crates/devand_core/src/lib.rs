@@ -1,4 +1,5 @@
 pub mod config;
+pub mod day_cycle;
 pub mod i18n;
 pub mod keybindings;
 pub mod launch;

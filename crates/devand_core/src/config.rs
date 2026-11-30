@@ -1,3 +1,6 @@
+use crate::day_cycle::{
+    clamp_cycle_speed, eval_sun_azimuth, eval_sun_elevation, DEFAULT_WORLD_PHASE,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -1420,9 +1423,9 @@ impl Default for GameSettings {
             mouse_sensitivity: 0.14,
             head_bob: true,
             show_debug_hud: false,
-            sun_elevation: 18.5, // Rich golden-hour sunlight, long woodland shadows & dramatic shafts
-            sun_azimuth: 232.0,  // Backlights the Hero Oak & White Birch grove from spawn for Image-2 god rays!
-            day_cycle_enabled: false,
+            sun_elevation: eval_sun_elevation(DEFAULT_WORLD_PHASE), // ~18.5° morning golden-hour sunlight (~07:30)
+            sun_azimuth: eval_sun_azimuth(DEFAULT_WORLD_PHASE),     // 232.0° backlighting Hero Oak & White Birch grove
+            day_cycle_enabled: true,
             day_cycle_speed: 1.0,
             god_rays_strength: 0.85,
             cloud_shadow_strength: 0.68,
@@ -1521,6 +1524,15 @@ impl GameSettings {
         settings.master_volume = settings.master_volume.clamp(0.0, 1.5);
         settings.music_volume = settings.music_volume.clamp(0.0, 1.5);
         settings.sfx_volume = settings.sfx_volume.clamp(0.0, 1.5);
+        settings.day_cycle_speed = clamp_cycle_speed(settings.day_cycle_speed);
+        if !settings.sun_elevation.is_finite() {
+            settings.sun_elevation = eval_sun_elevation(DEFAULT_WORLD_PHASE);
+        }
+        settings.sun_azimuth = if settings.sun_azimuth.is_finite() {
+            settings.sun_azimuth.rem_euclid(360.0)
+        } else {
+            eval_sun_azimuth(DEFAULT_WORLD_PHASE)
+        };
         settings
     }
 
@@ -1562,6 +1574,10 @@ mod tests {
         assert!(parsed.bloom_enabled);
         assert_eq!(parsed.player_skin, PlayerSkinConfig::default());
         assert_eq!(parsed.preferred_game_mode, crate::world_meta::GameMode::Freeplay);
+        assert!(parsed.day_cycle_enabled);
+        assert!((parsed.day_cycle_speed - 1.0).abs() < 1e-6);
+        assert!((parsed.sun_elevation - 18.5).abs() < 0.15);
+        assert!((parsed.sun_azimuth - 232.0).abs() < 0.15);
     }
 
     #[test]

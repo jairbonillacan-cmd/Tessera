@@ -17,6 +17,7 @@ use brand::{load_tessera_window_icon, BrandTextures};
 use chat::{execute_chat_line, ChatState};
 use devand_audio::{AudioEngine, SoundMaterial};
 use devand_core::config::{FpsLimit, GameSettings, SkinPreset};
+use devand_core::day_cycle::{phase_from_sun, shortest_angle_delta_deg};
 use devand_core::launch::LaunchOptions;
 use devand_core::paths::AppPaths;
 use devand_core::time::{FixedTimestep, FrameMetrics};
@@ -53,6 +54,36 @@ const LMB_MINE_SWING_SECS: f32 = 0.22;
 const FREEPLAY_BREAK_REPEAT_SECS: f32 = 0.16;
 const PICKUP_ZIP_SECS: f32 = 0.14;
 const TRACKPAD_SCROLL_STEP_PX: f32 = 24.0;
+
+/// Advances the world day/night clock strictly during active gameplay (`is_playing == true`),
+/// freezing 100% in pause and menus while smoothly decaying any residual manual `/sun` offset.
+#[allow(clippy::too_many_arguments)]
+fn step_active_day_cycle(
+    is_playing: bool,
+    day_cycle_enabled: bool,
+    is_auto_capture: bool,
+    clamped_dt: f32,
+    sim: &mut TesseraSim,
+    settings: &mut GameSettings,
+    sun_elev_residual_deg: &mut f32,
+    sun_azim_residual_deg: &mut f32,
+) {
+    if !is_playing || !day_cycle_enabled || is_auto_capture {
+        return;
+    }
+    let state = sim.advance_world_time(clamped_dt as f64, settings.day_cycle_speed);
+    let decay = (-clamped_dt * 1.5).exp();
+    *sun_elev_residual_deg *= decay;
+    *sun_azim_residual_deg *= decay;
+    if sun_elev_residual_deg.abs() < 0.01 {
+        *sun_elev_residual_deg = 0.0;
+    }
+    if sun_azim_residual_deg.abs() < 0.01 {
+        *sun_azim_residual_deg = 0.0;
+    }
+    settings.sun_elevation = (state.sun_elevation_deg + *sun_elev_residual_deg).clamp(-88.0, 88.0);
+    settings.sun_azimuth = (state.sun_azimuth_deg + *sun_azim_residual_deg).rem_euclid(360.0);
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ActivePickupAnim {
@@ -413,6 +444,11 @@ fn main() -> anyhow::Result<()> {
         .is_some_and(|n| n.eq_ignore_ascii_case("buoyant-wood"));
 
     let mut sim = TesseraSim::new(paths.worlds_dir.clone(), world_meta, settings.render_distance);
+    if launch.sun_elev_override.is_none() {
+        let init_day = sim.day_cycle_state();
+        settings.sun_elevation = init_day.sun_elevation_deg;
+        settings.sun_azimuth = init_day.sun_azimuth_deg;
+    }
     if let Some(ref demo_name) = cli_fluid_demo {
         if let Some((pos, yaw_deg, pitch_deg)) = sim.setup_fluid_demo(demo_name) {
             if launch.spawn_override.is_none() {
@@ -646,6 +682,7 @@ fn main() -> anyhow::Result<()> {
     let egui_ctx = egui::Context::default();
     ui_theme::install_tessera_theme(&egui_ctx);
 
+    let was_day_cycle_enabled = settings.day_cycle_enabled;
     let mut app = TesseraApp {
         paths,
         settings,
@@ -691,7 +728,9 @@ fn main() -> anyhow::Result<()> {
         mining_preview: cli_mining_preview,
         mining_preview_swung: false,
         rendered_frames: 0,
-        day_cycle_angle: 0.45,
+        sun_elev_residual_deg: 0.0,
+        sun_azim_residual_deg: 0.0,
+        was_day_cycle_enabled,
         water_ambience_timer: 1.0,
         cached_water_ambience: (0.0, 0.0, 0.0),
         init_error: None,
@@ -755,7 +794,9 @@ struct TesseraApp {
     mining_preview: Option<f32>,
     mining_preview_swung: bool,
     rendered_frames: u32,
-    day_cycle_angle: f32,
+    sun_elev_residual_deg: f32,
+    sun_azim_residual_deg: f32,
+    was_day_cycle_enabled: bool,
     water_ambience_timer: f32,
     cached_water_ambience: (f32, f32, f32),
     init_error: Option<String>,
@@ -803,6 +844,22 @@ impl TesseraApp {
     #[inline]
     fn selected_block(&self) -> BlockId {
         self.sim.selected_held_block()
+    }
+
+    fn sync_sun_from_world_clock(&mut self) {
+        let state = self.sim.day_cycle_state();
+        self.settings.sun_elevation = state.sun_elevation_deg;
+        self.settings.sun_azimuth = state.sun_azimuth_deg;
+        self.sun_elev_residual_deg = 0.0;
+        self.sun_azim_residual_deg = 0.0;
+    }
+
+    fn capture_sun_resume_residuals(&mut self) {
+        let state = self.sim.day_cycle_state();
+        let elev_d = self.settings.sun_elevation - state.sun_elevation_deg;
+        let azim_d = shortest_angle_delta_deg(self.settings.sun_azimuth, state.sun_azimuth_deg);
+        self.sun_elev_residual_deg = if elev_d.abs() > 0.05 { elev_d } else { 0.0 };
+        self.sun_azim_residual_deg = if azim_d.abs() > 0.05 { azim_d } else { 0.0 };
     }
 
     fn sync_audio_volumes(&self) {
@@ -1188,6 +1245,7 @@ impl TesseraApp {
                         r.clear_chunks();
                     }
                     self.sim.reset_current_world();
+                    self.sync_sun_from_world_clock();
                     self.sync_inventory_survival();
                     let _ = self.sim.drain_sound_events();
                     let _ = self.sim.drain_break_chips();
@@ -1216,6 +1274,7 @@ impl TesseraApp {
                     self.settings.preferred_game_mode = meta.game_mode;
                     let _ = self.settings.save(&self.paths.settings_file);
                     self.sim.switch_world(meta);
+                    self.sync_sun_from_world_clock();
                     self.sync_inventory_survival();
                     self.ui_state.new_world_game_mode = self.sim.game_mode();
                     let _ = self.sim.drain_sound_events();
@@ -1241,6 +1300,7 @@ impl TesseraApp {
                             self.settings.preferred_game_mode = game_mode;
                             let _ = self.settings.save(&self.paths.settings_file);
                             self.sim.switch_world(meta);
+                            self.sync_sun_from_world_clock();
                             self.sync_inventory_survival();
                             self.ui_state.new_world_game_mode = self.sim.game_mode();
                             let _ = self.sim.drain_sound_events();
@@ -1278,6 +1338,29 @@ impl TesseraApp {
                     self.sync_renderer_quality();
                     let _ = self.settings.save(&self.paths.settings_file);
                 }
+                UiAction::DayCycleToggled => {
+                    if self.settings.day_cycle_enabled && !self.was_day_cycle_enabled {
+                        self.capture_sun_resume_residuals();
+                    } else if !self.settings.day_cycle_enabled {
+                        self.sun_elev_residual_deg = 0.0;
+                        self.sun_azim_residual_deg = 0.0;
+                    }
+                    self.was_day_cycle_enabled = self.settings.day_cycle_enabled;
+                    let _ = self.settings.save(&self.paths.settings_file);
+                }
+                UiAction::SunManualChanged => {
+                    let new_phase = phase_from_sun(
+                        self.settings.sun_elevation,
+                        Some(self.settings.sun_azimuth),
+                        self.sim.world_time_phase(),
+                    );
+                    self.sim.set_world_time_phase(new_phase);
+                    self.settings.day_cycle_enabled = false;
+                    self.was_day_cycle_enabled = false;
+                    self.sun_elev_residual_deg = 0.0;
+                    self.sun_azim_residual_deg = 0.0;
+                    let _ = self.settings.save(&self.paths.settings_file);
+                }
                 UiAction::SkinLiveRgbaChanged => {
                     if let Some(r) = &mut self.renderer {
                         r.update_player_skin_rgba(64, 64, &self.skin_studio.canvas_rgba);
@@ -1290,6 +1373,7 @@ impl TesseraApp {
                     let _ = self.settings.save(&self.paths.settings_file);
                 }
                 UiAction::ChatSubmitted(line) => {
+                    let was_enabled = self.was_day_cycle_enabled;
                     let changed = execute_chat_line(
                         &line,
                         &mut self.chat,
@@ -1297,6 +1381,13 @@ impl TesseraApp {
                         &mut self.settings,
                         self.world_elapsed,
                     );
+                    if self.settings.day_cycle_enabled && !was_enabled {
+                        self.capture_sun_resume_residuals();
+                    } else if !self.settings.day_cycle_enabled {
+                        self.sun_elev_residual_deg = 0.0;
+                        self.sun_azim_residual_deg = 0.0;
+                    }
+                    self.was_day_cycle_enabled = self.settings.day_cycle_enabled;
                     if let Some(is_freeplay) = self.chat.pending_gamemode_freeplay.take() {
                         let mode = if is_freeplay {
                             GameMode::Freeplay
@@ -1389,14 +1480,16 @@ impl TesseraApp {
             self.equip_dip = (self.equip_dip - clamped_dt * 6.5).max(0.0);
             self.chat.tick(clamped_dt);
 
-            if self.settings.day_cycle_enabled && self.auto_capture_path.is_none() {
-                self.day_cycle_angle = (self.day_cycle_angle
-                    + clamped_dt * 0.055 * self.settings.day_cycle_speed.clamp(0.1, 8.0))
-                    % std::f32::consts::TAU;
-                self.settings.sun_elevation = self.day_cycle_angle.sin() * 58.0 + 14.0;
-                self.settings.sun_azimuth =
-                    (142.0 + self.day_cycle_angle.to_degrees() * 0.5).rem_euclid(360.0);
-            }
+            step_active_day_cycle(
+                is_playing,
+                self.settings.day_cycle_enabled,
+                self.auto_capture_path.is_some(),
+                clamped_dt,
+                &mut self.sim,
+                &mut self.settings,
+                &mut self.sun_elev_residual_deg,
+                &mut self.sun_azim_residual_deg,
+            );
 
             let allow_input =
                 !self.chat.open && !self.inventory.open && self.auto_capture_path.is_none();
@@ -2822,5 +2915,61 @@ mod tests {
         assert_eq!(consume_line_scroll(&mut accum, -0.50), 0);
         assert!((accum + 0.50).abs() < 1e-4);
         assert_eq!(consume_line_scroll(&mut accum, -0.50), -1);
+    }
+
+    #[test]
+    fn day_cycle_ticks_only_during_active_gameplay_and_freezes_when_paused() {
+        let root = std::env::temp_dir().join(format!(
+            "tessera_client_day_cycle_pause_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut sim = TesseraSim::new(
+            root.clone(),
+            devand_core::world_meta::WorldMeta::default(),
+            2,
+        );
+        let mut settings = GameSettings::default();
+        let mut elev_res = 0.0_f32;
+        let mut azim_res = 0.0_f32;
+
+        let initial_phase = sim.world_time_phase();
+        let initial_elev = settings.sun_elevation;
+        let initial_azim = settings.sun_azimuth;
+
+        // Paused / Main Menu (`is_playing = false`): 300 frames must leave clock frozen bit-for-bit
+        for _ in 0..300 {
+            step_active_day_cycle(
+                false,
+                true,
+                false,
+                0.05,
+                &mut sim,
+                &mut settings,
+                &mut elev_res,
+                &mut azim_res,
+            );
+        }
+        assert_eq!(sim.world_time_phase().to_bits(), initial_phase.to_bits());
+        assert_eq!(settings.sun_elevation.to_bits(), initial_elev.to_bits());
+        assert_eq!(settings.sun_azimuth.to_bits(), initial_azim.to_bits());
+
+        // Active gameplay (`is_playing = true`): 150 seconds at 1.0x advances exactly +0.10 phase
+        for _ in 0..1500 {
+            step_active_day_cycle(
+                true,
+                true,
+                false,
+                0.1,
+                &mut sim,
+                &mut settings,
+                &mut elev_res,
+                &mut azim_res,
+            );
+        }
+        assert!((sim.world_time_phase() - (initial_phase + 0.10)).abs() < 1e-6);
+        assert!(settings.sun_elevation > initial_elev);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

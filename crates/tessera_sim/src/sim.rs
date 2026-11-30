@@ -3,6 +3,9 @@ use crate::flat_world::{
     stamp_playground_structures, FLAT_SURFACE_Y, WORLD_MAX_CHUNK_Y, WORLD_MAX_Y,
     WORLD_MIN_CHUNK_Y, WORLD_MIN_Y,
 };
+use devand_core::day_cycle::{
+    advance_phase, eval_day_cycle, normalize_phase, DayCycleState, DEFAULT_WORLD_PHASE,
+};
 use devand_core::world_meta::{save_world_meta, unix_now, world_dir, GameMode, WorldMeta};
 use devand_physics::{
     aabb::{collect_world_colliders, sweep_axis, Aabb},
@@ -291,7 +294,8 @@ pub struct TesseraSim {
 }
 
 impl TesseraSim {
-    pub fn new(worlds_root: PathBuf, meta: WorldMeta, render_distance: u32) -> Self {
+    pub fn new(worlds_root: PathBuf, mut meta: WorldMeta, render_distance: u32) -> Self {
+        meta.world_time_phase = normalize_phase(meta.world_time_phase);
         let mut ecs = hecs::World::new();
         let spawn = Vec3::from_array(meta.player_pos);
         let controller = PlayerController::new(spawn, meta.player_yaw, meta.player_pitch);
@@ -354,6 +358,28 @@ impl TesseraSim {
     #[inline]
     pub fn game_mode(&self) -> GameMode {
         self.world_meta.game_mode
+    }
+
+    #[inline]
+    pub fn world_time_phase(&self) -> f64 {
+        normalize_phase(self.world_meta.world_time_phase)
+    }
+
+    #[inline]
+    pub fn set_world_time_phase(&mut self, phase: f64) {
+        self.world_meta.world_time_phase = normalize_phase(phase);
+    }
+
+    #[inline]
+    pub fn advance_world_time(&mut self, dt_secs: f64, speed: f32) -> DayCycleState {
+        let next = advance_phase(self.world_meta.world_time_phase, dt_secs, speed);
+        self.world_meta.world_time_phase = next;
+        eval_day_cycle(next)
+    }
+
+    #[inline]
+    pub fn day_cycle_state(&self) -> DayCycleState {
+        eval_day_cycle(self.world_meta.world_time_phase)
     }
 
     /// Switches between `GameMode::Story` (survival) and `GameMode::Freeplay` (creative).
@@ -713,8 +739,9 @@ impl TesseraSim {
         std::mem::take(&mut self.falling_leaf_events)
     }
 
-    pub fn switch_world(&mut self, meta: WorldMeta) {
+    pub fn switch_world(&mut self, mut meta: WorldMeta) {
         let _ = self.save_world();
+        meta.world_time_phase = normalize_phase(meta.world_time_phase);
         self.voxel_world.clear();
         let spawn = Vec3::from_array(meta.player_pos);
         let yaw = meta.player_yaw;
@@ -789,6 +816,7 @@ impl TesseraSim {
         self.world_meta.hotbar_slots.clear();
         self.world_meta.backpack_slots.clear();
         self.world_meta.inventory_initialized = false;
+        self.world_meta.world_time_phase = DEFAULT_WORLD_PHASE;
         {
             let mut p = self.player_mut();
             *p = PlayerController::new(spawn, yaw, pitch);
@@ -4292,5 +4320,40 @@ mod tests {
         assert_eq!(tinfo.dominant_part, TreePart::Trunk);
 
         let _ = std::fs::remove_dir_all(sim.worlds_dir());
+    }
+
+    #[test]
+    fn world_time_phase_persists_across_save_and_reload_and_resets_cleanly() {
+        let root = std::env::temp_dir().join(format!("tessera_world_time_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut meta = WorldMeta::default();
+        meta.id = "clock-realm".to_string();
+        let mut sim = TesseraSim::new(root.clone(), meta, 2);
+
+        // Fresh world starts around 07:30 (~18.5°)
+        let init = sim.day_cycle_state();
+        assert_eq!(init.clock_hh_mm, "07:30");
+        assert!((init.sun_elevation_deg - 18.5).abs() < 0.15);
+
+        // Advance 375 s at 1.0x (= 0.25 of 1500 s -> Noon/afternoon) and persist
+        sim.advance_world_time(375.0, 1.0);
+        let saved_phase = sim.world_time_phase();
+        assert!((saved_phase - (DEFAULT_WORLD_PHASE + 0.25)).abs() < 1e-9);
+        sim.save_world().expect("save_world should succeed");
+
+        // Reloading from disk restores the exact persisted world_time_phase
+        let listed = devand_core::world_meta::list_worlds(&root);
+        let reloaded_meta = listed
+            .into_iter()
+            .find(|w| w.id == "clock-realm")
+            .expect("saved world should appear");
+        let mut reloaded = TesseraSim::new(root.clone(), reloaded_meta, 2);
+        assert!((reloaded.world_time_phase() - saved_phase).abs() < 1e-9);
+
+        // Resetting world returns clock to initial 07:30 morning golden hour
+        reloaded.reset_current_world();
+        assert!((reloaded.world_time_phase() - DEFAULT_WORLD_PHASE).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
