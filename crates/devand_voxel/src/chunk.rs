@@ -228,10 +228,10 @@ impl Chunk {
         }
     }
 
-    /// Sets the cellular fluid mass (`0..=FLUID_MAX_MASS`) at `(x, y, z)`, keeping `BlockId::WATER`
-    /// and `BlockId::AIR` synchronized automatically and releasing `self.fluid` when empty.
+    /// Sets the cellular water state (`0`, `1..=7` flowing, `WATER_SOURCE = 8`, or falling)
+    /// at `(x, y, z)`, keeping `BlockId::WATER` and `BlockId::AIR` synchronized automatically.
     pub fn set_fluid_mass(&mut self, x: usize, y: usize, z: usize, mass: u8) -> bool {
-        let clamped = mass.min(crate::fluid::FLUID_MAX_MASS);
+        let clamped = crate::fluid::normalize_water_state(mass);
         let idx = ChunkStorage::index(x, y, z);
         let old_mass = self.fluid_mass(x, y, z);
         let cur_block = self.storage.get(x, y, z);

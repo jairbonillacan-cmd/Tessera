@@ -29,6 +29,7 @@ pub struct ChatMessage {
 
 pub const KNOWN_COMMANDS: &[&str] = &[
     "/help",
+    "/give",
     "/gamemode",
     "/tp",
     "/time",
@@ -224,7 +225,11 @@ pub fn execute_chat_line(
                 ChatTone::System,
             );
             chat.push(
-                "/setblock <x> <y> <z> <block>   Place/remove block",
+                "/setblock <x> <y> <z> <id|tessera:name>   Place/remove block",
+                ChatTone::System,
+            );
+            chat.push(
+                "/give <id|tessera:name> [count]   Add items into inventory slots",
                 ChatTone::System,
             );
             chat.push(
@@ -547,10 +552,50 @@ pub fn execute_chat_line(
                 ChatTone::Success,
             );
         }
+        "/give" => {
+            if args.is_empty() || args.len() > 2 {
+                chat.push(
+                    "Uso: /give <id|tessera:nombre|nombre> [cantidad]",
+                    ChatTone::Warning,
+                );
+                return false;
+            }
+            let Some(item) = BlockId::parse_id_or_name(args[0]) else {
+                chat.push(
+                    format!("Artículo desconocido '{}'. Usa número (#24) o ID (tessera:stick).", args[0]),
+                    ChatTone::Error,
+                );
+                return false;
+            };
+            if item.is_air() {
+                chat.push("No se puede otorgar aire (#0 · tessera:air).", ChatTone::Error);
+                return false;
+            }
+            let count = if let Some(raw_c) = args.get(1) {
+                match raw_c.parse::<u32>() {
+                    Ok(c) if (1..=640).contains(&c) => c,
+                    _ => {
+                        chat.push("Cantidad inválida (1..=640).", ChatTone::Warning);
+                        return false;
+                    }
+                }
+            } else {
+                1
+            };
+            let _ = sim.give_item(item, count);
+            chat.push(
+                format!(
+                    "Entregado {count}x {} ({})",
+                    item.def().display_name,
+                    item.format_id_badge()
+                ),
+                ChatTone::Success,
+            );
+        }
         "/setblock" => {
             if args.len() != 4 {
                 chat.push(
-                    "Usage: /setblock <x> <y> <z> <grass|dirt|stone|mossy|wood|lantern|branch|water|path|air>",
+                    "Uso: /setblock <x> <y> <z> <id|tessera:nombre|air>",
                     ChatTone::Warning,
                 );
                 return false;
@@ -566,47 +611,49 @@ pub fn execute_chat_line(
             };
             let iy = (y.floor() as i32).clamp(WORLD_MIN_Y + 1, WORLD_MAX_Y);
             let pos = IVec3::new(x.floor() as i32, iy, z.floor() as i32);
-            let key = args[3].to_lowercase();
-            let block = match key.as_str() {
-                "mossy" => Some(BlockId::MOSSY_STONE),
-                "lantern" => Some(BlockId::AMBER_LANTERN),
-                "branch" => Some(BlockId::BRANCH_CLUSTER),
-                "path" => Some(BlockId::FOREST_PATH),
-                "pillar" => Some(BlockId::CARVED_PILLAR),
-                "post" => Some(BlockId::LANTERN_POST),
-                "beam" => Some(BlockId::TIMBER_BEAM),
-                "slab" => Some(BlockId::STONE_SLAB),
-                "plinth" => Some(BlockId::MOSSY_PLINTH),
-                other => BlockId::from_key(other),
+            let Some(b) = BlockId::parse_id_or_name(args[3]) else {
+                chat.push(
+                    format!("Bloque desconocido '{}'.", args[3]),
+                    ChatTone::Error,
+                );
+                return false;
             };
-            if let Some(b) = block {
-                if b.is_micro_voxel() {
-                    sim.voxel_world
-                        .set_micro_voxel(pos, IVec3::ZERO, b, true);
-                } else if let Some(kind) = devand_voxel::FloraKind::from_block_id(b) {
-                    let base = Vec3::new(pos.x as f32 + 0.5, pos.y as f32, pos.z as f32 + 0.5);
-                    let seed = (pos.x as u64).wrapping_mul(73856093)
-                        ^ (pos.z as u64).wrapping_mul(83492791);
-                    let inst = sim.prop_mesh.add_flora_exact(base, kind, seed);
-                    sim.voxel_world
-                        .insert_flora_entry(inst.id, inst.aabb_min, inst.aabb_max, b);
-                    sim.props_dirty = true;
-                } else {
-                    sim.voxel_world.set_block(pos, b, true);
-                }
+            if b.is_item_only() {
                 chat.push(
                     format!(
-                        "Placed {} at ({}, {}, {})",
+                        "{} ({}) no es colocable en el mundo.",
                         b.def().display_name,
-                        pos.x,
-                        pos.y,
-                        pos.z
+                        b.format_id_badge()
                     ),
-                    ChatTone::Success,
+                    ChatTone::Warning,
                 );
-            } else {
-                chat.push("Unknown block name.", ChatTone::Error);
+                return false;
             }
+            if b.is_micro_voxel() {
+                sim.voxel_world
+                    .set_micro_voxel(pos, IVec3::ZERO, b, true);
+            } else if let Some(kind) = devand_voxel::FloraKind::from_block_id(b) {
+                let base = Vec3::new(pos.x as f32 + 0.5, pos.y as f32, pos.z as f32 + 0.5);
+                let seed = (pos.x as u64).wrapping_mul(73856093)
+                    ^ (pos.z as u64).wrapping_mul(83492791);
+                let inst = sim.prop_mesh.add_flora_exact(base, kind, seed);
+                sim.voxel_world
+                    .insert_flora_entry(inst.id, inst.aabb_min, inst.aabb_max, b);
+                sim.props_dirty = true;
+            } else {
+                sim.voxel_world.set_block(pos, b, true);
+            }
+            chat.push(
+                format!(
+                    "Placed {} ({}) at ({}, {}, {})",
+                    b.def().display_name,
+                    b.format_id_badge(),
+                    pos.x,
+                    pos.y,
+                    pos.z
+                ),
+                ChatTone::Success,
+            );
         }
         _ => {
             chat.push(
@@ -1005,6 +1052,14 @@ mod tests {
             0.0
         ));
         assert!(!settings.audio_muted);
+
+        // `/give` accepts both numeric IDs (#24 / 24) and string IDs (tessera:stone / palo)
+        execute_chat_line("/gamemode story", &mut chat, &mut sim, &mut settings, 0.0);
+        sim.clear_all_inventory_slots();
+        execute_chat_line("/give 24 5", &mut chat, &mut sim, &mut settings, 0.0);
+        execute_chat_line("/give tessera:stone 12", &mut chat, &mut sim, &mut settings, 0.0);
+        assert_eq!(sim.block_count(BlockId::STICK), 5);
+        assert_eq!(sim.block_count(BlockId::STONE), 12);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -31,10 +31,36 @@ pub struct PropRegionMesh {
     pub indices: Vec<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TreePart {
+    Trunk,
+    Branch,
+    Foliage,
+}
+
+impl TreePart {
+    #[inline]
+    const fn priority(self) -> u8 {
+        match self {
+            Self::Foliage => 0,
+            Self::Branch => 1,
+            Self::Trunk => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeVoxel {
     pub tile: u8,
     pub is_foliage: bool,
+    pub part: TreePart,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrokenTreeInfo {
+    pub dominant_part: TreePart,
+    pub leaf_tile: u8,
+    pub shaken_leaves: Vec<(Vec3, u8)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,9 +301,10 @@ fn compute_micro_ao_local(
     out
 }
 
-/// Emits billboard vertices & 0-based indices for a single `FloraInstance`.
+/// Emits billboard vertices & 0-based indices for a single `FloraInstance` with propagated skylight `0..=15` (L1).
 fn emit_flora_instance_geometry(
     inst: &FloraInstance,
+    sky_light: u8,
     vertices: &mut Vec<VoxelVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -303,7 +330,7 @@ fn emit_flora_instance_geometry(
 
         let base_idx = vertices.len() as u32;
         let verts = [
-            VoxelVertex::with_flags(
+            VoxelVertex::with_all(
                 p0.to_array(),
                 [0.0, 1.0],
                 2,
@@ -313,8 +340,9 @@ fn emit_flora_instance_geometry(
                 false,
                 true,
                 true,
+                sky_light,
             ),
-            VoxelVertex::with_flags(
+            VoxelVertex::with_all(
                 p1.to_array(),
                 [1.0, 1.0],
                 2,
@@ -324,8 +352,9 @@ fn emit_flora_instance_geometry(
                 false,
                 true,
                 true,
+                sky_light,
             ),
-            VoxelVertex::with_flags(
+            VoxelVertex::with_all(
                 p2.to_array(),
                 [1.0, 0.0],
                 2,
@@ -335,8 +364,9 @@ fn emit_flora_instance_geometry(
                 false,
                 true,
                 true,
+                sky_light,
             ),
-            VoxelVertex::with_flags(
+            VoxelVertex::with_all(
                 p3.to_array(),
                 [0.0, 0.0],
                 2,
@@ -346,6 +376,7 @@ fn emit_flora_instance_geometry(
                 false,
                 true,
                 true,
+                sky_light,
             ),
         ];
         vertices.extend_from_slice(&verts);
@@ -393,19 +424,72 @@ impl WoodlandPropMesh {
         }
     }
 
-    /// Breaks all tree micro-voxels inside `block_cell` in O(1 bucket) without re-meshing untouched trees!
-    /// Re-meshes ONLY the affected 8x8x8m bucket (plus any adjacent bucket touching a broken border face)
-    /// and updates `opaque_vertices`, `opaque_indices`, and `colliders` incrementally (< 1 ms!).
+    /// Breaks all tree micro-voxels inside `block_cell` in O(1 bucket) without re-meshing untouched trees.
     pub fn break_tree_cell(&mut self, block_cell: IVec3) -> bool {
-        let Some(coords) = self.tree_cell_index.remove(&block_cell) else {
-            return false;
-        };
+        self.break_tree_cell_detailed(block_cell).is_some()
+    }
+
+    /// Breaks all tree micro-voxels inside `block_cell` and classifies whether the broken cell
+    /// was predominantly `Trunk`, `Branch`, or `Foliage`, collecting nearby disturbed canopy leaf
+    /// anchors (`shaken_leaves`) so breaking branches or chopping trunks sheds fluttering leaves!
+    pub fn break_tree_cell_detailed(&mut self, block_cell: IVec3) -> Option<BrokenTreeInfo> {
+        let coords = self.tree_cell_index.remove(&block_cell)?;
         if coords.is_empty() {
-            return false;
+            return None;
         }
+
+        let mut trunk_n = 0usize;
+        let mut branch_n = 0usize;
+        let mut foliage_n = 0usize;
+        let mut local_leaf_tile: Option<u8> = None;
+        let mut shaken_leaves: Vec<(Vec3, u8)> = Vec::with_capacity(14);
+
         for g in coords {
-            self.tree_voxels.remove(&g);
+            if let Some(tv) = self.tree_voxels.remove(&g) {
+                match tv.part {
+                    TreePart::Trunk => trunk_n += 1,
+                    TreePart::Branch => branch_n += 1,
+                    TreePart::Foliage => {
+                        foliage_n += 1;
+                        local_leaf_tile.get_or_insert(tv.tile);
+                        if shaken_leaves.len() < 8 {
+                            let wp = (g.as_vec3() + 0.5) * TREE_VOXEL_SIZE;
+                            shaken_leaves.push((wp, tv.tile));
+                        }
+                    }
+                }
+            }
         }
+
+        // O(1) probe 1..=2 cells above struck branch/trunk for disturbed canopy leaves (< 0.05 ms!)
+        'scan: for dy in 1..=2 {
+            let c = block_cell + IVec3::new(0, dy, 0);
+            if let Some(c_coords) = self.tree_cell_index.get(&c) {
+                for &g in c_coords.iter().step_by(8) {
+                    if let Some(tv) = self.tree_voxels.get(&g) {
+                        if tv.part == TreePart::Foliage {
+                            local_leaf_tile.get_or_insert(tv.tile);
+                            let wp = (g.as_vec3() + Vec3::new(0.5, 0.1, 0.5)) * TREE_VOXEL_SIZE;
+                            shaken_leaves.push((wp, tv.tile));
+                            if shaken_leaves.len() >= 8 {
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let dominant_part = if trunk_n > 0 && trunk_n >= branch_n {
+            TreePart::Trunk
+        } else if branch_n > 0 {
+            TreePart::Branch
+        } else if foliage_n > 0 {
+            TreePart::Foliage
+        } else {
+            TreePart::Branch
+        };
+        let leaf_tile = local_leaf_tile.unwrap_or(tiles::LEAF_EMERALD);
 
         // O(1) swap-remove of this 1m cell's bark collider if present
         if let Some(slot) = self.collider_cell_to_slot.remove(&block_cell) {
@@ -428,7 +512,11 @@ impl WoodlandPropMesh {
             self.opaque_indices.clear();
             self.tree_buckets.clear();
             self.dead_opaque_indices = 0;
-            return true;
+            return Some(BrokenTreeInfo {
+                dominant_part,
+                leaf_tile,
+                shaken_leaves,
+            });
         }
 
         // Collect only the affected bucket + any neighbor bucket touching a border face/corner
@@ -484,7 +572,55 @@ impl WoodlandPropMesh {
             self.repack_opaque_from_buckets();
         }
 
-        true
+        Some(BrokenTreeInfo {
+            dominant_part,
+            leaf_tile,
+            shaken_leaves,
+        })
+    }
+
+    /// Deterministically picks one exposed underside canopy leaf within `radius_blocks` of `center`
+    /// for gentle ambient falling leaf drift without scanning the whole forest.
+    pub fn sample_canopy_leaf(
+        &self,
+        seed: u32,
+        center: Vec3,
+        radius_blocks: i32,
+    ) -> Option<(Vec3, u8)> {
+        if self.tree_cell_index.is_empty() {
+            return None;
+        }
+        let base_c = center.floor().as_ivec3();
+        let r = radius_blocks.clamp(4, 24);
+        let mut h = seed.wrapping_mul(0x9E37_79B9);
+        for attempt in 0..24u32 {
+            h ^= h.wrapping_add(attempt.wrapping_mul(73_856_093)) << 13;
+            h ^= h >> 17;
+            h = h.wrapping_mul(0xBF58_476D);
+            let dx = ((h as i32).rem_euclid(2 * r + 1)) - r;
+            let dz = (((h >> 10) as i32).rem_euclid(2 * r + 1)) - r;
+            let dy = 2 + (((h >> 20) as i32).rem_euclid(14));
+            let cell = base_c + IVec3::new(dx, dy, dz);
+            let Some(coords) = self.tree_cell_index.get(&cell) else {
+                continue;
+            };
+            if coords.is_empty() {
+                continue;
+            }
+            let start = (h as usize) % coords.len();
+            for step in 0..coords.len().min(6) {
+                let g = coords[(start + step) % coords.len()];
+                if let Some(tv) = self.tree_voxels.get(&g) {
+                    if tv.part == TreePart::Foliage
+                        && !self.tree_voxels.contains_key(&(g - IVec3::Y))
+                    {
+                        let pos = (g.as_vec3() + Vec3::new(0.5, 0.12, 0.5)) * TREE_VOXEL_SIZE;
+                        return Some((pos, tv.tile));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Exports the per-1m-cell sub-voxel AABB map for `VoxelWorld` raycasting (exact 0.25m precision!).
@@ -675,6 +811,11 @@ impl WoodlandPropMesh {
     /// Rebuilds the 100% neighbor-culled, zero-Z-fighting, micro-AO mesh into per-bucket caches,
     /// packs `opaque_vertices`/`opaque_indices`, builds `colliders`, and packs ground flora buckets.
     pub fn rebuild_tree_geometry(&mut self) {
+        self.rebuild_tree_geometry_with_sky(&|_| 15);
+    }
+
+    /// Rebuilds tree & ground flora geometry using a real-world skylight sampler `sky_fn(block_cell) -> 0..=15` (L1).
+    pub fn rebuild_tree_geometry_with_sky(&mut self, sky_fn: &dyn Fn(IVec3) -> u8) {
         // Remove any disconnected floating 1-2 voxel leaf specks before indexing/meshing
         self.prune_orphan_foliage();
 
@@ -684,7 +825,7 @@ impl WoodlandPropMesh {
         self.collider_cell_to_slot.clear();
         self.collider_slot_to_cell.clear();
 
-        // 1. Build 1m-cell spatial index, 8x8x8m bucket membership, and solid bark colliders
+        // 1. Build 1m-cell spatial index, 4x4x4m bucket membership, and solid bark colliders
         let mut bark_cell_bounds: HashMap<IVec3, (Vec3, Vec3)> = HashMap::new();
         for (&g, &tv) in &self.tree_voxels {
             let cell = tree_grid_to_block_cell(g);
@@ -716,7 +857,7 @@ impl WoodlandPropMesh {
         // 2. Mesh each spatial bucket independently into its cached slice
         let bucket_keys: Vec<IVec3> = self.tree_buckets.keys().copied().collect();
         for key in bucket_keys {
-            let (verts, idxs) = self.build_tree_bucket_mesh(key);
+            let (verts, idxs) = self.build_tree_bucket_mesh_with_sky(key, sky_fn);
             if let Some(bucket) = self.tree_buckets.get_mut(&key) {
                 bucket.vertices = verts;
                 bucket.indices = idxs;
@@ -726,8 +867,96 @@ impl WoodlandPropMesh {
         // 3. Stitch cached bucket slices tightly into flat `opaque_vertices`/`opaque_indices`
         self.repack_opaque_from_buckets();
 
-        // 4. Pack ground flora buckets tightly for O(1 bucket) flora breaking
-        self.rebuild_flora_geometry();
+        // 4. Pack ground flora buckets tightly with real skylight
+        self.rebuild_flora_geometry_with_sky(sky_fn);
+    }
+
+    /// Refreshes skylight on ALL existing tree & ground flora buckets without rebuilding spatial indices.
+    pub fn refresh_all_sky(&mut self, sky_fn: &dyn Fn(IVec3) -> u8) {
+        let keys: Vec<IVec3> = self.tree_buckets.keys().copied().collect();
+        for key in keys {
+            let (verts, idxs) = self.build_tree_bucket_mesh_with_sky(key, sky_fn);
+            if let Some(bucket) = self.tree_buckets.get_mut(&key) {
+                bucket.vertices = verts;
+                bucket.indices = idxs;
+            }
+        }
+        self.repack_opaque_from_buckets();
+        self.rebuild_flora_geometry_with_sky(sky_fn);
+    }
+
+    /// Incrementally re-meshes ONLY tree & flora buckets near `center_block` when nearby overhead blocks
+    /// are placed or broken (L1). Returns `true` if any prop bucket changed.
+    pub fn refresh_sky_around(
+        &mut self,
+        center_block: IVec3,
+        horiz_radius: i32,
+        sky_fn: &dyn Fn(IVec3) -> u8,
+    ) -> bool {
+        let mut touched = false;
+        let tree_keys: Vec<IVec3> = self
+            .tree_buckets
+            .keys()
+            .copied()
+            .filter(|bkey| {
+                let bx0 = bkey.x * TREE_BUCKET_SIZE;
+                let bz0 = bkey.z * TREE_BUCKET_SIZE;
+                let by0 = bkey.y * TREE_BUCKET_SIZE;
+                bx0 <= center_block.x + horiz_radius
+                    && bx0 + TREE_BUCKET_SIZE - 1 >= center_block.x - horiz_radius
+                    && bz0 <= center_block.z + horiz_radius
+                    && bz0 + TREE_BUCKET_SIZE - 1 >= center_block.z - horiz_radius
+                    && by0 <= center_block.y + 4
+            })
+            .collect();
+        if !tree_keys.is_empty() {
+            touched = true;
+            for key in tree_keys {
+                self.remesh_and_patch_tree_bucket_with_sky(key, sky_fn);
+            }
+        }
+
+        let flora_keys: Vec<(i32, i32)> = self
+            .flora_buckets
+            .keys()
+            .copied()
+            .filter(|&(fkx, fkz)| {
+                let fx0 = fkx * FLORA_BUCKET_SIZE;
+                let fz0 = fkz * FLORA_BUCKET_SIZE;
+                fx0 <= center_block.x + horiz_radius
+                    && fx0 + FLORA_BUCKET_SIZE - 1 >= center_block.x - horiz_radius
+                    && fz0 <= center_block.z + horiz_radius
+                    && fz0 + FLORA_BUCKET_SIZE - 1 >= center_block.z - horiz_radius
+            })
+            .collect();
+        if !flora_keys.is_empty() {
+            touched = true;
+            for bkey in flora_keys {
+                if let Some(bucket) = self.flora_buckets.get_mut(&bkey) {
+                    bucket.vertices.clear();
+                    bucket.indices.clear();
+                    for &pid in &bucket.plant_ids {
+                        if let Some(inst) = self.flora_instances.get(&pid) {
+                            let sky = sky_fn(inst.block_cell);
+                            emit_flora_instance_geometry(
+                                inst,
+                                sky,
+                                &mut bucket.vertices,
+                                &mut bucket.indices,
+                            );
+                        }
+                    }
+                }
+                if self.flora_buckets_packed {
+                    self.patch_flora_bucket(bkey);
+                }
+            }
+            if !self.flora_buckets_packed {
+                self.rebuild_flora_geometry_with_sky(sky_fn);
+            }
+        }
+
+        touched
     }
 
     /// Rebuilds the flat `opaque_vertices` / `opaque_indices` quickly from cached per-bucket slices
@@ -759,10 +988,18 @@ impl WoodlandPropMesh {
         }
     }
 
+    fn remesh_and_patch_tree_bucket(&mut self, bucket_key: IVec3) {
+        self.remesh_and_patch_tree_bucket_with_sky(bucket_key, &|_| 15);
+    }
+
     /// Re-meshes ONLY `bucket_key` into its cached slice and patches `opaque_vertices`/`opaque_indices`
     /// in-place (or appends on rare growth) without touching any other bucket in the world!
-    fn remesh_and_patch_tree_bucket(&mut self, bucket_key: IVec3) {
-        let (new_verts, new_idxs) = self.build_tree_bucket_mesh(bucket_key);
+    fn remesh_and_patch_tree_bucket_with_sky(
+        &mut self,
+        bucket_key: IVec3,
+        sky_fn: &dyn Fn(IVec3) -> u8,
+    ) {
+        let (new_verts, new_idxs) = self.build_tree_bucket_mesh_with_sky(bucket_key, sky_fn);
         let Some(bucket) = self.tree_buckets.get_mut(&bucket_key) else {
             return;
         };
@@ -816,9 +1053,12 @@ impl WoodlandPropMesh {
     }
 
     /// Emits neighbor-culled 0.25m tree mesh geometry ONLY for the cells belonging to `bucket_key`,
-    /// using an L1-cache-resident 18x18x18 padded occupancy grid so face culling & 4-corner micro-AO
-    /// perform zero HashMap lookups inside the hot voxel loop!
-    fn build_tree_bucket_mesh(&self, bucket_key: IVec3) -> (Vec<VoxelVertex>, Vec<u32>) {
+    /// using an L1-cache-resident 18x18x18 padded occupancy grid and a cached 6x6x6 1m-cell skylight grid (L1).
+    fn build_tree_bucket_mesh_with_sky(
+        &self,
+        bucket_key: IVec3,
+        sky_fn: &dyn Fn(IVec3) -> u8,
+    ) -> (Vec<VoxelVertex>, Vec<u32>) {
         let Some(bucket) = self.tree_buckets.get(&bucket_key) else {
             return (Vec::new(), Vec::new());
         };
@@ -835,6 +1075,24 @@ impl WoodlandPropMesh {
         let mut occ = [0u8; OCC_VOL];
         let g_origin = bucket_key * TREE_BUCKET_VOXELS;
         let c_base = bucket_key * TREE_BUCKET_SIZE;
+
+        // Cached 6x6x6 skylight lookup around `c_base - 1 ..= c_base + 4` (array-indexed in hot loop!)
+        const SKY_DIM: usize = (TREE_BUCKET_SIZE as usize) + 2;
+        let mut sky_cache = [u8::MAX; SKY_DIM * SKY_DIM * SKY_DIM];
+        #[inline]
+        fn sky_slot(c_base: IVec3, cell: IVec3) -> Option<usize> {
+            let sx = cell.x - (c_base.x - 1);
+            let sy = cell.y - (c_base.y - 1);
+            let sz = cell.z - (c_base.z - 1);
+            if (0..SKY_DIM as i32).contains(&sx)
+                && (0..SKY_DIM as i32).contains(&sy)
+                && (0..SKY_DIM as i32).contains(&sz)
+            {
+                Some((sx as usize) + SKY_DIM * ((sz as usize) + SKY_DIM * (sy as usize)))
+            } else {
+                None
+            }
+        }
 
         // Populate padded 18x18x18 local occupancy from this 4x4x4m bucket + its 1-cell border shell
         for cy in (c_base.y - 1)..=(c_base.y + TREE_BUCKET_SIZE) {
@@ -973,6 +1231,20 @@ impl WoodlandPropMesh {
                     };
 
                     let ao = compute_micro_ao_local(&occ, nx as isize, ny as isize, nz as isize, face_idx);
+                    let sky_cell = tree_grid_to_block_cell(g + n);
+                    let face_sky = match sky_slot(c_base, sky_cell) {
+                        Some(s_idx) => {
+                            let cached = sky_cache[s_idx];
+                            if cached != u8::MAX {
+                                cached
+                            } else {
+                                let v = sky_fn(sky_cell).min(15);
+                                sky_cache[s_idx] = v;
+                                v
+                            }
+                        }
+                        None => sky_fn(sky_cell).min(15),
+                    };
                     let base_idx = verts.len() as u32;
                     for i in 0..4 {
                         verts.push(VoxelVertex::with_all(
@@ -985,7 +1257,7 @@ impl WoodlandPropMesh {
                             false,
                             tv.is_foliage,
                             false,
-                            15,
+                            face_sky,
                         ));
                     }
 
@@ -1041,17 +1313,16 @@ impl WoodlandPropMesh {
         }
     }
 
-    /// Inserts a micro-voxel; bark ALWAYS takes priority over leaves so twigs/trunks never break!
+    /// Inserts a micro-voxel respecting hierarchy: Trunk > Branch > Foliage so sturdy limbs
+    /// never vanish beneath foliage passes or get overwritten by thinner twigs!
     #[inline]
     fn set_tree_voxel(&mut self, g: IVec3, tv: TreeVoxel) {
         if g.y < 16 * TREE_CELL_DIV {
             return;
         }
-        if tv.is_foliage {
-            if let Some(existing) = self.tree_voxels.get(&g) {
-                if !existing.is_foliage {
-                    return;
-                }
+        if let Some(existing) = self.tree_voxels.get(&g) {
+            if tv.part.priority() < existing.part.priority() {
+                return;
             }
         }
         self.tree_voxels.insert(g, tv);
@@ -1067,15 +1338,21 @@ impl WoodlandPropMesh {
     ) {
         let len = a.distance(b);
         let steps = ((len / (TREE_VOXEL_SIZE * 0.45)).ceil() as usize).max(2);
-        let tv = TreeVoxel {
-            tile,
-            is_foliage: false,
-        };
 
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
             let p = a.lerp(b, t);
             let r = radius_a + (radius_b - radius_a) * t;
+            let part = if r >= 0.245 {
+                TreePart::Trunk
+            } else {
+                TreePart::Branch
+            };
+            let tv = TreeVoxel {
+                tile,
+                is_foliage: false,
+                part,
+            };
             if r <= TREE_VOXEL_SIZE * 0.55 {
                 self.set_tree_voxel(world_to_tree_grid(p), tv);
             } else {
@@ -1175,6 +1452,7 @@ impl WoodlandPropMesh {
                         TreeVoxel {
                             tile,
                             is_foliage: true,
+                            part: TreePart::Foliage,
                         },
                     );
 
@@ -1191,6 +1469,7 @@ impl WoodlandPropMesh {
                                 TreeVoxel {
                                     tile: shadow_tile,
                                     is_foliage: true,
+                                    part: TreePart::Foliage,
                                 },
                             );
                         }
@@ -1378,10 +1657,12 @@ impl WoodlandPropMesh {
         let tv_bark = TreeVoxel {
             tile: bark,
             is_foliage: false,
+            part: TreePart::Trunk,
         };
         let tv_root_foot = TreeVoxel {
             tile: tiles::BRANCH_BARK,
             is_foliage: false,
+            part: TreePart::Branch,
         };
 
         let h_steps = (height / TREE_VOXEL_SIZE).round() as i32;
@@ -1595,14 +1876,17 @@ impl WoodlandPropMesh {
         let tv_trunk = TreeVoxel {
             tile: tiles::WOOD_SIDE,
             is_foliage: false,
+            part: TreePart::Trunk,
         };
         let tv_needle = TreeVoxel {
             tile: tiles::PINE_NEEDLES,
             is_foliage: true,
+            part: TreePart::Foliage,
         };
         let tv_needle_tip = TreeVoxel {
             tile: tiles::LEAF_EMERALD,
             is_foliage: true,
+            part: TreePart::Foliage,
         };
 
         // 4-5 sturdy conifer root buttresses flaring smoothly from lower trunk into the ground
@@ -1959,7 +2243,7 @@ impl WoodlandPropMesh {
         let bkey = block_cell_to_flora_bucket(block_cell);
         let bucket = self.flora_buckets.entry(bkey).or_default();
         bucket.plant_ids.push(id);
-        emit_flora_instance_geometry(&inst, &mut bucket.vertices, &mut bucket.indices);
+        emit_flora_instance_geometry(&inst, 15, &mut bucket.vertices, &mut bucket.indices);
 
         if self.flora_buckets_packed {
             // Live incremental update of just this ONE flora bucket!
@@ -1967,7 +2251,7 @@ impl WoodlandPropMesh {
         } else {
             // World-gen fast path: append directly so cutout buffers are immediately usable
             let idx_off = self.cutout_indices.len();
-            emit_flora_instance_geometry(&inst, &mut self.cutout_vertices, &mut self.cutout_indices);
+            emit_flora_instance_geometry(&inst, 15, &mut self.cutout_vertices, &mut self.cutout_indices);
             let idx_len = self.cutout_indices.len() - idx_off;
             self.flora_plant_idx_slice.insert(id, (idx_off, idx_len));
         }
@@ -1977,6 +2261,26 @@ impl WoodlandPropMesh {
 
     /// Packs all ground flora column buckets tightly into `cutout_vertices`/`cutout_indices`.
     pub fn rebuild_flora_geometry(&mut self) {
+        self.rebuild_flora_geometry_with_sky(&|_| 15);
+    }
+
+    /// Re-emits and packs all ground flora column buckets with real propagated skylight (L1).
+    pub fn rebuild_flora_geometry_with_sky(&mut self, sky_fn: &dyn Fn(IVec3) -> u8) {
+        for bucket in self.flora_buckets.values_mut() {
+            bucket.vertices.clear();
+            bucket.indices.clear();
+            for &pid in &bucket.plant_ids {
+                if let Some(inst) = self.flora_instances.get(&pid) {
+                    let sky = sky_fn(inst.block_cell);
+                    emit_flora_instance_geometry(
+                        inst,
+                        sky,
+                        &mut bucket.vertices,
+                        &mut bucket.indices,
+                    );
+                }
+            }
+        }
         let total_v: usize = self.flora_buckets.values().map(|b| b.vertices.len()).sum();
         let total_i: usize = self.flora_buckets.values().map(|b| b.indices.len()).sum();
 
@@ -2018,7 +2322,12 @@ impl WoodlandPropMesh {
             bucket.indices.clear();
             for &pid in &bucket.plant_ids {
                 if let Some(other) = self.flora_instances.get(&pid) {
-                    emit_flora_instance_geometry(other, &mut bucket.vertices, &mut bucket.indices);
+                    emit_flora_instance_geometry(
+                        other,
+                        15,
+                        &mut bucket.vertices,
+                        &mut bucket.indices,
+                    );
                 }
             }
         }
@@ -2413,5 +2722,37 @@ mod tests {
             let vlen = r.vertices.len() as u32;
             assert!(r.indices.iter().all(|&idx| idx < vlen));
         }
+    }
+
+    #[test]
+    fn l1_roof_overhead_shades_tree_and_flora_vertices() {
+        let mut props = WoodlandPropMesh::default();
+        props.add_tree(Vec3::new(0.0, 16.0, 0.0), TreeSpecies::GnarledOak, 77);
+        props.add_flora_exact(Vec3::new(4.5, 16.0, 4.5), FloraKind::WoodlandFern, 99);
+        props.rebuild_tree_geometry();
+
+        // Darken skylight around x=0..6, z=0..6 and verify BOTH tree & flora pack < 15 sky bits
+        props.refresh_all_sky(&|cell| {
+            if (0..=6).contains(&cell.x) && (0..=6).contains(&cell.z) {
+                3
+            } else {
+                15
+            }
+        });
+        assert!(!props.opaque_vertices.is_empty());
+        assert!(!props.cutout_vertices.is_empty());
+        let flora_sky = (props.cutout_vertices[0].packed_meta >> 24) & 0xF;
+        assert_eq!(flora_sky, 3, "L1: Ground flora cutout vertex must receive sampled skylight 3");
+
+        let min_tree_sky = props
+            .opaque_vertices
+            .iter()
+            .map(|v| (v.packed_meta >> 24) & 0xF)
+            .min()
+            .unwrap();
+        assert_eq!(
+            min_tree_sky, 3,
+            "L1: Shaded tree bucket micro-voxel vertices must pack sampled skylight 3"
+        );
     }
 }

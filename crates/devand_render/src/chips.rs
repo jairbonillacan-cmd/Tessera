@@ -35,6 +35,8 @@ struct BreakChip {
     on_ground: bool,
     emissive: bool,
     foliage: bool,
+    flutter_leaf: bool,
+    flutter_phase: f32,
 }
 
 impl BreakChip {
@@ -276,6 +278,8 @@ impl BreakChipSystem {
                             on_ground: false,
                             emissive,
                             foliage,
+                            flutter_leaf: false,
+                            flutter_phase: 0.0,
                         });
                     }
                 }
@@ -409,6 +413,8 @@ impl BreakChipSystem {
                                 on_ground: false,
                                 emissive: cell_emissive,
                                 foliage: cell_foliage,
+                                flutter_leaf: false,
+                                flutter_phase: 0.0,
                             });
                             spawned += 1;
                         }
@@ -508,9 +514,86 @@ impl BreakChipSystem {
                         on_ground: false,
                         emissive,
                         foliage,
+                        flutter_leaf: false,
+                        flutter_phase: 0.0,
                     });
                 }
             }
+        }
+    }
+
+    /// Spawns gentle, aerodynamic fluttering 3D leaf wafers descending slowly with sinusoidal wind
+    /// sway and banking rotation (when breaking foliage/branches, chopping trunks, or canopy drift).
+    pub fn spawn_falling_leaves(
+        &mut self,
+        world_pos: Vec3,
+        tile: u8,
+        sky_light: f32,
+        floor_y: f32,
+        water_surface_y: f32,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        self.mix_seed(world_pos);
+        let sky_u8 = (sky_light.clamp(0.0, 1.0) * 15.0).round() as u8;
+        let leaf_tile = sanitize_chip_tile(tile);
+
+        for i in 0..count {
+            if self.chips.len() >= MAX_ACTIVE_CHIPS {
+                self.chips.remove(0);
+            }
+            let spread = if count == 1 { 0.14 } else { 0.42 };
+            let off = Vec3::new(
+                self.range(-spread, spread),
+                self.range(-0.14, 0.24),
+                self.range(-spread, spread),
+            );
+            let half_size = self.range(0.048, 0.074);
+            let spawn_pos = Vec3::new(
+                world_pos.x + off.x,
+                (world_pos.y + off.y).max(floor_y + half_size),
+                world_pos.z + off.z,
+            );
+            let ang = self.range(0.0, std::f32::consts::TAU);
+            let drift = self.range(0.22, 0.65);
+            let vel = Vec3::new(ang.cos() * drift, self.range(-0.45, 0.45), ang.sin() * drift);
+            let rot = Vec3::new(
+                self.range(-0.35, 0.35),
+                self.range(0.0, std::f32::consts::TAU),
+                self.range(-0.35, 0.35),
+            );
+            let u0 = ((i % 4) as f32 * 0.25).clamp(0.0, 0.75);
+            let v0 = (((i * 3) % 4) as f32 * 0.25).clamp(0.0, 0.75);
+            let rot_vel_y = self.range(-1.6, 1.6);
+            let lifetime = self.range(2.8, 4.4);
+            let buoyancy_phase = self.range(0.0, std::f32::consts::TAU);
+            let flutter_phase = self.range(0.0, std::f32::consts::TAU);
+
+            self.chips.push(BreakChip {
+                pos: spawn_pos,
+                vel,
+                rot,
+                rot_vel: Vec3::new(0.0, rot_vel_y, 0.0),
+                base_half_size: half_size,
+                age: 0.0,
+                lifetime,
+                face_tiles: [leaf_tile; 6],
+                sky_light: sky_u8,
+                uv_min: [u0, v0],
+                uv_span: 0.25,
+                floor_y,
+                restitution: 0.04,
+                density: 0.38,
+                water_surface_y,
+                buoyancy_phase,
+                on_ground: false,
+                emissive: false,
+                foliage: true,
+                flutter_leaf: true,
+                flutter_phase,
+            });
         }
     }
 
@@ -582,6 +665,8 @@ impl BreakChipSystem {
                 on_ground: false,
                 emissive,
                 foliage,
+                flutter_leaf: false,
+                flutter_phase: 0.0,
             });
         }
     }
@@ -708,6 +793,33 @@ impl BreakChipSystem {
                 return true;
             }
 
+            if chip.flutter_leaf {
+                // Aerodynamic slow leaf descent + sinusoidal wind drift & banking oscillation
+                chip.vel.x *= (-1.8 * dt).exp();
+                chip.vel.z *= (-1.8 * dt).exp();
+                chip.vel.y = (chip.vel.y - 3.2 * dt).max(-1.12);
+                let phase = chip.flutter_phase + chip.age * 2.65;
+                let sway_x = phase.sin() * 0.44;
+                let sway_z = (phase * 0.78 + 1.15).cos() * 0.36;
+                chip.pos.x += (chip.vel.x + sway_x) * dt;
+                chip.pos.z += (chip.vel.z + sway_z) * dt;
+                chip.pos.y += chip.vel.y * dt;
+                chip.rot.x = (phase * 1.12).sin() * 0.46;
+                chip.rot.z = (phase * 0.84 + 0.90).cos() * 0.50;
+                chip.rot.y += chip.rot_vel.y * dt;
+
+                let leaf_h = h * 0.20;
+                if chip.pos.y - leaf_h <= chip.floor_y {
+                    chip.pos.y = chip.floor_y + leaf_h;
+                    chip.vel = Vec3::ZERO;
+                    chip.rot.x = 0.0;
+                    chip.rot.z = 0.0;
+                    chip.rot_vel = Vec3::ZERO;
+                    chip.on_ground = true;
+                }
+                return true;
+            }
+
             chip.vel.x *= air_drag;
             chip.vel.z *= air_drag;
             let gravity = if chip.foliage {
@@ -792,15 +904,20 @@ fn nearest_voxel_normal_idx(n: Vec3) -> u8 {
 }
 
 fn push_textured_chip_cube(out: &mut Vec<VoxelVertex>, xf: Mat4, h: f32, chip: &BreakChip) {
+    let (hx, hy, hz) = if chip.flutter_leaf {
+        (h * 1.50, h * 0.16, h * 1.22)
+    } else {
+        (h, h, h)
+    };
     let corners = [
-        Vec3::new(-h, -h, -h),
-        Vec3::new(h, -h, -h),
-        Vec3::new(h, h, -h),
-        Vec3::new(-h, h, -h),
-        Vec3::new(-h, -h, h),
-        Vec3::new(h, -h, h),
-        Vec3::new(h, h, h),
-        Vec3::new(-h, h, h),
+        Vec3::new(-hx, -hy, -hz),
+        Vec3::new(hx, -hy, -hz),
+        Vec3::new(hx, hy, -hz),
+        Vec3::new(-hx, hy, -hz),
+        Vec3::new(-hx, -hy, hz),
+        Vec3::new(hx, -hy, hz),
+        Vec3::new(hx, hy, hz),
+        Vec3::new(-hx, hy, hz),
     ]
     .map(|p| xf.transform_point3(p).to_array());
 
@@ -1062,6 +1179,8 @@ mod tests {
                 on_ground: false,
                 emissive: false,
                 foliage: false,
+                flutter_leaf: false,
+                flutter_phase: 0.0,
             });
             s
         };
@@ -1162,6 +1281,8 @@ mod tests {
                 on_ground: false,
                 emissive: false,
                 foliage: false,
+                flutter_leaf: false,
+                flutter_phase: 0.0,
             });
             s
         };
@@ -1193,5 +1314,34 @@ mod tests {
             floor_y + h,
             stone_water.chips[0].pos.y
         );
+    }
+
+    #[test]
+    fn falling_leaves_flutter_slowly_and_settle_flat() {
+        let mut leaves = BreakChipSystem::new();
+        leaves.step_to_elapsed(0.0);
+        leaves.spawn_falling_leaves(
+            Vec3::new(2.0, 21.0, 3.0),
+            tiles::LEAF_EMERALD,
+            15.0 / 15.0,
+            16.0,
+            f32::NEG_INFINITY,
+            8,
+        );
+        assert_eq!(leaves.active_count(), 8);
+
+        let y0 = leaves.chips[0].pos.y;
+        let mut t = 0.0;
+        for _ in 0..20 {
+            t += 0.025; // 0.50 s
+            leaves.step_to_elapsed(t);
+        }
+        let y_mid = leaves.chips[0].pos.y;
+        assert!(
+            y_mid < y0 - 0.15 && y_mid > y0 - 0.90,
+            "Fluttering leaf must drift down gently in 0.50s (start={y0:.3}, mid={y_mid:.3})"
+        );
+        let verts = leaves.build_voxel_vertices();
+        assert_eq!(verts.len(), 8 * 36);
     }
 }

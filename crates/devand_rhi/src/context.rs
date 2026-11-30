@@ -165,6 +165,101 @@ fn load_macos_fallback_entry(default_err: ash::LoadingError) -> Result<ash::Entr
     ))
 }
 
+/// Returns ordered candidate paths for `vulkan-1.dll` on Windows (`$VULKAN_SDK`, newest
+/// `C:\VulkanSDK\<ver>\Bin\vulkan-1.dll`, and `%SystemRoot%\System32\vulkan-1.dll`).
+pub fn windows_vulkan_loader_candidates(
+    vulkan_sdk_env: Option<&str>,
+    system_root_env: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(sdk) = vulkan_sdk_env.filter(|s| !s.trim().is_empty()) {
+        let sdk_path = PathBuf::from(sdk);
+        out.push(sdk_path.join("Bin").join("vulkan-1.dll"));
+        out.push(sdk_path.join("Lib").join("vulkan-1.dll"));
+    }
+    if let Some(latest) = crate::shader::find_newest_in_sdk_root(
+        std::path::Path::new(r"C:\VulkanSDK"),
+        &["Bin", "vulkan-1.dll"],
+    ) {
+        if !out.contains(&latest) {
+            out.push(latest);
+        }
+    }
+    let sys_root = system_root_env
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(r"C:\Windows");
+    let sys_dll = PathBuf::from(sys_root).join("System32").join("vulkan-1.dll");
+    if !out.contains(&sys_dll) {
+        out.push(sys_dll);
+    }
+    out
+}
+
+/// Walks ancestors of `start_dir` looking for a workspace-local `tools/vulkan/{Bin,bin}/vulkan-1.dll`.
+pub fn find_workspace_windows_vulkan_loader(start_dir: &std::path::Path) -> Option<PathBuf> {
+    for dir in start_dir.ancestors() {
+        let vk_dir = dir.join("tools").join("vulkan");
+        for sub in ["Bin", "bin"] {
+            let candidate = vk_dir.join(sub).join("vulkan-1.dll");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn load_windows_fallback_entry(default_err: ash::LoadingError) -> Result<ash::Entry> {
+    let sdk_env = std::env::var("VULKAN_SDK").ok();
+    let sys_root_env = std::env::var("SystemRoot")
+        .ok()
+        .or_else(|| std::env::var("WINDIR").ok());
+    let mut candidates = Vec::new();
+    if let Some(local) = std::env::current_dir()
+        .ok()
+        .and_then(|d| find_workspace_windows_vulkan_loader(&d))
+    {
+        candidates.push(local);
+    }
+    if let Some(local) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().and_then(find_workspace_windows_vulkan_loader))
+    {
+        if !candidates.contains(&local) {
+            candidates.push(local);
+        }
+    }
+    candidates.extend(windows_vulkan_loader_candidates(
+        sdk_env.as_deref(),
+        sys_root_env.as_deref(),
+    ));
+    for candidate in candidates {
+        if candidate.is_file() {
+            match unsafe { ash::Entry::load_from(&candidate) } {
+                Ok(entry) => {
+                    info!(
+                        loader = %candidate.display(),
+                        "Loaded Windows Vulkan loader via fallback search"
+                    );
+                    return Ok(entry);
+                }
+                Err(err) => {
+                    warn!(
+                        loader = %candidate.display(),
+                        error = %err,
+                        "Candidate Windows Vulkan loader failed to load"
+                    );
+                }
+            }
+        }
+    }
+    Err(anyhow!(
+        "Failed to load Vulkan loader (`vulkan-1.dll`): {default_err}. \
+         Update your GPU driver or install the LunarG Vulkan Runtime."
+    ))
+}
+
 fn load_vulkan_entry() -> Result<ash::Entry> {
     match unsafe { ash::Entry::load() } {
         Ok(entry) => Ok(entry),
@@ -175,10 +270,7 @@ fn load_vulkan_entry() -> Result<ash::Entry> {
             }
             #[cfg(target_os = "windows")]
             {
-                Err(anyhow!(
-                    "Failed to load Vulkan loader (`vulkan-1.dll`): {default_err}. \
-                     Update your GPU driver or install the LunarG Vulkan Runtime."
-                ))
+                load_windows_fallback_entry(default_err)
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -723,6 +815,44 @@ mod tests {
         std::fs::write(&loader, b"").unwrap();
 
         assert_eq!(find_workspace_vulkan_loader(&nested), Some(loader));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_vulkan_loader_candidates_include_sdk_and_system32() {
+        let paths = windows_vulkan_loader_candidates(
+            Some(r"C:\CustomSDK\1.4.309.0"),
+            Some(r"C:\WinCustom"),
+        );
+        assert_eq!(
+            paths[0],
+            PathBuf::from(r"C:\CustomSDK\1.4.309.0").join("Bin").join("vulkan-1.dll")
+        );
+        assert_eq!(
+            paths[1],
+            PathBuf::from(r"C:\CustomSDK\1.4.309.0").join("Lib").join("vulkan-1.dll")
+        );
+        assert!(paths.iter().any(|p| {
+            p == &PathBuf::from(r"C:\WinCustom")
+                .join("System32")
+                .join("vulkan-1.dll")
+        }));
+    }
+
+    #[test]
+    fn workspace_windows_vulkan_loader_walks_ancestors_to_tools_vulkan() {
+        let base = std::env::temp_dir().join(format!(
+            "devand_rhi_workspace_win_vk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let loader = base.join("tools").join("vulkan").join("Bin").join("vulkan-1.dll");
+        let nested = base.join("target").join("release");
+        std::fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&loader, b"").unwrap();
+
+        assert_eq!(find_workspace_windows_vulkan_loader(&nested), Some(loader));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

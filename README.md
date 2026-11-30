@@ -8,7 +8,7 @@ Next-generation voxel survival game (**Tessera**) and custom Rust + Vulkan 1.3/1
 
 - **Pure Rust + Vulkan 1.3/1.4 Renderer (`ash` + `gpu-allocator`)** using **Dynamic Rendering** & **Synchronization2**, portable across **Windows** and **macOS Apple Silicon (M1–M4 via MoltenVK)**
 - **Slang Shaders (`shaders/*.slang`)** compiled to SPIR-V 1.5
-- **Linear HDR 16-bit (`R16G16B16A16_SFLOAT`) + 4× MSAA** pipeline with full **Quality Presets** (`Low`, `Medium`, `High`, `Ultra`, `Custom`), Shader/Shadow/Cloud tiers, and **4–20 chunk** Render Distance
+- **Linear HDR 16-bit (`R16G16B16A16_SFLOAT`) + 4× MSAA & Decoupled Render Scale (`45%–100%`)** pipeline with full **Quality Presets** (`Low`, `Medium`, `High`, `Ultra`, `Custom`), Shader/Shadow/Cloud tiers, **4–20 chunk** Render Distance, and unlocked FPS support (`FRAMES_IN_FLIGHT = 3`)
 - **Artisanal 32×32 3-Channel PBR `Texture2DArray`** (Albedo sRGB, Height-Derived Tangent-Space Normal Map, Roughness/Metallic/Micro-AO/Emissive) with **16× Hardware Anisotropic Filtering** and 6 mip levels
 - **Physically-Based Atmosphere**: Rayleigh + Mie + Ozone scattering, HDR solar disk & corona, moon, cirrus streaks, stars, **12-step shadow-mapped Volumetric Sun Shafts (God Rays)**, sunlit aerial haze, and **Dynamic Day / Night Cycle**
 - **Real 3D Volumetric Clouds (3 Altitude Decks)** built with 2D greedy merging, synchronized 1:1 with projected terrain cloud shadows and inside-cloud volumetric mist
@@ -42,15 +42,18 @@ Next-generation voxel survival game (**Tessera**) and custom Rust + Vulkan 1.3/1
 ## Building & Running
 
 ### Windows
-- **Prerequisites**:
-  - **Rust** (stable toolchain via [rustup.rs](https://rustup.rs/))
-  - **Vulkan 1.3+ GPU driver**
-  - **Slang compiler (`slangc`)**: install the [LunarG Vulkan SDK](https://vulkan.lunarg.com/) or place portable `slangc.exe` in `tools/slang/bin/slangc.exe`
-- **Build & Launch**:
-  ```bash
-  cargo build --workspace
-  ```
-  Double-click **`Launch Tessera.bat`** (or run `cargo run -p tessera_launcher`). To launch the client directly: `cargo run -p tessera_client`.
+Tessera runs natively on Windows through **Vulkan 1.3/1.4** with 4× MSAA HDR rendering, decoupled `Render Scale`, Windows Precision Touchpad scroll accumulation, and a zero-console GUI launcher (`Launch Tessera.exe`):
+
+1. **Bootstrap & build with one command in PowerShell**:
+   ```powershell
+   .\scripts\setup_windows.ps1
+   ```
+   *(Automatically detects or installs Rust + portable `slangc.exe` into `tools/`, compiles all 11 Slang shaders, runs workspace tests, builds release binaries, and generates **`Launch Tessera.exe`** + **`Jugar Tessera.lnk`**; pass `--debug`, `--skip-tests`, or `--self-contained` as needed.)*
+2. **Develop from PowerShell / CMD**:
+   - Activate the workspace environment: `. .\dev_env.ps1` (or run one-off commands with `.\dev_env.ps1 cargo test --workspace`; CMD users can call `dev_env.bat`).
+   - Recompile all 11 Slang shaders anytime: `.\scripts\compile_shaders.ps1`.
+3. **Launch Tessera**:
+   - Double-click **`Launch Tessera.exe`**, **`Jugar Tessera.lnk`**, or **`Launch Tessera.bat`** (no console flash), or run `cargo run -p tessera_launcher` / `cargo run -p tessera_client`.
 
 ### macOS (Apple Silicon M1–M4)
 Tessera runs natively on Apple Silicon Macs (`arm64`) through **Vulkan 1.3+ / MoltenVK** with Retina 2× HiDPI scaling, smooth trackpad hotbar scrolling, and a **100% self-contained local development toolchain** under `tools/` (Rust/Cargo, `rust-analyzer`, Slang, Vulkan 1.4 / MoltenVK, validation layers, and SPIR-V tools):
@@ -79,7 +82,7 @@ To add a build you already have, open **Versions**, enter the absolute path to t
 
 ### Default Controls
 - `W A S D` — Move | `Space` — Jump / Swim Up / Fly Up | `Ctrl` — Sprint / Sprint-Fly (`~2.6×`) | `Shift` — Sneak / Dive / Fly Down | `F` — Toggle Fly
-- `Left Click` / `Right Click` (hold supported) — Break / Place block | `1–9` or Scroll / Trackpad — 9-Slot Hotbar | `E` — Full Inventory
+- `Left Click` / `Right Click` (hold supported) — Break (instant in Freeplay, 10-stage 3D Voronoi cracks + hit sparks in Story) / Place block | `Q` / `Ctrl+Q` — Drop Item / Stack | `1–9` or Scroll / Trackpad / Precision Touchpad — 9-Slot Hotbar | `E` — Full Inventory
 - `T` / `/` — Chat & Commands (`/help`, `/fly`, `/tp`, `/time`, `/volume`, `/mute`)
 - `C` / `F5` — Cycle Camera (First Person / 3rd Person Back / 3rd Person Front / Isometric)
 - `F3` — Diagnostic HUD & live Quality / Atmosphere / Bloom / Day-Night / Max FPS tuning

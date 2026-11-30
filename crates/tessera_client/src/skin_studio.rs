@@ -8,8 +8,8 @@
 
 use crate::ui_theme;
 use devand_core::config::{
-    EyeColor, EyeStyle, HairColor, HairStyle, OutfitColor, OutfitStyle, PlayerSkinConfig,
-    ScarfColor, SkinPreset, SkinTone,
+    EyeColor, EyeStyle, FacialHairStyle, HairColor, HairStyle, HeadgearStyle, OutfitColor,
+    OutfitStyle, PlayerSkinConfig, ScarfColor, SkinPreset, SkinTone,
 };
 use devand_render::skin::{
     build_player_skin_rgba, build_procedural_skin_rgba, extract_head_preview_rgba, load_skin_png,
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 const MAX_UNDO_HISTORY: usize = 64;
 const MAX_RECENT_COLORS: usize = 10;
 const SKIN_BYTE_LEN: usize = (SKIN_SIZE * SKIN_SIZE * 4) as usize;
-const STUDIO_PANEL_MAX_W: f32 = 430.0;
+const STUDIO_PANEL_MAX_W: f32 = 458.0;
 
 /// Active workspace tab inside the left-docked Skin Studio panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,11 +41,20 @@ pub enum SkinStudioTab {
 impl SkinStudioTab {
     pub const ALL: &'static [Self] = &[Self::Builder, Self::Paint, Self::Library];
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::Builder => "Builder",
             Self::Paint => "Paint",
             Self::Library => "Saved",
+        }
+    }
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Builder => "Creador",
+            Self::Paint => "Pintar",
+            Self::Library => "Guardados",
         }
     }
 }
@@ -62,11 +71,20 @@ pub enum TurntableCameraMode {
 impl TurntableCameraMode {
     pub const ALL: &'static [Self] = &[Self::FullBody, Self::HeadCloseUp, Self::BackView];
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::FullBody => "Body",
             Self::HeadCloseUp => "Face",
             Self::BackView => "Back",
+        }
+    }
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::FullBody => "Cuerpo",
+            Self::HeadCloseUp => "Rostro",
+            Self::BackView => "Espalda",
         }
     }
 }
@@ -76,18 +94,78 @@ impl TurntableCameraMode {
 pub enum TurntableHeldPreview {
     #[default]
     None,
+    Stick,
     Lantern,
     Grass,
 }
 
 impl TurntableHeldPreview {
-    pub const ALL: &'static [Self] = &[Self::None, Self::Lantern, Self::Grass];
+    pub const ALL: &'static [Self] = &[Self::None, Self::Stick, Self::Lantern, Self::Grass];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "Empty",
+            Self::Stick => "Stick",
             Self::Lantern => "Lantern",
             Self::Grass => "Grass",
+        }
+    }
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::None => "Mano",
+            Self::Stick => "Palo",
+            Self::Lantern => "Farol",
+            Self::Grass => "Pasto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BuilderCategory {
+    #[default]
+    Headgear,
+    Hair,
+    Beard,
+    Eyes,
+    Outfit,
+    Details,
+    Templates,
+}
+
+impl BuilderCategory {
+    const ALL: &'static [Self] = &[
+        Self::Templates,
+        Self::Hair,
+        Self::Beard,
+        Self::Headgear,
+        Self::Eyes,
+        Self::Outfit,
+        Self::Details,
+    ];
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Templates => "Base",
+            Self::Hair => "Pelo",
+            Self::Beard => "Barba",
+            Self::Headgear => "Gafas",
+            Self::Eyes => "Ojos",
+            Self::Outfit => "Ropa",
+            Self::Details => "Extra",
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Templates => "ARQUETIPO BASE",
+            Self::Hair => "CABEZA > CABELLO 3D",
+            Self::Beard => "ROSTRO > BARBA Y BIGOTE",
+            Self::Headgear => "CABEZA > ANTIPARRAS Y ACCESORIOS",
+            Self::Eyes => "ROSTRO > EXPRESIÓN DE OJOS",
+            Self::Outfit => "ATUENDO > ESTILO DE TÚNICA",
+            Self::Details => "EQUIPO > DETALLES DEL EXPLORADOR",
         }
     }
 }
@@ -131,14 +209,14 @@ impl ColorZone {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Skin => "Skin",
-            Self::Hair => "Hair",
-            Self::Eyes => "Eyes",
-            Self::Shirt => "Shirt",
-            Self::Trim => "Trim",
-            Self::Pants => "Pants",
-            Self::Boots => "Boots",
-            Self::Scarf => "Scarf",
+            Self::Skin => "Piel",
+            Self::Hair => "Pelo",
+            Self::Eyes => "Ojos",
+            Self::Shirt => "Túnica",
+            Self::Trim => "Adorno",
+            Self::Pants => "Pantalón",
+            Self::Boots => "Botas",
+            Self::Scarf => "Capa",
         }
     }
 
@@ -280,6 +358,7 @@ pub struct SkinStudioState {
     redo_stack: Vec<Vec<u8>>,
 
     // Builder state
+    builder_category: BuilderCategory,
     color_zone: ColorZone,
     builder_hsv: [f32; 3],
     builder_hex: String,
@@ -333,6 +412,7 @@ impl SkinStudioState {
             base_procedural_rgba: ensure_64x64_rgba(procedural),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            builder_category: BuilderCategory::Headgear,
             color_zone: ColorZone::Skin,
             builder_hsv: rgb_to_hsv(init_zone_rgb),
             builder_hex: format_hex(init_zone_rgb),
@@ -402,7 +482,8 @@ impl SkinStudioState {
         self.canvas_tex_dirty = true;
     }
 
-    /// Renders the minimalist left-docked Appearance panel + floating bottom-right 3D Turntable pill.
+    /// Renders the left-docked Hytale-inspired Tessera Customizer panel + top-right quick preset
+    /// chip + floating bottom-center 3D Turntable bar.
     pub fn draw_skin_studio(
         &mut self,
         ctx: &egui::Context,
@@ -413,27 +494,28 @@ impl SkinStudioState {
 
         // Velvety horizontal scrim fading smoothly into the sunlit live 3D Explorer
         let bg_painter = ctx.layer_painter(egui::LayerId::background());
-        let panel_w = STUDIO_PANEL_MAX_W.min((screen.width() * 0.44).max(348.0));
-        ui_theme::paint_horizontal_scrim(&bg_painter, screen, panel_w * 0.90, 172.0, 214);
+        let panel_w = STUDIO_PANEL_MAX_W.min((screen.width() * 0.43).max(368.0));
+        ui_theme::paint_horizontal_scrim(&bg_painter, screen, panel_w * 0.92, 185.0, 224);
 
+        let top_bar_offset = 66.0;
         let panel_margin = 16.0;
-        let panel_h = (screen.height() - panel_margin * 2.0).max(460.0);
+        let panel_h = (screen.height() - top_bar_offset - panel_margin).max(430.0);
         let panel_rect = Rect::from_min_size(
-            pos2(screen.min.x + panel_margin, screen.min.y + panel_margin),
+            pos2(screen.min.x + panel_margin, screen.min.y + top_bar_offset),
             vec2(panel_w, panel_h),
         );
         ui_theme::paint_chamfered_panel(
             &bg_painter,
             panel_rect,
             6.0,
-            ui_theme::with_alpha(ui_theme::BASALTO, 232),
-            ui_theme::BORDER_SUBTLE,
-            None,
+            Color32::from_rgba_unmultiplied(15, 22, 30, 236),
+            Color32::from_rgba_unmultiplied(245, 200, 102, 58),
+            Some(Color32::from_rgb(245, 200, 102)),
         );
 
-        let content_pad = 16.0;
-        let content_w = (panel_w - content_pad * 2.0).max(310.0);
-        let inner_h = (panel_h - content_pad * 2.0).max(400.0);
+        let content_pad = 14.0;
+        let content_w = (panel_w - content_pad * 2.0).max(320.0);
+        let inner_h = (panel_h - content_pad * 2.0).max(380.0);
 
         // Keyboard Undo/Redo shortcuts in Paint tab when no text input is focused
         if self.active_tab == SkinStudioTab::Paint && !ctx.wants_keyboard_input() {
@@ -459,55 +541,40 @@ impl SkinStudioState {
                 ui.set_width(content_w);
                 ui.set_max_height(inner_h);
 
-                // 1. Clean Top Header: "Appearance" + compact right-aligned "Randomize"
+                // 1. Clean Top Header: "MI EXPLORADOR" + Segmented Tabs
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Appearance")
-                            .font(ui_theme::font_semibold(18.0))
-                            .color(ui_theme::HUESO),
+                        egui::RichText::new("MI EXPLORADOR")
+                            .font(ui_theme::font_semibold(14.0))
+                            .color(Color32::from_rgb(245, 200, 102)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui_theme::action_button(ui, "Randomize", false, vec2(84.0, 26.0))
-                            .clicked()
-                        {
-                            self.randomize_counter = self.randomize_counter.wrapping_add(1);
-                            let seed = 0x7E55_E2A1_u64
-                                ^ self.randomize_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                            skin.randomize(seed);
-                            self.sync_from_config(skin);
-                            out.config_changed = true;
-                            out.live_rgba_changed = true;
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        for &tab in SkinStudioTab::ALL.iter().rev() {
+                            if ui_theme::pill_tab(ui, tab.label_es(), self.active_tab == tab)
+                                .clicked()
+                            {
+                                if tab == SkinStudioTab::Library {
+                                    self.refresh_library(&PlayerSkinConfig::skins_dir());
+                                }
+                                self.active_tab = tab;
+                            }
                         }
                     });
                 });
 
-                ui.add_space(8.0);
-
-                // 2. Segmented Tab Bar: Builder | Paint | Saved
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for &tab in SkinStudioTab::ALL {
-                        let active = self.active_tab == tab;
-                        if ui_theme::pill_tab(ui, tab.label(), active).clicked() {
-                            if tab == SkinStudioTab::Library {
-                                self.refresh_library(&PlayerSkinConfig::skins_dir());
-                            }
-                            self.active_tab = tab;
-                        }
-                    }
-                });
-
                 ui.add_space(6.0);
                 let (div_rect, _) =
-                    ui.allocate_exact_size(vec2(content_w, 4.0), Sense::hover());
-                ui_theme::paint_incision_divider(ui.painter(), div_rect, ui_theme::PATINA);
+                    ui.allocate_exact_size(vec2(content_w, 3.0), Sense::hover());
+                ui_theme::paint_incision_divider(
+                    ui.painter(),
+                    div_rect,
+                    Color32::from_rgb(245, 200, 102),
+                );
                 ui.add_space(6.0);
 
-                // 3. Scrollable Tab Body (computed dynamically for pinned footer!)
-                let footer_h = 34.0;
-                let top_used = (ui.cursor().top() - (panel_rect.min.y + content_pad)).max(0.0);
-                let scroll_h = (inner_h - top_used - footer_h - 10.0).max(180.0);
-
+                // 2. Main Tab Workspace
+                let scroll_h = (inner_h - 42.0).max(240.0);
                 egui::ScrollArea::vertical()
                     .id_salt(("skin_studio_scroll", self.active_tab as u8))
                     .max_height(scroll_h)
@@ -525,36 +592,72 @@ impl SkinStudioState {
                             }
                         }
                     });
-
-                ui.add_space(10.0);
-
-                // 4. Pinned Footer: Reset + Done
-                let half_w = ((content_w - 8.0) * 0.5).max(120.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui_theme::action_button(ui, "Reset", false, vec2(half_w, footer_h)).clicked()
-                    {
-                        *skin = PlayerSkinConfig::default();
-                        self.sync_from_config(skin);
-                        self.turntable_yaw = 0.24;
-                        self.status_message = Some(("Reset to default".to_string(), false));
-                        out.config_changed = true;
-                        out.live_rgba_changed = true;
-                    }
-                    if ui_theme::cta_button(ui, "Done", vec2(half_w, footer_h)).clicked() {
-                        out.close_requested = true;
-                    }
-                });
             });
 
-        // 5. Minimalist Floating Bottom-Right 3D Turntable HUD Pill
-        self.draw_turntable_hud_strip(ctx);
+        // 3. Quick Preset Switcher pill docked top-right beside the 3D Explorer
+        egui::Area::new(egui::Id::new("tessera_skin_preset_chip"))
+            .movable(false)
+            .anchor(Align2::RIGHT_TOP, vec2(-22.0, 68.0))
+            .show(ctx, |ui| {
+                let resp = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                egui::RichText::new("PREAJUSTE")
+                                    .font(ui_theme::font_mono(10.0))
+                                    .color(ui_theme::HUESO_DIM),
+                            );
+                            let idx = SkinPreset::SELECTABLE
+                                .iter()
+                                .position(|&p| p == skin.preset);
+                            if ui_theme::action_button(ui, "◀", false, vec2(24.0, 24.0)).clicked() {
+                                let cur = idx.unwrap_or(0);
+                                let prev = (cur + SkinPreset::SELECTABLE.len() - 1)
+                                    % SkinPreset::SELECTABLE.len();
+                                skin.apply_preset(SkinPreset::SELECTABLE[prev]);
+                                self.sync_from_config(skin);
+                                out.config_changed = true;
+                                out.live_rgba_changed = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(skin.preset.label())
+                                    .font(ui_theme::font_semibold(12.5))
+                                    .color(ui_theme::HUESO),
+                            );
+                            if ui_theme::action_button(ui, "▶", false, vec2(24.0, 24.0)).clicked() {
+                                let cur = idx.unwrap_or(0);
+                                let next = (cur + 1) % SkinPreset::SELECTABLE.len();
+                                skin.apply_preset(SkinPreset::SELECTABLE[next]);
+                                self.sync_from_config(skin);
+                                out.config_changed = true;
+                                out.live_rgba_changed = true;
+                            }
+                        });
+                    });
+                let bg = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::new("tessera_skin_preset_chip_bg"),
+                ));
+                ui_theme::paint_chamfered_panel(
+                    &bg,
+                    resp.response.rect,
+                    6.0,
+                    Color32::from_rgba_unmultiplied(15, 22, 30, 224),
+                    ui_theme::BORDER_SUBTLE,
+                    None,
+                );
+            });
+
+        // 4. Floating Bottom-Right 3D Turntable + Save / Reset / Randomize Action Bar
+        self.draw_turntable_hud_strip(ctx, skin, &mut out);
 
         out
     }
 
     // ========================================================================
-    // TAB 1: MINIMALIST FREE-RGB BUILDER
+    // TAB 1: HYTALE-INSPIRED CATEGORY BUILDER + CIRCULAR COLOR SWATCHES
     // ========================================================================
 
     fn draw_builder_tab(
@@ -564,36 +667,316 @@ impl SkinStudioState {
         out: &mut SkinStudioOutput,
     ) {
         let w = ui.available_width();
+        let rail_w = 68.0_f32;
+        let gap = 10.0_f32;
+        let body_w = (w - rail_w - gap).max(220.0);
 
-        // 1. Templates (4×2 compact grid)
-        draw_section_heading(ui, "Templates");
-        ui.add_space(4.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
 
-        let cols = 2_usize;
-        let gap = 5.0;
-        let card_w = ((w - gap * (cols as f32 - 1.0)) / cols as f32).max(132.0);
-        for row in SkinPreset::SELECTABLE.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &preset in row {
-                    let active = skin.preset == preset && !self.has_custom_paint;
-                    if draw_template_chip(ui, preset.label(), preset.rgb(), active, card_w)
-                        .clicked()
-                    {
-                        skin.apply_preset(preset);
-                        self.sync_from_config(skin);
-                        out.config_changed = true;
-                        out.live_rgba_changed = true;
+            // Left Vertical Category Rail (Preajustes, Pelo, Barba, Gafas, Ojos, Ropa, Extra)
+            ui.allocate_ui_with_layout(
+                vec2(rail_w, 292.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for &cat in BuilderCategory::ALL {
+                        let active = self.builder_category == cat;
+                        let (r, resp) = ui.allocate_exact_size(vec2(rail_w, 36.0), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if ui.is_rect_visible(r) {
+                            let fill = if active {
+                                Color32::from_rgba_unmultiplied(245, 200, 102, 28)
+                            } else if resp.hovered() {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                            };
+                            let border = if active {
+                                Color32::from_rgb(245, 200, 102)
+                            } else {
+                                ui_theme::BORDER_SUBTLE
+                            };
+                            ui.painter().rect_filled(r, CornerRadius::same(5), fill);
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(5),
+                                Stroke::new(if active { 1.3_f32 } else { 1.0_f32 }, border),
+                                StrokeKind::Inside,
+                            );
+                            if active {
+                                let bar = Rect::from_min_max(
+                                    r.min + vec2(1.0, 6.0),
+                                    pos2(r.min.x + 4.0, r.max.y - 6.0),
+                                );
+                                ui.painter().rect_filled(
+                                    bar,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgb(245, 200, 102),
+                                );
+                            }
+                            ui.painter().text(
+                                r.center() + vec2(if active { 2.0 } else { 0.0 }, 0.0),
+                                Align2::CENTER_CENTER,
+                                cat.short_label(),
+                                if active {
+                                    ui_theme::font_semibold(11.5)
+                                } else {
+                                    ui_theme::font_regular(11.5)
+                                },
+                                if active {
+                                    Color32::from_rgb(245, 200, 102)
+                                } else {
+                                    ui_theme::HUESO_DIM
+                                },
+                            );
+                        }
+                        if resp.clicked() {
+                            self.builder_category = cat;
+                        }
+                    }
+                },
+            );
+
+            // Right Style Tiles Area + Pinned Color Section
+            ui.vertical(|ui| {
+                ui.set_width(body_w);
+                draw_section_heading(ui, self.builder_category.heading());
+                ui.add_space(5.0);
+
+                let cols = 3_usize;
+                let t_gap = 6.0_f32;
+                let tile_w = ((body_w - t_gap * (cols as f32 - 1.0)) / cols as f32).max(64.0);
+                let tile_h = 54.0_f32;
+
+                match self.builder_category {
+                    BuilderCategory::Templates => {
+                        for row in SkinPreset::SELECTABLE.chunks(2) {
+                            let chip_w = ((body_w - 6.0) * 0.5).max(110.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for &preset in row {
+                                    let active = skin.preset == preset && !self.has_custom_paint;
+                                    if draw_template_chip(
+                                        ui,
+                                        preset.label(),
+                                        preset.rgb(),
+                                        active,
+                                        chip_w,
+                                    )
+                                    .clicked()
+                                    {
+                                        skin.apply_preset(preset);
+                                        self.sync_from_config(skin);
+                                        out.config_changed = true;
+                                        out.live_rgba_changed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+                    BuilderCategory::Hair => {
+                        for row in HairStyle::ALL.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = t_gap;
+                                for &style in row {
+                                    let active = skin.hair_style == style;
+                                    let accent = skin.hair_rgb;
+                                    if draw_style_tile(
+                                        ui,
+                                        style.label(),
+                                        style == HairStyle::None,
+                                        accent,
+                                        active,
+                                        vec2(tile_w, tile_h),
+                                    )
+                                    .clicked()
+                                    {
+                                        skin.hair_style = style;
+                                        skin.preset = SkinPreset::Custom;
+                                        skin.custom_skin_path.clear();
+                                        self.rebuild_procedural_canvas(skin);
+                                        out.config_changed = true;
+                                        out.live_rgba_changed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(5.0);
+                        }
+                    }
+                    BuilderCategory::Beard => {
+                        for row in FacialHairStyle::ALL.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = t_gap;
+                                for &style in row {
+                                    let active = skin.facial_hair == style;
+                                    if draw_style_tile(
+                                        ui,
+                                        style.label_es(),
+                                        style == FacialHairStyle::None,
+                                        skin.hair_rgb,
+                                        active,
+                                        vec2(tile_w, tile_h),
+                                    )
+                                    .clicked()
+                                    {
+                                        skin.facial_hair = style;
+                                        skin.preset = SkinPreset::Custom;
+                                        skin.custom_skin_path.clear();
+                                        self.rebuild_procedural_canvas(skin);
+                                        out.config_changed = true;
+                                        out.live_rgba_changed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(5.0);
+                        }
+                    }
+                    BuilderCategory::Headgear => {
+                        for row in HeadgearStyle::ALL.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = t_gap;
+                                for &style in row {
+                                    let active = skin.headgear == style;
+                                    let pip = match style {
+                                        HeadgearStyle::BrassMonocle
+                                        | HeadgearStyle::GogglesAndMonocle => [68, 178, 240],
+                                        HeadgearStyle::ExplorerBandana => skin.scarf_rgb,
+                                        _ => [186, 156, 119],
+                                    };
+                                    if draw_style_tile(
+                                        ui,
+                                        style.label_es(),
+                                        style == HeadgearStyle::None,
+                                        pip,
+                                        active,
+                                        vec2(tile_w, tile_h),
+                                    )
+                                    .clicked()
+                                    {
+                                        skin.headgear = style;
+                                        skin.show_glasses = matches!(
+                                            style,
+                                            HeadgearStyle::Eyeglasses
+                                                | HeadgearStyle::GogglesAndMonocle
+                                        );
+                                        skin.preset = SkinPreset::Custom;
+                                        skin.custom_skin_path.clear();
+                                        self.rebuild_procedural_canvas(skin);
+                                        out.config_changed = true;
+                                        out.live_rgba_changed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(5.0);
+                        }
+                    }
+                    BuilderCategory::Eyes => {
+                        for row in EyeStyle::ALL.chunks(2) {
+                            let tw = ((body_w - 6.0) * 0.5).max(100.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for &style in row {
+                                    let active = skin.eye_style == style;
+                                    if draw_style_tile(
+                                        ui,
+                                        style.label(),
+                                        false,
+                                        skin.eye_rgb,
+                                        active,
+                                        vec2(tw, 52.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        skin.eye_style = style;
+                                        skin.preset = SkinPreset::Custom;
+                                        skin.custom_skin_path.clear();
+                                        self.rebuild_procedural_canvas(skin);
+                                        out.config_changed = true;
+                                        out.live_rgba_changed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(5.0);
+                        }
+                    }
+                    BuilderCategory::Outfit => {
+                        for row in OutfitStyle::ALL.chunks(2) {
+                            let tw = ((body_w - 6.0) * 0.5).max(100.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for &style in row {
+                                    let active = skin.outfit_style == style;
+                                    if draw_style_tile(
+                                        ui,
+                                        style.label(),
+                                        false,
+                                        skin.shirt_rgb,
+                                        active,
+                                        vec2(tw, 50.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        skin.outfit_style = style;
+                                        skin.preset = SkinPreset::Custom;
+                                        skin.custom_skin_path.clear();
+                                        self.rebuild_procedural_canvas(skin);
+                                        out.config_changed = true;
+                                        out.live_rgba_changed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(5.0);
+                        }
+                    }
+                    BuilderCategory::Details => {
+                        let mut toggle_dirty = false;
+                        toggle_dirty |= ui_theme::toggle_switch(
+                            ui,
+                            "Bufanda y Manto de Hombros",
+                            &mut skin.show_scarf,
+                        )
+                        .changed();
+                        toggle_dirty |= ui_theme::toggle_switch(
+                            ui,
+                            "Mochila de Explorador",
+                            &mut skin.show_backpack,
+                        )
+                        .changed();
+                        toggle_dirty |=
+                            ui_theme::toggle_switch(ui, "Gafas Clásicas", &mut skin.show_glasses)
+                                .changed();
+                        toggle_dirty |= ui_theme::toggle_switch(
+                            ui,
+                            "Brazos Delgados",
+                            &mut skin.slim_arms,
+                        )
+                        .changed();
+                        if toggle_dirty {
+                            skin.preset = SkinPreset::Custom;
+                            skin.custom_skin_path.clear();
+                            self.rebuild_procedural_canvas(skin);
+                            out.config_changed = true;
+                            out.live_rgba_changed = true;
+                        }
                     }
                 }
             });
-            ui.add_space(4.0);
-        }
+        });
 
+        ui.add_space(8.0);
+        let (sep, _) = ui.allocate_exact_size(vec2(w, 2.0), Sense::hover());
+        ui.painter().line_segment(
+            [pos2(sep.min.x, sep.center().y), pos2(sep.max.x, sep.center().y)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 200, 102, 34)),
+        );
         ui.add_space(6.0);
 
-        // 2. Color (8 Free-RGB Zones + Custom 2D HSV Square + Hue Bar + Hex + Quick Swatches)
-        draw_section_heading(ui, "Color");
+        // Pinned Color Section (Zone Selector + Circular Swatches + HSV & Hex Picker)
+        draw_section_heading(ui, "COLOR Y TONALIDAD");
         ui.add_space(4.0);
 
         let z_cols = 4_usize;
@@ -615,7 +998,7 @@ impl SkinStudioState {
             ui.add_space(4.0);
         }
 
-        ui.add_space(2.0);
+        ui.add_space(3.0);
 
         let current_rgb = self.color_zone.get_rgb(skin);
         let mut hsv = self.builder_hsv;
@@ -624,14 +1007,14 @@ impl SkinStudioState {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if draw_hsv_picker(ui, "builder_hsv", &mut hsv, vec2(118.0, 90.0), 12.0) {
+            if draw_hsv_picker(ui, "builder_hsv", &mut hsv, vec2(114.0, 82.0), 12.0) {
                 picked_rgb = Some(hsv_to_rgb(hsv[0], hsv[1], hsv[2]));
             }
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = 5.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    draw_color_preview_chip(ui, current_rgb, vec2(24.0, 24.0));
+                    draw_color_preview_chip(ui, current_rgb, vec2(22.0, 22.0));
                     let hex_box_w = (w - 196.0).max(84.0);
                     if draw_hex_input(ui, "builder_hex_in", &mut hex, hex_box_w)
                         && let Some(parsed) = parse_hex(&hex)
@@ -643,12 +1026,10 @@ impl SkinStudioState {
 
                 let quick_list = quick_swatches_for_zone(self.color_zone);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     for &(label, rgb) in quick_list {
                         let is_sel = current_rgb == rgb;
-                        if ui_theme::color_swatch(ui, rgb, is_sel, vec2(24.0, 20.0), label)
-                            .clicked()
-                        {
+                        if draw_circular_swatch(ui, rgb, is_sel, label).clicked() {
                             hsv = rgb_to_hsv(rgb);
                             picked_rgb = Some(rgb);
                         }
@@ -663,81 +1044,6 @@ impl SkinStudioState {
         if let Some(new_rgb) = picked_rgb {
             self.color_zone.set_rgb(skin, new_rgb);
             self.builder_hex = format_hex(new_rgb);
-            self.rebuild_procedural_canvas(skin);
-            out.config_changed = true;
-            out.live_rgba_changed = true;
-        }
-
-        ui.add_space(8.0);
-
-        // 3. Hair (7 styles)
-        draw_section_heading(ui, "Hair");
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-            for &style in HairStyle::ALL {
-                if draw_compact_pill(ui, style.label(), skin.hair_style == style).clicked() {
-                    skin.hair_style = style;
-                    skin.preset = SkinPreset::Custom;
-                    skin.custom_skin_path.clear();
-                    self.rebuild_procedural_canvas(skin);
-                    out.config_changed = true;
-                    out.live_rgba_changed = true;
-                }
-            }
-        });
-
-        ui.add_space(8.0);
-
-        // 4. Outfit (6 styles)
-        draw_section_heading(ui, "Outfit");
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-            for &style in OutfitStyle::ALL {
-                if draw_compact_pill(ui, style.label(), skin.outfit_style == style).clicked() {
-                    skin.outfit_style = style;
-                    skin.preset = SkinPreset::Custom;
-                    skin.custom_skin_path.clear();
-                    self.rebuild_procedural_canvas(skin);
-                    out.config_changed = true;
-                    out.live_rgba_changed = true;
-                }
-            }
-        });
-
-        ui.add_space(8.0);
-
-        // 5. Eyes (4 styles)
-        draw_section_heading(ui, "Eyes");
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-            for &style in EyeStyle::ALL {
-                if draw_compact_pill(ui, style.label(), skin.eye_style == style).clicked() {
-                    skin.eye_style = style;
-                    skin.preset = SkinPreset::Custom;
-                    skin.custom_skin_path.clear();
-                    self.rebuild_procedural_canvas(skin);
-                    out.config_changed = true;
-                    out.live_rgba_changed = true;
-                }
-            }
-        });
-
-        ui.add_space(8.0);
-
-        // 6. Details (4 custom toggle switches)
-        draw_section_heading(ui, "Details");
-        ui.add_space(2.0);
-        let mut toggle_dirty = false;
-        toggle_dirty |= ui_theme::toggle_switch(ui, "Scarf", &mut skin.show_scarf).changed();
-        toggle_dirty |= ui_theme::toggle_switch(ui, "Glasses", &mut skin.show_glasses).changed();
-        toggle_dirty |= ui_theme::toggle_switch(ui, "Backpack", &mut skin.show_backpack).changed();
-        toggle_dirty |= ui_theme::toggle_switch(ui, "Slim Arms", &mut skin.slim_arms).changed();
-        if toggle_dirty {
-            skin.preset = SkinPreset::Custom;
-            skin.custom_skin_path.clear();
             self.rebuild_procedural_canvas(skin);
             out.config_changed = true;
             out.live_rgba_changed = true;
@@ -1417,22 +1723,44 @@ impl SkinStudioState {
     }
 
     // ========================================================================
-    // FLOATING BOTTOM-RIGHT 3D TURNTABLE HUD PILL
+    // FLOATING BOTTOM-RIGHT 3D TURNTABLE HUD & SAVE BAR
     // ========================================================================
 
-    fn draw_turntable_hud_strip(&mut self, ctx: &egui::Context) {
+    fn draw_turntable_hud_strip(
+        &mut self,
+        ctx: &egui::Context,
+        skin: &mut PlayerSkinConfig,
+        out: &mut SkinStudioOutput,
+    ) {
         egui::Area::new(egui::Id::new("tessera_skin_turntable_hud"))
             .movable(false)
             .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -16.0))
             .show(ctx, |ui| {
                 let resp = egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            // Camera focus: Body | Face | Back
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            // Rotation: ◀ | Giro | ▶
+                            if ui_theme::action_button(ui, "◀", false, vec2(26.0, 26.0)).clicked() {
+                                self.turntable_yaw -= 0.45;
+                                self.auto_spin = false;
+                            }
+                            if draw_compact_pill(ui, "Giro", self.auto_spin).clicked() {
+                                self.auto_spin = !self.auto_spin;
+                            }
+                            if ui_theme::action_button(ui, "▶", false, vec2(26.0, 26.0)).clicked() {
+                                self.turntable_yaw += 0.45;
+                                self.auto_spin = false;
+                            }
+                            ui.label(
+                                egui::RichText::new("·")
+                                    .font(ui_theme::font_regular(12.0))
+                                    .color(ui_theme::with_alpha(ui_theme::HUESO_DIM, 115)),
+                            );
+                            // Camera focus: Cuerpo | Rostro | Espalda
                             for &mode in TurntableCameraMode::ALL {
-                                if draw_compact_pill(ui, mode.label(), self.camera_mode == mode)
+                                if draw_compact_pill(ui, mode.label_es(), self.camera_mode == mode)
                                     .clicked()
                                 {
                                     self.camera_mode = mode;
@@ -1456,9 +1784,9 @@ impl SkinStudioState {
                                     .font(ui_theme::font_regular(12.0))
                                     .color(ui_theme::with_alpha(ui_theme::HUESO_DIM, 115)),
                             );
-                            // Held preview: Empty | Lantern | Grass
+                            // Held preview: Mano | Palo | Farol | Pasto
                             for &item in TurntableHeldPreview::ALL {
-                                if draw_compact_pill(ui, item.label(), self.held_preview == item)
+                                if draw_compact_pill(ui, item.label_es(), self.held_preview == item)
                                     .clicked()
                                 {
                                     self.held_preview = item;
@@ -1469,17 +1797,32 @@ impl SkinStudioState {
                                     .font(ui_theme::font_regular(12.0))
                                     .color(ui_theme::with_alpha(ui_theme::HUESO_DIM, 115)),
                             );
-                            // Rotation: ◀ | Spin | ▶
-                            if ui_theme::action_button(ui, "◀", false, vec2(24.0, 22.0)).clicked() {
-                                self.turntable_yaw -= 0.45;
-                                self.auto_spin = false;
+                            // Randomize | Reset | Primary Guardar CTA
+                            if ui_theme::action_button(ui, "Azar", false, vec2(52.0, 26.0))
+                                .clicked()
+                            {
+                                self.randomize_counter = self.randomize_counter.wrapping_add(1);
+                                let seed = 0x7E55_E2A1_u64
+                                    ^ self.randomize_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                                skin.randomize(seed);
+                                self.sync_from_config(skin);
+                                out.config_changed = true;
+                                out.live_rgba_changed = true;
                             }
-                            if draw_compact_pill(ui, "Spin", self.auto_spin).clicked() {
-                                self.auto_spin = !self.auto_spin;
+                            if ui_theme::action_button(ui, "Restablecer", false, vec2(88.0, 26.0))
+                                .clicked()
+                            {
+                                *skin = PlayerSkinConfig::default();
+                                self.sync_from_config(skin);
+                                self.turntable_yaw = 0.24;
+                                self.status_message =
+                                    Some(("Restablecido al predeterminado".to_string(), false));
+                                out.config_changed = true;
+                                out.live_rgba_changed = true;
                             }
-                            if ui_theme::action_button(ui, "▶", false, vec2(24.0, 22.0)).clicked() {
-                                self.turntable_yaw += 0.45;
-                                self.auto_spin = false;
+                            if ui_theme::cta_button(ui, "GUARDAR", vec2(96.0, 28.0)).clicked() {
+                                out.config_changed = true;
+                                out.close_requested = true;
                             }
                         });
                     });
@@ -1491,8 +1834,8 @@ impl SkinStudioState {
                     &bg,
                     resp.response.rect,
                     6.0,
-                    ui_theme::with_alpha(ui_theme::BASALTO, 218),
-                    ui_theme::BORDER_SUBTLE,
+                    Color32::from_rgba_unmultiplied(15, 22, 30, 234),
+                    Color32::from_rgba_unmultiplied(245, 200, 102, 52),
                     None,
                 );
             });
@@ -2262,6 +2605,135 @@ fn draw_zone_chip(
     resp
 }
 
+fn draw_style_tile(
+    ui: &mut Ui,
+    label: &str,
+    is_none: bool,
+    accent_rgb: [u8; 3],
+    active: bool,
+    size: Vec2,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same(6);
+        let gold = Color32::from_rgb(245, 200, 102);
+        let (fill, border, bw) = if active {
+            (
+                Color32::from_rgba_unmultiplied(245, 200, 102, 24),
+                gold,
+                1.5_f32,
+            )
+        } else if resp.hovered() {
+            (
+                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                1.0_f32,
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(24, 34, 46, 210),
+                ui_theme::BORDER_SUBTLE,
+                1.0_f32,
+            )
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter()
+            .rect_stroke(rect, radius, Stroke::new(bw, border), StrokeKind::Inside);
+
+        let icon_center = pos2(rect.center().x, rect.min.y + size.y * 0.36);
+        if is_none {
+            let d = 7.0_f32;
+            let stroke = Stroke::new(2.2_f32, ui_theme::HUESO_DIM);
+            ui.painter()
+                .line_segment([icon_center - vec2(d, d), icon_center + vec2(d, d)], stroke);
+            ui.painter().line_segment(
+                [icon_center + vec2(-d, d), icon_center + vec2(d, -d)],
+                stroke,
+            );
+        } else {
+            let col = Color32::from_rgb(accent_rgb[0], accent_rgb[1], accent_rgb[2]);
+            let badge = Rect::from_center_size(icon_center, vec2(26.0, 14.0));
+            ui.painter().rect_filled(badge, CornerRadius::same(4), col);
+            ui.painter().rect_stroke(
+                badge,
+                CornerRadius::same(4),
+                Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
+                StrokeKind::Inside,
+            );
+        }
+
+        if active {
+            let chk_center = pos2(rect.center().x, rect.min.y + 10.0);
+            ui.painter()
+                .circle_filled(chk_center, 6.5, ui_theme::PATINA);
+            ui.painter().line_segment(
+                [chk_center + vec2(-3.0, 0.2), chk_center + vec2(-0.5, 2.6)],
+                Stroke::new(1.5_f32, ui_theme::BASALTO_DEEP),
+            );
+            ui.painter().line_segment(
+                [chk_center + vec2(-0.5, 2.6), chk_center + vec2(3.2, -2.2)],
+                Stroke::new(1.5_f32, ui_theme::BASALTO_DEEP),
+            );
+        }
+
+        ui.painter().text(
+            pos2(rect.center().x, rect.max.y - 11.0),
+            Align2::CENTER_CENTER,
+            label,
+            if active {
+                ui_theme::font_semibold(10.0)
+            } else {
+                ui_theme::font_regular(10.0)
+            },
+            if active { ui_theme::HUESO } else { ui_theme::HUESO_DIM },
+        );
+    }
+    resp
+}
+
+fn draw_circular_swatch(
+    ui: &mut Ui,
+    rgb: [u8; 3],
+    selected: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(21.0, 21.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let center = rect.center();
+        let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        if selected {
+            ui.painter().circle_stroke(
+                center,
+                9.8,
+                Stroke::new(2.0_f32, Color32::from_rgb(245, 200, 102)),
+            );
+        } else if resp.hovered() {
+            ui.painter().circle_stroke(
+                center,
+                9.6,
+                Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(241, 233, 214, 150)),
+            );
+        }
+        ui.painter().circle_filled(center, 7.6, col);
+        ui.painter().circle_stroke(
+            center,
+            7.6,
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+        );
+    }
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
 /// Custom hand-painted 2D HSV Saturation/Value square + Vertical Hue Bar (`Mesh`-shaded, zero popup).
 fn draw_hsv_picker(
     ui: &mut Ui,
@@ -2652,6 +3124,8 @@ mod tests {
         assert_eq!(TurntableCameraMode::FullBody.label(), "Body");
         assert_eq!(TurntableCameraMode::HeadCloseUp.label(), "Face");
         assert_eq!(TurntableCameraMode::BackView.label(), "Back");
+        assert_eq!(TurntableHeldPreview::Stick.label(), "Stick");
+        assert_eq!(TurntableHeldPreview::Stick.label_es(), "Palo");
 
         for rgb in [[165, 217, 194], [186, 156, 119], [239, 150, 111], [16, 22, 24]] {
             let [h, s, v] = rgb_to_hsv(rgb);

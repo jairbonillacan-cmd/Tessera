@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod block_icons;
 #[allow(dead_code)]
 mod brand;
@@ -14,12 +16,12 @@ use block_icons::BlockIconCache;
 use brand::{load_tessera_window_icon, BrandTextures};
 use chat::{execute_chat_line, ChatState};
 use devand_audio::{AudioEngine, SoundMaterial};
-use devand_core::config::{FpsLimit, GameSettings};
+use devand_core::config::{FpsLimit, GameSettings, SkinPreset};
 use devand_core::launch::LaunchOptions;
 use devand_core::paths::AppPaths;
 use devand_core::time::{FixedTimestep, FrameMetrics};
 use devand_core::world_meta::{
-    create_world_with_mode, ensure_default_world, list_worlds, GameMode,
+    create_world_with_mode, delete_world, ensure_default_world, list_worlds, GameMode,
 };
 use devand_core::{ENGINE_NAME, ENGINE_VERSION, GAME_NAME, SIM_TICK_HZ, STUDIO_NAME};
 use devand_physics::{controller::CameraMatrices, CameraMode, MoveInput};
@@ -28,7 +30,7 @@ use devand_render::{
 };
 use devand_voxel::{BlockId, EmitterLight};
 use glam::{Mat4, Vec3};
-use inventory::{InventoryState, HOTBAR_SIZE};
+use inventory::{InventoryState, SlotTarget, HOTBAR_SIZE};
 use keybind::{keycode_to_str, pretty_key_name, ControlAction};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use skin_studio::{SkinStudioState, SkinStudioTab, TurntableCameraMode, TurntableHeldPreview};
@@ -36,7 +38,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tessera_sim::{SimSoundEvent, TesseraSim, FLAT_SURFACE_Y};
+use tessera_sim::{ItemStack, SimSoundEvent, TesseraSim, BACKPACK_SLOTS, FLAT_SURFACE_Y, MAX_ITEM_STACK};
 use tracing::{error, info};
 use ui::{draw_client_ui, ClientUiState, MenuSubPanel, ScreenState, SettingsTab, UiAction};
 use winit::application::ApplicationHandler;
@@ -82,6 +84,31 @@ fn consume_pixel_scroll(accum: &mut f32, delta_px: f32) -> i32 {
         steps -= 1;
     }
     steps
+}
+
+/// Accumulates wheel notches (`±1.0`) and fractional Windows Precision Touchpad `LineDelta`
+/// scroll events, resetting opposite-sign residue immediately on direction reversal.
+fn consume_line_scroll(accum: &mut f32, delta_lines: f32) -> i32 {
+    if !delta_lines.is_finite() || delta_lines.abs() < 1e-4 {
+        return 0;
+    }
+    if *accum * delta_lines < 0.0 {
+        *accum = 0.0;
+    }
+    *accum += delta_lines;
+    if accum.abs() < 0.95 {
+        return 0;
+    }
+    let raw = if *accum > 0.0 {
+        (*accum + 0.05).floor() as i32
+    } else {
+        (*accum - 0.05).ceil() as i32
+    };
+    *accum = (*accum - raw as f32).clamp(-0.94, 0.94);
+    if accum.abs() < 0.06 {
+        *accum = 0.0;
+    }
+    raw
 }
 
 /// Builds a flattering showcase camera for the Live 3D Turntable Skin Studio across
@@ -187,10 +214,123 @@ fn ensure_macos_local_vulkan_env(root_dir: &std::path::Path) {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn find_windows_layers_dir(sdk_root: &std::path::Path) -> Option<PathBuf> {
+    for sub in ["Bin", "bin"] {
+        let candidate = sdk_root.join(sub);
+        if candidate.join("VkLayer_khronos_validation.json").is_file() {
+            return Some(candidate);
+        }
+    }
+    let explicit = sdk_root.join("share").join("vulkan").join("explicit_layer.d");
+    if explicit.join("VkLayer_khronos_validation.json").is_file() {
+        return Some(explicit);
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn has_windows_vulkan_sdk_files(sdk_root: &std::path::Path) -> bool {
+    for sub in ["Bin", "bin"] {
+        let dir = sdk_root.join(sub);
+        if dir.join("vulkan-1.dll").is_file()
+            || dir.join("slangc.exe").is_file()
+            || dir.join("VkLayer_khronos_validation.json").is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves workspace-local `tools/vulkan`, `$VULKAN_SDK`, or the newest LunarG `C:\VulkanSDK\<ver>`
+/// along with its explicit validation layer directory on Windows.
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_vulkan_sdk_and_layers(
+    root_dir: &std::path::Path,
+    env_sdk: Option<&str>,
+    system_sdk_parent: &std::path::Path,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    let local_sdk = root_dir.join("tools").join("vulkan");
+    if local_sdk.is_dir() && has_windows_vulkan_sdk_files(&local_sdk) {
+        let layers = find_windows_layers_dir(&local_sdk);
+        return Some((local_sdk, layers));
+    }
+
+    if let Some(sdk) = env_sdk.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(sdk);
+        if p.is_dir() {
+            let layers = find_windows_layers_dir(&p);
+            return Some((p, layers));
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(system_sdk_parent) {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && has_windows_vulkan_sdk_files(p))
+            .collect();
+        versions.sort();
+        if let Some(latest) = versions.pop() {
+            let layers = find_windows_layers_dir(&latest);
+            return Some((latest, layers));
+        }
+    }
+    None
+}
+
+/// Configures `VULKAN_SDK` and `VK_LAYER_PATH` on Windows from `tools/vulkan` or installed
+/// LunarG Vulkan SDKs without touching `VK_ICD_FILENAMES` (preserving hardware GPU ICD discovery).
+#[cfg(target_os = "windows")]
+fn ensure_windows_local_vulkan_env(root_dir: &std::path::Path) {
+    let env_sdk = std::env::var("VULKAN_SDK").ok();
+    let Some((sdk, layers_opt)) = resolve_windows_vulkan_sdk_and_layers(
+        root_dir,
+        env_sdk.as_deref(),
+        std::path::Path::new(r"C:\VulkanSDK"),
+    ) else {
+        return;
+    };
+    let using_local_sdk = sdk == root_dir.join("tools").join("vulkan");
+    let has_valid_sdk =
+        std::env::var_os("VULKAN_SDK").is_some_and(|v| std::path::Path::new(&v).is_dir());
+    if using_local_sdk || !has_valid_sdk {
+        // SAFETY: Called strictly at single-threaded process startup in `main()` prior to
+        // initializing tracing, rayon, audio, or winit.
+        unsafe {
+            std::env::set_var("VULKAN_SDK", &sdk);
+        }
+    }
+    if let Some(layers) = layers_opt {
+        let has_valid_layers =
+            std::env::var_os("VK_LAYER_PATH").is_some_and(|v| std::path::Path::new(&v).is_dir());
+        if !has_valid_layers {
+            unsafe {
+                std::env::set_var("VK_LAYER_PATH", &layers);
+            }
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(dwProcessId: u32) -> i32;
+        }
+        // Attach to parent terminal stdout/stderr when invoked from CLI; silent no-op from Explorer/Launcher.
+        unsafe {
+            let _ = AttachConsole(0xFFFF_FFFF);
+        }
+    }
+
     let paths = AppPaths::discover();
     #[cfg(target_os = "macos")]
     ensure_macos_local_vulkan_env(&paths.root_dir);
+    #[cfg(target_os = "windows")]
+    ensure_windows_local_vulkan_env(&paths.root_dir);
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -392,13 +532,26 @@ fn main() -> anyhow::Result<()> {
     let open_skin_menu = cli_args.iter().any(|a| a == "--open-skin-menu");
     let open_skin_painter = cli_args.iter().any(|a| a == "--open-skin-painter");
     let open_skin_library = cli_args.iter().any(|a| a == "--open-skin-library");
+    let open_worlds = cli_args.iter().any(|a| a == "--open-worlds");
+    let open_create_world = cli_args.iter().any(|a| a == "--open-create-world");
     let open_settings = cli_args.iter().any(|a| a == "--open-settings");
     let open_audio_settings = cli_args.iter().any(|a| a == "--open-audio-settings");
     let open_inventory = cli_args.iter().any(|a| a == "--open-inventory");
     let open_pause = cli_args.iter().any(|a| a == "--open-pause");
+    if let Some(slug) = cli_args
+        .iter()
+        .position(|a| a == "--skin-preset")
+        .and_then(|pos| cli_args.get(pos + 1))
+    {
+        if let Some(preset) = SkinPreset::from_cli_slug(slug) {
+            settings.player_skin.apply_preset(preset);
+        }
+    }
     let any_direct_screen = open_skin_menu
         || open_skin_painter
         || open_skin_library
+        || open_worlds
+        || open_create_world
         || open_settings
         || open_audio_settings
         || open_inventory
@@ -410,6 +563,8 @@ fn main() -> anyhow::Result<()> {
             && !(open_skin_menu
                 || open_skin_painter
                 || open_skin_library
+                || open_worlds
+                || open_create_world
                 || open_settings
                 || open_audio_settings),
         settings.show_debug_hud,
@@ -432,6 +587,12 @@ fn main() -> anyhow::Result<()> {
         ui_state.sub_panel = MenuSubPanel::SkinStudio;
         skin_studio.active_tab = SkinStudioTab::Builder;
         skin_studio.camera_mode = TurntableCameraMode::FullBody;
+    } else if open_create_world {
+        ui_state.screen = ScreenState::MainMenu;
+        ui_state.sub_panel = MenuSubPanel::CreateWorld;
+    } else if open_worlds {
+        ui_state.screen = ScreenState::MainMenu;
+        ui_state.sub_panel = MenuSubPanel::Worlds;
     } else if open_audio_settings {
         ui_state.screen = ScreenState::MainMenu;
         ui_state.sub_panel = MenuSubPanel::Settings;
@@ -439,7 +600,7 @@ fn main() -> anyhow::Result<()> {
     } else if open_settings {
         ui_state.screen = ScreenState::MainMenu;
         ui_state.sub_panel = MenuSubPanel::Settings;
-        ui_state.settings_tab = SettingsTab::Graphics;
+        ui_state.settings_tab = SettingsTab::General;
     } else if open_pause {
         ui_state.screen = ScreenState::Paused;
         ui_state.sub_panel = MenuSubPanel::Home;
@@ -464,18 +625,20 @@ fn main() -> anyhow::Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut inventory = InventoryState::default();
-    inventory.is_story_mode = sim.game_mode().is_story();
-    inventory.survival_counts = sim.all_survival_counts();
-    ui_state.new_world_game_mode = sim.game_mode();
     if let Some(pos) = cli_args.iter().position(|a| a == "--hold-block") {
         if let Some(key) = cli_args.get(pos + 1) {
             if key.eq_ignore_ascii_case("air") || key.eq_ignore_ascii_case("empty") {
-                inventory.assign_slot(sim.selected_slot, BlockId::AIR);
-            } else if let Some(blk) = BlockId::from_key(key) {
-                inventory.assign_slot(sim.selected_slot, blk);
+                sim.set_hotbar_slot(sim.selected_slot, None);
+            } else if let Some(blk) = BlockId::parse_id_or_name(key) {
+                sim.set_hotbar_slot(
+                    sim.selected_slot,
+                    ItemStack::sanitized(blk, if sim.game_mode().is_story() { 8 } else { 1 }),
+                );
             }
         }
     }
+    inventory.sync_from_sim(&sim);
+    ui_state.new_world_game_mode = sim.game_mode();
     if open_inventory {
         inventory.open();
     }
@@ -508,6 +671,7 @@ fn main() -> anyhow::Result<()> {
         keys_down: HashSet::new(),
         mouse_delta: (0.0, 0.0),
         scroll_pixel_accum: 0.0,
+        scroll_line_accum: 0.0,
         turntable_dragging: false,
         last_cursor_x: None,
         rmb_held: false,
@@ -569,6 +733,8 @@ struct TesseraApp {
     mouse_delta: (f32, f32),
     /// Smooth pixel-scroll accumulator for macOS trackpads / Magic Mouse (`24 logical px` per hotbar slot).
     scroll_pixel_accum: f32,
+    /// Line-scroll accumulator for notched wheels and Windows Precision Touchpad fractional `LineDelta`.
+    scroll_line_accum: f32,
     /// Active left-drag state inside the open right-side Live 3D Skin Turntable viewport.
     turntable_dragging: bool,
     last_cursor_x: Option<f32>,
@@ -636,7 +802,7 @@ impl TesseraApp {
 
     #[inline]
     fn selected_block(&self) -> BlockId {
-        self.inventory.effective_held_block(self.sim.selected_slot)
+        self.sim.selected_held_block()
     }
 
     fn sync_audio_volumes(&self) {
@@ -669,8 +835,7 @@ impl TesseraApp {
 
     fn apply_game_mode(&mut self, mode: GameMode, notify: bool) {
         self.sim.set_game_mode(mode);
-        self.inventory.is_story_mode = mode.is_story();
-        self.inventory.survival_counts = self.sim.all_survival_counts();
+        self.inventory.sync_from_sim(&self.sim);
         self.settings.preferred_game_mode = mode;
         self.ui_state.new_world_game_mode = mode;
         if self.auto_capture_path.is_none() {
@@ -679,18 +844,77 @@ impl TesseraApp {
         }
         if notify {
             self.ui_state.notify(if mode.is_story() {
-                "Story Mode"
+                "Modo Historia"
             } else {
-                "Freeplay Mode"
+                "Modo Libre"
             });
         }
     }
 
     fn sync_inventory_survival(&mut self) {
-        self.inventory.is_story_mode = self.sim.game_mode().is_story();
-        self.inventory.survival_counts = self.sim.all_survival_counts();
-        for &block in inventory::inventory_catalog() {
-            self.inventory.set_count(block, self.sim.block_count(block));
+        self.inventory.sync_from_sim(&self.sim);
+    }
+
+    fn quick_move_inventory_slot(&mut self, target: SlotTarget) {
+        let Some(mut moving) = (match target {
+            SlotTarget::Hotbar(i) => self.sim.hotbar_slot(i),
+            SlotTarget::Backpack(i) => self.sim.backpack_slot(i),
+        }) else {
+            return;
+        };
+
+        let dst_range: std::ops::Range<usize> = match target {
+            SlotTarget::Hotbar(_) => 0..BACKPACK_SLOTS,
+            SlotTarget::Backpack(_) => 0..HOTBAR_SIZE,
+        };
+        let to_hotbar = matches!(target, SlotTarget::Backpack(_));
+
+        for dst_idx in dst_range.clone() {
+            if moving.count == 0 {
+                break;
+            }
+            let cur = if to_hotbar {
+                self.sim.hotbar_slot(dst_idx)
+            } else {
+                self.sim.backpack_slot(dst_idx)
+            };
+            if let Some(mut dst) = cur {
+                if dst.item == moving.item && dst.count < MAX_ITEM_STACK {
+                    let take = (MAX_ITEM_STACK - dst.count).min(moving.count);
+                    dst.count += take;
+                    moving.count -= take;
+                    if to_hotbar {
+                        self.sim.set_hotbar_slot(dst_idx, Some(dst));
+                    } else {
+                        self.sim.set_backpack_slot(dst_idx, Some(dst));
+                    }
+                }
+            }
+        }
+        for dst_idx in dst_range {
+            if moving.count == 0 {
+                break;
+            }
+            let cur = if to_hotbar {
+                self.sim.hotbar_slot(dst_idx)
+            } else {
+                self.sim.backpack_slot(dst_idx)
+            };
+            if cur.is_none() {
+                let take = moving.count.min(MAX_ITEM_STACK);
+                let placed = ItemStack::sanitized(moving.item, take);
+                moving.count -= take;
+                if to_hotbar {
+                    self.sim.set_hotbar_slot(dst_idx, placed);
+                } else {
+                    self.sim.set_backpack_slot(dst_idx, placed);
+                }
+            }
+        }
+        let rem_stack = ItemStack::sanitized(moving.item, moving.count);
+        match target {
+            SlotTarget::Hotbar(i) => self.sim.set_hotbar_slot(i, rem_stack),
+            SlotTarget::Backpack(i) => self.sim.set_backpack_slot(i, rem_stack),
         }
     }
 
@@ -772,6 +996,7 @@ impl TesseraApp {
 
         let chips = self.sim.drain_break_chips();
         let sparks = self.sim.drain_hit_sparks();
+        let leaves = self.sim.drain_falling_leaves();
         if let Some(renderer) = &mut self.renderer {
             for chip in chips {
                 renderer.spawn_block_shatter_fluid(
@@ -793,6 +1018,16 @@ impl TesseraApp {
                     spark.normal,
                     spark.face_tiles,
                     spark.sky_light,
+                );
+            }
+            for leaf in leaves {
+                renderer.spawn_falling_leaves(
+                    leaf.pos,
+                    leaf.tile,
+                    leaf.sky_light,
+                    leaf.floor_y,
+                    leaf.water_surface_y,
+                    leaf.count as usize,
                 );
             }
         }
@@ -822,6 +1057,7 @@ impl TesseraApp {
         self.fly_toggle_just_pressed = false;
         let _ = self.sim.drain_sound_events();
         let _ = self.sim.drain_break_chips();
+        let _ = self.sim.drain_falling_leaves();
         self.audio.set_paused(true);
         self.audio.set_underwater(false);
         self.set_cursor_locked(false);
@@ -851,6 +1087,7 @@ impl TesseraApp {
             return;
         }
         self.chat.close();
+        self.sync_inventory_survival();
         self.inventory.open();
         self.audio.play_inventory_toggle(true);
         self.keys_down.clear();
@@ -863,7 +1100,13 @@ impl TesseraApp {
 
     fn close_inventory(&mut self) {
         let was_open = self.inventory.open;
-        self.inventory.close();
+        if let Some(held) = self.inventory.close() {
+            let rem = self.sim.add_item_to_inventory(held.item, held.count);
+            if rem > 0 {
+                self.sim.spawn_thrown_drop(held.item, rem);
+            }
+            self.sync_inventory_survival();
+        }
         if was_open {
             self.audio.play_inventory_toggle(false);
         }
@@ -952,6 +1195,17 @@ impl TesseraApp {
                     self.paused_alpha = 0.0;
                     self.mouse_delta = (0.0, 0.0);
                     self.ui_state.notify("World reset");
+                }
+                UiAction::DeleteWorld(world_id) => {
+                    self.audio.play_ui_click();
+                    if world_id == self.sim.world_meta.id {
+                        self.ui_state.notify("No puedes eliminar el mundo activo");
+                    } else if let Err(e) = delete_world(&self.paths.worlds_dir, &world_id) {
+                        self.ui_state.notify(format!("Error al eliminar: {e}"));
+                    } else {
+                        self.ui_state.selected_world_id = Some(self.sim.world_meta.id.clone());
+                        self.ui_state.notify("Mundo eliminado");
+                    }
                 }
                 UiAction::SwitchWorld(meta) => {
                     self.audio.play_ui_click();
@@ -1057,6 +1311,7 @@ impl TesseraApp {
                         self.sync_renderer_quality();
                         let _ = self.settings.save(&self.paths.settings_file);
                     }
+                    self.sync_inventory_survival();
                     self.chat.close();
                     self.keys_down.clear();
                     self.mouse_delta = (0.0, 0.0);
@@ -1070,12 +1325,25 @@ impl TesseraApp {
                 UiAction::CloseInventory => {
                     self.close_inventory();
                 }
-                UiAction::SelectHotbarSlot(slot) => {
-                    let clamped = slot.min(HOTBAR_SIZE - 1);
-                    self.sim.selected_slot = clamped;
-                    self.equip_dip = 1.0;
-                    self.ui_state.bump_hotbar_label();
+                UiAction::InventorySetHotbar { slot, stack } => {
+                    self.sim.set_hotbar_slot(slot, stack);
+                    self.sync_inventory_survival();
                     self.audio.play_hotbar_tick();
+                }
+                UiAction::InventorySetBackpack { slot, stack } => {
+                    self.sim.set_backpack_slot(slot, stack);
+                    self.sync_inventory_survival();
+                    self.audio.play_hotbar_tick();
+                }
+                UiAction::InventoryQuickMove(target) => {
+                    self.quick_move_inventory_slot(target);
+                    self.sync_inventory_survival();
+                    self.audio.play_hotbar_tick();
+                }
+                UiAction::InventoryDropStack(stack) => {
+                    self.sim.spawn_thrown_drop(stack.item, stack.count);
+                    self.sync_inventory_survival();
+                    self.dispatch_sim_events();
                 }
                 UiAction::UiClick => {
                     self.audio.play_ui_click();
@@ -1383,13 +1651,14 @@ impl TesseraApp {
         // Menu/Intro scenic showcase orbits gently on `real_elapsed`;
         // Playing AND Paused strictly use `self.world_elapsed` (100% frozen while Paused!).
         let skin_turntable_open = self.ui_state.is_skin_studio_open();
+        let home_explorer_open = self.ui_state.is_home_menu_open();
         if skin_turntable_open {
             if self.skin_studio.auto_spin && !self.turntable_dragging {
                 self.skin_studio.turntable_yaw = (self.skin_studio.turntable_yaw
                     + clamped_dt * 0.55)
                     .rem_euclid(std::f32::consts::TAU);
             }
-        } else {
+        } else if !home_explorer_open {
             self.turntable_dragging = false;
         }
         let render_elapsed = if matches!(
@@ -1407,22 +1676,56 @@ impl TesseraApp {
             let mut extra_lights: Vec<EmitterLight> = Vec::with_capacity(2);
 
             let (camera, shadow_focus, wireframe_selection, avatar, fp_held_item) =
-                if skin_turntable_open {
-                    // Main-Menu-only Live 3D Turntable Showcase on the sunlit south clearing trail,
+                if skin_turntable_open || home_explorer_open {
+                    // Main-Menu Live 3D Showcase on the sunlit south clearing trail,
                     // with the Mossy Archway Pavilion & birch grove framing the backdrop.
-                    let feet_pos = Vec3::new(-0.35, FLAT_SURFACE_Y as f32, 8.2);
+                    let feet_pos = if home_explorer_open {
+                        Vec3::new(-0.35, FLAT_SURFACE_Y as f32, 9.25)
+                    } else {
+                        Vec3::new(-0.35, FLAT_SURFACE_Y as f32, 8.2)
+                    };
                     let look_dir_xz = Vec3::new(-0.18, 0.0, -0.984);
-                    let (cam, base_facing_yaw) = build_skin_turntable_camera(
+                    let (mut cam, base_facing_yaw) = build_skin_turntable_camera(
                         feet_pos,
                         look_dir_xz,
                         aspect,
-                        self.skin_studio.camera_mode,
+                        if home_explorer_open {
+                            TurntableCameraMode::FullBody
+                        } else {
+                            self.skin_studio.camera_mode
+                        },
                     );
-                    let yaw = base_facing_yaw + self.skin_studio.turntable_yaw;
-                    let preview_held = match self.skin_studio.held_preview {
-                        TurntableHeldPreview::None => BlockId::AIR,
-                        TurntableHeldPreview::Lantern => BlockId::AMBER_LANTERN,
-                        TurntableHeldPreview::Grass => BlockId::GRASS,
+                    if home_explorer_open {
+                        // Gentle heroic framing slightly right of center in full afternoon sunlight!
+                        let eye = feet_pos + Vec3::new(0.28, 1.32, 3.05);
+                        let target = feet_pos + Vec3::new(-0.46, 0.98, 0.0);
+                        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+                        let mut proj =
+                            Mat4::perspective_rh(46.0_f32.to_radians(), aspect.max(0.5), 0.1, 1200.0);
+                        proj.y_axis.y *= -1.0;
+                        cam = CameraMatrices {
+                            eye,
+                            forward: (target - eye).normalize(),
+                            view,
+                            proj,
+                            view_proj: proj * view,
+                        };
+                    }
+                    let yaw = base_facing_yaw
+                        + if home_explorer_open {
+                            self.ui_state.home_avatar_yaw
+                        } else {
+                            self.skin_studio.turntable_yaw
+                        };
+                    let preview_held = if home_explorer_open {
+                        BlockId::AIR
+                    } else {
+                        match self.skin_studio.held_preview {
+                            TurntableHeldPreview::None => BlockId::AIR,
+                            TurntableHeldPreview::Stick => BlockId::STICK,
+                            TurntableHeldPreview::Lantern => BlockId::AMBER_LANTERN,
+                            TurntableHeldPreview::Grass => BlockId::GRASS,
+                        }
                     };
                     if preview_held == BlockId::AMBER_LANTERN {
                         extra_lights.push(EmitterLight {
@@ -1653,6 +1956,7 @@ impl TesseraApp {
                         world_pos,
                         yaw_rad,
                         scale: despawn_scale,
+                        sky_light: self.sim.voxel_world.sample_sky_light_at(world_pos),
                     });
                     if d.block == BlockId::AMBER_LANTERN || d.block == BlockId::LANTERN_POST {
                         extra_lights.push(EmitterLight {
@@ -1673,6 +1977,7 @@ impl TesseraApp {
                         world_pos,
                         yaw_rad,
                         scale: 1.0 - 0.55 * ease,
+                        sky_light: self.sim.voxel_world.sample_sky_light_at(world_pos),
                     });
                 }
             }
@@ -1921,7 +2226,9 @@ impl ApplicationHandler for TesseraApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let x = position.x as f32;
-                if self.turntable_dragging && self.ui_state.is_skin_studio_open() {
+                if self.turntable_dragging
+                    && (self.ui_state.is_skin_studio_open() || self.ui_state.is_home_menu_open())
+                {
                     if let Some(prev_x) = self.last_cursor_x {
                         let scale = self
                             .window
@@ -1929,9 +2236,15 @@ impl ApplicationHandler for TesseraApp {
                             .map(|w| w.scale_factor().max(1.0) as f32)
                             .unwrap_or(1.0);
                         let dx = (x - prev_x) / scale;
-                        self.skin_studio.turntable_yaw = (self.skin_studio.turntable_yaw
-                            + dx * 0.012)
-                            .rem_euclid(std::f32::consts::TAU);
+                        if self.ui_state.is_home_menu_open() {
+                            self.ui_state.home_avatar_yaw = (self.ui_state.home_avatar_yaw
+                                + dx * 0.012)
+                                .rem_euclid(std::f32::consts::TAU);
+                        } else {
+                            self.skin_studio.turntable_yaw = (self.skin_studio.turntable_yaw
+                                + dx * 0.012)
+                                .rem_euclid(std::f32::consts::TAU);
+                        }
                     }
                 }
                 self.last_cursor_x = Some(x);
@@ -1979,7 +2292,11 @@ impl ApplicationHandler for TesseraApp {
                     if self.ui_state.screen == ScreenState::MainMenu {
                         if fresh {
                             if code == KeyCode::Escape {
-                                self.ui_state.sub_panel = MenuSubPanel::Home;
+                                if self.ui_state.sub_panel == MenuSubPanel::CreateWorld {
+                                    self.ui_state.sub_panel = MenuSubPanel::Worlds;
+                                } else {
+                                    self.ui_state.sub_panel = MenuSubPanel::Home;
+                                }
                             } else if !self.egui_ctx.wants_keyboard_input() {
                                 if code == KeyCode::F2 {
                                     self.queue_screenshot();
@@ -2100,7 +2417,9 @@ impl ApplicationHandler for TesseraApp {
                         } else if self.matches_action(ControlAction::Jump, code) {
                             self.jump_just_pressed = true;
                         } else if !(self.keys_down.contains(&KeyCode::SuperLeft)
-                            || self.keys_down.contains(&KeyCode::SuperRight))
+                            || self.keys_down.contains(&KeyCode::SuperRight)
+                            || self.keys_down.contains(&KeyCode::AltLeft)
+                            || self.keys_down.contains(&KeyCode::AltRight))
                             && self.matches_action(ControlAction::DropItem, code)
                         {
                             let entire_stack = self.keys_down.contains(&KeyCode::ControlLeft)
@@ -2161,13 +2480,15 @@ impl ApplicationHandler for TesseraApp {
                     self.finish_intro();
                     return;
                 }
-                if self.ui_state.is_skin_studio_open()
+                if (self.ui_state.is_skin_studio_open() || self.ui_state.is_home_menu_open())
                     && !consumed_by_ui
                     && state == ElementState::Pressed
                     && button == MouseButton::Left
                 {
                     self.turntable_dragging = true;
-                    self.skin_studio.auto_spin = false;
+                    if self.ui_state.is_skin_studio_open() {
+                        self.skin_studio.auto_spin = false;
+                    }
                     return;
                 }
                 if self.ui_state.screen == ScreenState::Playing
@@ -2219,15 +2540,10 @@ impl ApplicationHandler for TesseraApp {
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => {
                         self.scroll_pixel_accum = 0.0;
-                        if y > 0.1 {
-                            1
-                        } else if y < -0.1 {
-                            -1
-                        } else {
-                            0
-                        }
+                        consume_line_scroll(&mut self.scroll_line_accum, y)
                     }
                     MouseScrollDelta::PixelDelta(pos) => {
+                        self.scroll_line_accum = 0.0;
                         let scale = self
                             .window
                             .as_ref()
@@ -2460,5 +2776,51 @@ mod tests {
             Some((base.join("tools/vulkan"), icd_file, Some(layers_dir)))
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_local_vulkan_resolver_finds_sdk_and_layers_in_tools() {
+        let base = std::env::temp_dir().join(format!(
+            "tessera_client_win_vk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin_dir = base.join("tools/vulkan/Bin");
+        let sys_root = base.join("VulkanSDK");
+        let newer_sys = sys_root.join("1.4.309.0/Bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&newer_sys).unwrap();
+        std::fs::write(bin_dir.join("vulkan-1.dll"), b"").unwrap();
+        std::fs::write(bin_dir.join("VkLayer_khronos_validation.json"), "{}").unwrap();
+        std::fs::write(newer_sys.join("vulkan-1.dll"), b"").unwrap();
+
+        let resolved = resolve_windows_vulkan_sdk_and_layers(&base, None, &sys_root);
+        assert_eq!(
+            resolved,
+            Some((base.join("tools/vulkan"), Some(bin_dir)))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn line_scroll_handles_notched_wheels_and_fractional_windows_touchpad() {
+        let mut accum = 0.0_f32;
+        assert_eq!(consume_line_scroll(&mut accum, 1.0), 1);
+        assert!(accum.abs() < 1e-4);
+        assert_eq!(consume_line_scroll(&mut accum, -1.0), -1);
+        assert!(accum.abs() < 1e-4);
+
+        // Windows Precision Touchpad fractional increments accumulate cleanly to 1 step
+        assert_eq!(consume_line_scroll(&mut accum, 0.24), 0);
+        assert_eq!(consume_line_scroll(&mut accum, 0.24), 0);
+        assert_eq!(consume_line_scroll(&mut accum, 0.24), 0);
+        assert_eq!(consume_line_scroll(&mut accum, 0.24), 1);
+        assert!(accum.abs() < 1e-4);
+
+        // Reversing direction clears positive residue before accumulating downward
+        assert_eq!(consume_line_scroll(&mut accum, 0.40), 0);
+        assert_eq!(consume_line_scroll(&mut accum, -0.50), 0);
+        assert!((accum + 0.50).abs() < 1e-4);
+        assert_eq!(consume_line_scroll(&mut accum, -0.50), -1);
     }
 }

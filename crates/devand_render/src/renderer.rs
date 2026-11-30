@@ -108,7 +108,6 @@ impl GpuPropRegion {
 struct FrameSync {
     cmd_buffer: vk::CommandBuffer,
     image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
     in_flight: vk::Fence,
     uniform_buffer: GpuBuffer,
     desc_set: vk::DescriptorSet,
@@ -204,6 +203,8 @@ pub struct TesseraRenderer {
     camera_underwater: bool,
     show_orbs: bool,
     player_sky_light: f32,
+    target_player_sky_light: f32,
+    last_sky_instant: std::time::Instant,
     shader_tier: u32,
     shadow_tier: u32,
     cloud_tier: u32,
@@ -595,10 +596,6 @@ impl TesseraRenderer {
                 ctx.device
                     .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
             };
-            let render_finished = unsafe {
-                ctx.device
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
-            };
             let in_flight = unsafe {
                 ctx.device.create_fence(
                     &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
@@ -730,7 +727,6 @@ impl TesseraRenderer {
             frames.push(FrameSync {
                 cmd_buffer: cmd_bufs[i],
                 image_available,
-                render_finished,
                 in_flight,
                 uniform_buffer,
                 desc_set,
@@ -796,6 +792,8 @@ impl TesseraRenderer {
             camera_underwater: false,
             show_orbs: false,
             player_sky_light: 1.0,
+            target_player_sky_light: 1.0,
+            last_sky_instant: std::time::Instant::now(),
             shader_tier: 2,
             shadow_tier: 3,
             cloud_tier: 3,
@@ -924,10 +922,14 @@ impl TesseraRenderer {
         self.show_orbs = show;
     }
 
-    /// Sets the propagated world skylight (`0.0..=1.0`) at the player's current world position
-    /// so the held 3D item and third-person avatar accurately darken inside sealed caves.
+    /// Sets the target propagated world skylight (`0.0..=1.0`) at the player's current world position
+    /// so held 3D items & avatar smoothly darken inside sealed caves without abrupt pops (L6).
     pub fn set_player_sky_light(&mut self, sky_light: f32) {
-        self.player_sky_light = sky_light.clamp(0.0, 1.0);
+        let clamped = sky_light.clamp(0.0, 1.0);
+        self.target_player_sky_light = clamped;
+        if self.frame_serial == 0 {
+            self.player_sky_light = clamped;
+        }
     }
 
     /// Rebuilds and uploads the 64x64 pixel-art player skin texture (`uSkinTex`, binding 6)
@@ -1100,6 +1102,26 @@ impl TesseraRenderer {
             restitution,
             density,
             water_surface_y,
+        );
+    }
+
+    /// Spawns gentle, aerodynamic fluttering 3D leaf wafers descending slowly under canopy wind sway.
+    pub fn spawn_falling_leaves(
+        &mut self,
+        world_pos: Vec3,
+        tile: u8,
+        sky_light: f32,
+        floor_y: f32,
+        water_surface_y: f32,
+        count: usize,
+    ) {
+        self.break_chips.spawn_falling_leaves(
+            world_pos,
+            tile,
+            sky_light,
+            floor_y,
+            water_surface_y,
+            count,
         );
     }
 
@@ -1528,7 +1550,6 @@ impl TesseraRenderer {
         let f_idx = self.frame_idx;
         let fence = self.frames[f_idx].in_flight;
         let image_avail = self.frames[f_idx].image_available;
-        let render_done = self.frames[f_idx].render_finished;
 
         unsafe {
             self.ctx.device.wait_for_fences(&[fence], true, u64::MAX)?;
@@ -1616,6 +1637,7 @@ impl TesseraRenderer {
         unsafe {
             self.ctx.device.reset_fences(&[fence])?;
         }
+        let render_done = self.swapchain.render_finished[image_index];
 
         // Frustum cull chunks & gather active warm emitters + extra dynamic lights (e.g. held Amber Lantern!)
         let frustum = Frustum::from_view_proj(input.camera.view_proj);
@@ -1655,6 +1677,12 @@ impl TesseraRenderer {
         } else {
             input.cloud_shadow_strength
         };
+        let now_sky = std::time::Instant::now();
+        let dt_sky = (now_sky - self.last_sky_instant).as_secs_f32().clamp(0.0, 0.1);
+        self.last_sky_instant = now_sky;
+        let sky_blend = 1.0 - (-dt_sky * 8.5).exp();
+        self.player_sky_light += (self.target_player_sky_light - self.player_sky_light) * sky_blend;
+
         let effective_bloom = if self.bloom_enabled {
             input.bloom_strength
         } else {
@@ -2949,7 +2977,6 @@ impl TesseraRenderer {
             f.chip_vbuf.destroy(&self.ctx);
             unsafe {
                 self.ctx.device.destroy_semaphore(f.image_available, None);
-                self.ctx.device.destroy_semaphore(f.render_finished, None);
                 self.ctx.device.destroy_fence(f.in_flight, None);
             }
         }

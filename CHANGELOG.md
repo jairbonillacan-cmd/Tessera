@@ -5,6 +5,43 @@ Consulta las notas desde **Novedades** en Tessera Launcher o abre el [historial 
 
 ---
 
+## [v0.1.0] — 2026-11-29 *(Integrada · Personajes estilo Hypixel, Agua estilo Minecraft, Inventario por Ranuras, IDs Duales, Palos/Hojas, Luces L1–L6 y Menú Propio)*
+
+> **Enfoque de la versión:** Reinicio limpio de versionado a `0.1.0` (incrementos por parche `0.1.1`, `0.1.2`... hasta el hito mayor `0.2.0`), exploradores 3D con rasgos estilizados tipo Hypixel/Hytale, corrección de 6 bugs de iluminación (`L1–L6`), simulación de agua estilo Minecraft, IDs numéricos y `tessera:...`, inventario por ranuras con barra vacía si no posees el ítem, caída de palos + hojas planeando al romper ramas y un menú principal propio inspirado en Hytale.
+
+### Versionado `0.1.0` & Registro Dual de Ítems
+- **Semver `0.1.0` (`devand_core`, `scripts/`)**: restablecido `ENGINE_VERSION = "0.1.0"` eliminando sufijos `-alpha`; actualizados los instaladores de Windows y macOS.
+- **IDs numéricos + nominales y `Palo de Madera` (`#24 · tessera:stick`) (`devand_voxel`, `devand_audio`, `block_icons.rs`)**: cada bloque/ítem define `string_id` (`tessera:...`) y `placeable`, junto con `format_id_badge()` y `parse_id_or_name()` para `/give`, `/setblock`, `F3` e inventario.
+
+### Inventario Real por Ranuras & Ramas con Palos y Hojas Planeando
+- **Ranuras `3×9` + `1×9` y barra vacía al iniciar en `Historia` (`world_meta`, `tessera_sim`, `inventory.rs`)**: los espacios vacíos muestran únicamente el marco numérico sin iconos fantasma ni mano ocupada; `E` abre el inventario junto al buscador creativo completo en `Modo Libre`.
+- **Ramas, palos `3D` y hojas aerodinámicas (`flora.rs`, `chips.rs`, `avatar.rs`, `sim.rs`)**: romper ramas (`TreePart::Branch` / `BRANCH_CLUSTER`) arroja `1..=2` `BlockId::STICK` y desprende láminas de hojas que planean con viento sinusoidal hasta reposar en el suelo o flotar en el agua.
+
+### Agua Estilo Minecraft & Correcciones de Iluminación (`L1–L6`)
+- **Autómata celular estilo Minecraft (`devand_voxel::{fluid,mesher,world}`, `tessera_sim`)**: fuentes permanentes (`8`), propagación `7..=1`, cortinas verticales, manantial infinito `2× fuentes` sobre suelo sólido, búsqueda BFS de caída a 4 pasos, drenaje progresivo y arrastre de flora.
+- **Iluminación limpia `L1–L6` (`world.rs`, `mesher.rs`, `renderer.rs`, `shaders/{voxel,avatar}.slang`)**: luz celeste real en árboles/flora (`L1`), luz vecina por cara en sub-vóxeles (`L2`), cáusticas y orilla ligadas a adyacencia real de agua (`L3`), bloqueo de luces puntuales en caras traseras (`L4`), marcado de chunks inferiores (`L5`) y suavizado de cielo en jugador y `DroppedItem` (`L6`).
+
+### Personajes Estilo Hypixel & Menú Propio Inspirado en Hytale
+- **Esculpido 3D expresivo (`devand_core::config`, `devand_render::avatar`)**: nariz, orejas, ojos multicapa (`sclera/iris/pupila/destello`), cejas, `FacialHairStyle` (barbas y bigotes 3D), `HeadgearStyle` (antiparras de latón, monóculo azul, gafas y pañoleta), manos 3D de 5 dedos, rodilleras doradas y botas apoyadas en `y = 0.0`.
+- **Menú principal propio (`tessera_client/src/{ui,skin_studio,brand,main}.rs`)**: `Inicio` con explorador 3D en el claro soleado, `Mundos` con tarjetas ilustradas, `Crear Mundo` (`HISTORIA` vs `MODO LIBRE`), `Mi Explorador` (solo desde el menú principal) con carril de categorías y `Ajustes` en dos columnas con solo funciones reales, además del nuevo `ADR-0014`.
+
+---
+
+## [v0.9.5-alpha] — 2026-11-29 *(Integrada · Paridad Integral Windows/macOS, Escala de Renderizado HDR, Grietas 3D Voronoi y Objetos Físicos 3D)*
+
+> **Enfoque de la versión:** Adaptación completa a Windows de las mejoras de rendimiento, gameplay y entorno incorporadas desde Apple Silicon (`b2ca302`), añadiendo sincronización Vulkan `render_finished` por imagen de swapchain, lanzador GUI nativo sin consola (`Launch Tessera.exe` + `.ico` embebido), soporte de *Precision Touchpad*, `Render Scale`, grietas 3D Voronoi, ítems físicos 3D en el suelo (`Q`/`Ctrl+Q`) y `ADR-0013`.
+
+### Motor Vulkan 1.3/1.4 & Rendimiento Multiplataforma
+- **Sincronización Swapchain `FRAMES_IN_FLIGHT = 3` y adaptaciones Windows (`devand_rhi`, `devand_render`)**: semáforos `render_finished` indexados por imagen de swapchain (evitando reutilización a FPS desbloqueados con `>= 3` imágenes sin VSync), `TRANSIENT_ATTACHMENT` acotado a TBDR/macOS, carga fallback de `vulkan-1.dll` + `VK_LAYER_PATH` preservando el registro de ICDs hardware de Windows, subidas GPU por lotes (`new_device_local_batch`) y `Render Scale` HDR desacoplado (`45%–100%`) con umbral de pausa a 30 FPS.
+
+### Experiencia Nativa Windows & Herramientas Autocontenidas
+- **Cero ventanas de consola y suite Windows (`tessera_client`, `tessera_launcher`, `dev_env.*`, `scripts/`)**: `windows_subsystem = "windows"` e icono oficial `.ico` embebido en `tessera_client` y `tessera_launcher` (`AttachConsole` cuando se invoca desde terminal y `CREATE_NO_WINDOW` desde el launcher), detección automática de `C:\VoxRust\target`, acumulador fraccional `consume_line_scroll` para *Windows Precision Touchpad*, además de `dev_env.ps1`, `dev_env.bat`, `scripts/compile_shaders.ps1`, `scripts/setup_windows.ps1` y `scripts/create_windows_app.ps1` (`Launch Tessera.exe` + `Jugar Tessera.lnk`).
+
+### Gameplay, Audio & `ADR-0013`
+- **Rotura instantánea en `Freeplay`, grietas 3D Voronoi e ítems físicos 3D (`tessera_sim`, `voxel.slang`, `avatar.rs`, `devand_audio`)**: demolición instantánea sin basura en suelo para `Freeplay`, fractura pixel-art `32×32` Voronoi de 10 etapas con chispas `MiningHitSparkEvent` y temblor en `Story`, entidades físicas 3D `DroppedItem` con colisión AABB `0.28 m`, flotabilidad, fusión hasta 64, imán y suelta `Q`/`Ctrl+Q` con Foley `ItemPickup` e `ItemDrop`, HUD `F3` minimalista sin paneles y nuevo `ADR-0013`.
+
+---
+
 ## [v0.9.4-alpha] — 2026-11-28 *(Integrada · Atmósfera AAA, AgX Punchy, Valle Topográfico, Santuario Gótico y Motor Musical Adaptativo — 141/141 tests · 11/11 capturas RX 9060 XT)*
 
 > **Enfoque de la versión:** Corrección matricial de AgX y salto atmosférico AAA (`11/11` shaders Slang, `141/141` tests con `-D warnings`, `11/11` capturas `1280×720` Vulkan RX 9060 XT), valle montañoso hasta `y = 50`, Santuario en capilla gótica con cornisas continuas, motor musical procedural adaptativo (`MusicEngine`), reverberación `StereoReverb` en cuevas, `BlockHit`, fauna/agua espacial y `ADR-0012`.

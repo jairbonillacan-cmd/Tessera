@@ -1133,6 +1133,8 @@
           <span>TESSERA / BITÁCORA DE CAMPO / CHANGELOG</span>
         </div>
         <nav class="topbar-nav" aria-label="Navegación rápida">
+          <a href="#v0-1-0">v0.1.0</a>
+          <a href="#v0-9-5-alpha">v0.9.5-alpha</a>
           <a href="#v0-9-4-alpha">v0.9.4-alpha</a>
           <a href="#v0-9-3-alpha">v0.9.3-alpha</a>
           <a href="#v0-9-2-alpha">v0.9.2-alpha</a>
@@ -1170,9 +1172,9 @@
           </svg>
           <p class="hero-subtitle">
             Registro técnico y editorial de cada hito de <strong>Tessera</strong> sobre
-            <span lang="en">Devand Engine</span>: postprocesado <strong>AgX Punchy</strong> corregido y atmósfera AAA,
-            valle montañoso hasta <code>y = 50</code>, Santuario gótico, motor musical adaptativo con reverberación
-            Schroeder/FDN en cuevas y 12 ADRs en <code>docs/adr/</code>.
+            <span lang="en">Devand Engine</span>: paridad integral Windows/macOS, escala de renderizado HDR
+            desacoplada, grietas 3D Voronoi de 10 etapas, ítems físicos 3D (<code>Q</code>/<code>Ctrl+Q</code>),
+            postprocesado <strong>AgX Punchy</strong>, música adaptativa y 13 ADRs en <code>docs/adr/</code>.
           </p>
         </div>
 
@@ -1181,19 +1183,19 @@
           <dl class="telemetry-list">
             <div class="telemetry-item">
               <dt>Versión actual</dt>
-              <dd class="is-patina">v0.9.4-alpha</dd>
+              <dd class="is-patina">v0.1.0</dd>
             </div>
             <div class="telemetry-item">
-              <dt>Post &amp; Mundo</dt>
-              <dd>AgX Punchy · Valle y=50</dd>
+              <dt>Personajes &amp; UI</dt>
+              <dd>Rig 3D Hypixel · Menú Propio</dd>
             </div>
             <div class="telemetry-item">
-              <dt>Audio &amp; Música</dt>
-              <dd>4 Inst. · Reverb FDN</dd>
+              <dt>Gameplay &amp; Mundo</dt>
+              <dd>Agua Minecraft · IDs Duales</dd>
             </div>
             <div class="telemetry-item">
               <dt>Arquitectura</dt>
-              <dd class="is-bronce">12 ADRs · Win/macOS</dd>
+              <dd class="is-bronce">14 ADRs · Luces L1–L6</dd>
             </div>
           </dl>
         </aside>
@@ -1215,7 +1217,7 @@
               id="changelog-search"
               class="search-input"
               type="search"
-              placeholder="Buscar AgX, música, FeltPiano, reverb, valle, Santuario, ADR-0012..."
+              placeholder="Buscar Windows, Render Scale, Voronoi, DroppedItem, AgX, música, ADR-0013..."
               aria-describedby="filter-status"
             >
             <button
@@ -1255,7 +1257,9 @@
             Mostrando todas las versiones y cambios.
           </p>
           <ul class="version-jump-list" role="list" aria-label="Saltar a una versión">
-            <li><a class="version-jump-link is-active-release" href="#v0-9-4-alpha">v0.9.4-alpha</a></li>
+            <li><a class="version-jump-link is-active-release" href="#v0-1-0">v0.1.0</a></li>
+            <li><a class="version-jump-link" href="#v0-9-5-alpha">v0.9.5-alpha</a></li>
+            <li><a class="version-jump-link" href="#v0-9-4-alpha">v0.9.4-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-9-3-alpha">v0.9.3-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-9-2-alpha">v0.9.2-alpha</a></li>
             <li><a class="version-jump-link" href="#v0-9-1-alpha">v0.9.1-alpha</a></li>
@@ -1276,13 +1280,213 @@
       </search>
 
       <div class="timeline" id="timeline">
-        <!-- ==================== v0.9.4-alpha ==================== -->
-        <article class="release-card is-featured" id="v0-9-4-alpha" data-version="v0.9.4-alpha">
+        <!-- ==================== v0.1.0 ==================== -->
+        <article class="release-card is-featured" id="v0-1-0" data-version="v0.1.0">
           <span class="release-node" aria-hidden="true"></span>
           <header class="release-head">
             <div>
               <div class="release-badges">
-                <span class="version-badge is-patina">v0.9.4-alpha</span>
+                <span class="version-badge is-patina">v0.1.0</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Hypixel Rig · Agua Minecraft · IDs Duales · Menú Propio</span>
+              </div>
+              <h2 class="release-title">Personajes Estilo Hypixel, Agua Estilo Minecraft, IDs Duales, Hojas Planeando, Iluminación L1–L6 y Nuevo Menú Propio</h2>
+              <p class="release-summary">
+                Reinicio limpio de versionado a <code>0.1.0</code>, exploradores 3D con antiparras, monóculo,
+                barbas y rodilleras, simulación de agua auténtica estilo Minecraft, registro dual de IDs con
+                <code>#24 · tessera:stick</code>, inventario real por ranuras con barra vacía si no posees el
+                ítem, palos + hojas cayendo al romper ramas, corrección de iluminación <code>L1–L6</code> y
+                menú principal propio inspirado en Hytale (<code>ADR-0014</code>).
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-29">29 nov 2026</time>
+              <span>Windows + macOS · 11/11 Shaders</span>
+              <span>Semver 0.1.0 · ADR-0014</span>
+            </div>
+          </header>
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor, Gráficos &amp; Personajes
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Exploradores 3D estilo Hypixel/Hytale e iluminación corregida <code>L1–L6</code>:</span>
+                    ojos 3D en 4 capas con parpadeo intacto, nariz, orejas, barbas y bigotes 3D, antiparras,
+                    monóculo de latón, manto de hombros, manos 3D de 5 dedos, rodilleras y botas en
+                    <code>y = 0.0</code>, junto con luz celeste real en árboles, sub-vóxeles, agua, luces
+                    puntuales sin traspaso de muros y <code>DroppedItem</code>.
+                  </li>
+                </ul>
+              </section>
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Agua estilo Minecraft, IDs duales, ramas con palos y hojas planeando:</span>
+                    fuentes permanentes, flujo <code>7..=1</code>, manantial infinito <code>2×</code> y búsqueda BFS
+                    de caída; ítems con ID numérico y <code>tessera:...</code> incluyendo
+                    <code>#24 · tessera:stick</code> al romper ramas con láminas de hojas 3D flotantes.
+                  </li>
+                </ul>
+              </section>
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    Interfaz &amp; Menú Principal
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Inventario por ranuras, hotbar honesta y menú propio inspirado en Hytale:</span>
+                    huecos vacíos sin iconos fantasma en <code>Historia</code>, buscador creativo en
+                    <code>Modo Libre</code>, pantalla <code>Inicio</code> con explorador 3D rotatorio en vivo,
+                    cuadrícula visual <code>Mundos</code>, comparativa <code>Crear Mundo</code> y
+                    <code>Mi Explorador</code> / <code>Ajustes</code> sin pestañas ficticias.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.9.5-alpha ==================== -->
+        <article class="release-card" id="v0-9-5-alpha" data-version="v0.9.5-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge is-patina">v0.9.5-alpha</span>
+                <span class="status-pill">Integrada · Verificada</span>
+                <span class="status-pill">Paridad Windows/macOS · Render Scale · Grietas 3D · DroppedItem</span>
+              </div>
+              <h2 class="release-title">Paridad Integral Windows/macOS, Escala de Renderizado HDR, Grietas 3D Voronoi e Ítems Físicos 3D</h2>
+              <p class="release-summary">
+                Adaptación completa a Windows de las mejoras de Apple Silicon (<code>b2ca302</code>): semáforos
+                <code>render_finished</code> por imagen de swapchain, lanzador GUI nativo sin consola
+                (<code>Launch Tessera.exe</code> + icono <code>.ico</code> embebido), <em>Precision Touchpad</em>,
+                <code>Render Scale</code> HDR desacoplado, rotura instantánea en <code>Freeplay</code>, grietas 3D
+                Voronoi, entidades físicas <code>DroppedItem</code> (<code>Q</code>/<code>Ctrl+Q</code>) y
+                <code>ADR-0013</code>.
+              </p>
+            </div>
+            <div class="release-meta">
+              <time class="release-date" datetime="2026-11-29">29 nov 2026</time>
+              <span>Windows + macOS · 11/11 Shaders</span>
+              <span>Swapchain 3× · ADR-0013</span>
+            </div>
+          </header>
+
+          <div class="release-body">
+            <div class="change-groups">
+              <section class="change-group" data-category="motor">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="motor" aria-hidden="true"></span>
+                    Motor &amp; Gráficos
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="motor">
+                    <span class="entry-tag is-mejora">Mejora</span>
+                    <span class="entry-lead">Sincronización Swapchain por imagen, fallback <code>vulkan-1.dll</code> y cargas por lotes (<code>devand_rhi</code>, <code>devand_render</code>):</span>
+                    semáforos <code>render_finished</code> indexados por imagen del swapchain con mínimo de 3 imágenes
+                    sin VSync para <code>FRAMES_IN_FLIGHT = 3</code>, <code>TRANSIENT_ATTACHMENT</code> restringido a
+                    TBDR/macOS, carga fallback de <code>vulkan-1.dll</code> + <code>VK_LAYER_PATH</code> sin alterar
+                    ICDs hardware, <code>new_device_local_batch</code> y <code>Render Scale</code> HDR
+                    (<code>45%–100%</code>).
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="fisicas">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="fisicas" aria-hidden="true"></span>
+                    Físicas &amp; Gameplay
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="fisicas">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Fractura 3D Voronoi de 10 etapas, rotura instantánea <code>Freeplay</code> e ítems físicos <code>DroppedItem</code>:</span>
+                    <code>Freeplay</code> rompe bloques en <code>0 ms</code> sin dejar basura; <code>Story</code>
+                    despliega grietas pixel-art <code>32×32</code> Voronoi en <code>voxel.slang</code> con chispas de
+                    impacto y temblor, arrojando objetos 3D físicos con colisión AABB <code>0.28 m</code>,
+                    flotabilidad en agua, fusión de stacks hasta <code>64</code>, imán y suelta <code>Q</code>/<code>Ctrl+Q</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="audio">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="audio" aria-hidden="true"></span>
+                    Audio
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="audio">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Foley 3D de recolección y lanzamiento de objetos (<code>devand_audio</code>):</span>
+                    añadidos <code>SoundId::ItemPickup</code> (burbuja ascendente con bonus tonal por tamaño de stack)
+                    y <code>SoundId::ItemDrop</code> al soltar ítems o stacks completos.
+                  </li>
+                </ul>
+              </section>
+
+              <section class="change-group" data-category="ui">
+                <div class="change-group-header">
+                  <h3 class="group-title">
+                    <span class="group-marker" data-cat="ui" aria-hidden="true"></span>
+                    UI &amp; Identidad
+                  </h3>
+                  <span class="group-count"></span>
+                </div>
+                <ul class="entry-list" role="list">
+                  <li class="entry-item" data-category="ui">
+                    <span class="entry-tag is-nuevo">Nuevo</span>
+                    <span class="entry-lead">Apps Win32 sin consola, <em>Precision Touchpad</em>, <code>F3</code> minimalista y suite de scripts Windows:</span>
+                    <code>tessera_client</code> y <code>tessera_launcher</code> compilan como GUI nativo con icono
+                    <code>.ico</code> embebido (<code>AttachConsole</code> para CLI y <code>CREATE_NO_WINDOW</code> al
+                    lanzar), soporte fraccional <code>consume_line_scroll</code> en barra rápida, telemetría
+                    <code>F3</code> sin paneles, scripts <code>dev_env.{ps1,bat}</code>,
+                    <code>setup_windows.ps1</code>, <code>compile_shaders.ps1</code> y <code>create_windows_app.ps1</code>
+                    (<code>Launch Tessera.exe</code> + <code>Jugar Tessera.lnk</code>) con <code>ADR-0013</code>.
+                  </li>
+                </ul>
+              </section>
+            </div>
+          </div>
+        </article>
+
+        <!-- ==================== v0.9.4-alpha ==================== -->
+        <article class="release-card" id="v0-9-4-alpha" data-version="v0.9.4-alpha">
+          <span class="release-node" aria-hidden="true"></span>
+          <header class="release-head">
+            <div>
+              <div class="release-badges">
+                <span class="version-badge">v0.9.4-alpha</span>
                 <span class="status-pill">Integrada · Verificada</span>
                 <span class="status-pill">Atmósfera AAA, AgX Punchy, Valle &amp; Música Adaptativa</span>
               </div>

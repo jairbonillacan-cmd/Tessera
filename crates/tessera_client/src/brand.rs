@@ -122,6 +122,7 @@ pub fn load_tessera_window_icon(assets_dir: &Path) -> Option<winit::window::Icon
 pub struct BrandTextures {
     pub loaded: bool,
     pub tessera_imagotipo: Option<(egui::TextureHandle, [f32; 2])>,
+    pub tessera_icono: Option<(egui::TextureHandle, [f32; 2])>,
     pub devand_isologo: Option<(egui::TextureHandle, [f32; 2])>,
     pub devand_isotipo: Option<(egui::TextureHandle, [f32; 2])>,
 }
@@ -152,6 +153,13 @@ impl BrandTextures {
             &[
                 "brand/supervivencia-v2/logos/imagotipo-horizontal.png",
                 "brand/supervivencia/logos/imagotipo-horizontal.png",
+            ],
+        );
+        self.tessera_icono = load_tex(
+            "tessera_v2_icono",
+            &[
+                "brand/supervivencia-v2/logos/icono-tessera.png",
+                "brand/tessera-icono.png",
             ],
         );
         self.devand_isologo = load_tex(

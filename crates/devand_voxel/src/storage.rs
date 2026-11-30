@@ -95,6 +95,9 @@ pub fn load_chunk_zstd(world_dir: &Path, coord: IVec3) -> std::io::Result<Option
     {
         let mut layer = vec![0u8; CHUNK_VOLUME].into_boxed_slice();
         layer.copy_from_slice(&raw[payload_end + 4..payload_end + trailer_len]);
+        for m in layer.iter_mut() {
+            *m = crate::fluid::normalize_water_state(*m);
+        }
         if layer.iter().any(|&m| m > 0) {
             let arr: Box<[u8; CHUNK_VOLUME]> = layer.try_into().expect("CHUNK_VOLUME len");
             Some(arr)

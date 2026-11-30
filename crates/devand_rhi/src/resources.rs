@@ -186,7 +186,7 @@ impl GpuImage {
         let mut usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
         if sampled {
             usage |= vk::ImageUsageFlags::SAMPLED;
-        } else {
+        } else if cfg!(target_os = "macos") {
             usage |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
         }
 
@@ -350,7 +350,7 @@ impl GpuImage {
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
         if sampled {
             usage |= vk::ImageUsageFlags::SAMPLED;
-        } else {
+        } else if cfg!(target_os = "macos") {
             usage |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
         }
         let info = vk::ImageCreateInfo::default()

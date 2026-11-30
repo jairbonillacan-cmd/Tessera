@@ -148,7 +148,20 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float shaderTier = uFrame.qualityParams.x;
     float shadowTier = uFrame.qualityParams.y;
     float cloudTier  = uFrame.qualityParams.z;
-    float playerSky  = clamp(uFrame.qualityParams.w, 0.0, 1.0);
+
+    // Decode optional per-item skylight packed into `texLayer` for ground DroppedItemVisuals (L6)
+    float rawLayer = inp.texLayer;
+    float playerSky = clamp(uFrame.qualityParams.w, 0.0, 1.0);
+    if (rawLayer >= 255.5) {
+        int enc = int(round(rawLayer)) - 256;
+        int skyU4 = enc / 256;
+        rawLayer = float(enc % 256);
+        playerSky = clamp(float(skyU4) / 15.0, 0.0, 1.0);
+    } else if (rawLayer <= -9.5) {
+        int skyU4 = int(round(-rawLayer - 10.0));
+        rawLayer = -2.0;
+        playerSky = clamp(float(skyU4) / 15.0, 0.0, 1.0);
+    }
 
     // Strict underground skylight gating so Explorer & held items stay 100% pitch-black inside
     // sealed deep caves (Y = -287) unless illuminated by a held or nearby Amber Lantern!
@@ -162,13 +175,13 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float  emissive  = 0.00;
     bool   isFoliage    = false;
     bool   isCutout     = false;
-    bool   isVoxelBlock = (inp.texLayer >= -0.5);
-    bool   isSkinMesh   = (!isVoxelBlock && inp.texLayer >= -1.5);
+    bool   isVoxelBlock = (rawLayer >= -0.5);
+    bool   isSkinMesh   = (!isVoxelBlock && rawLayer >= -1.5);
     bool   isFirstPerson = (uPush.chunkOrigin.w > 0.5);
 
     if (isVoxelBlock) {
         // Real 32x32 PBR Voxel Block, Sculpted Composite, Lantern, or Botanical Flora Sprite!
-        float layerIdx = round(inp.texLayer);
+        float layerIdx = round(rawLayer);
         float3 arrayUv = float3(inp.uv, layerIdx);
         float4 albedoSample = uAlbedoArray.Sample(arrayUv);
         if (albedoSample.a < 0.45) {
@@ -190,7 +203,7 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
             float3 nTex = uNormalArray.Sample(arrayUv).xyz * 2.0 - 1.0;
             N = perturbNormalCotangent(geomN, inp.worldPos, inp.uv, nTex, 0.55);
         }
-    } else if (inp.texLayer >= -1.5) {
+    } else if (rawLayer >= -1.5) {
         // Crisp nearest-filtered 64x64 Pixel-Art Player Skin (`uSkinTex` @ binding 6)
         float4 skinSample = uSkinTex.Sample(inp.uv);
         if (skinSample.a < 0.45) {
@@ -349,7 +362,10 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         float normDist = dist / radius;
         float atten = pow(saturate(1.0 - normDist * normDist), 2.0) / (1.0 + 0.56 * distSq + 0.18 * dist);
         float flicker = 0.975 + 0.025 * sin(t * 5.2 + lPos.x * 1.9 + lPos.z * 2.7);
-        float wrap = saturate((dot(N, lDir) + 0.42) / 1.42);
+        float ndotlL = dot(N, lDir);
+        float wrap = (ndotlL > -0.06)
+            ? saturate((ndotlL + 0.28) / 1.28) * smoothstep(-0.06, 0.18, ndotlL)
+            : 0.0;
         float3 candleTint = lerp(uFrame.lights[i].colorIntensity.rgb, float3(1.00, 0.72, 0.42), 0.65);
         float3 lRad = candleTint * (uFrame.lights[i].colorIntensity.w * 0.56) * flicker * atten;
         float3 pbrL = evalDirectPBR(N, V, lDir, albedo, roughness, metallic, lRad * 0.48);

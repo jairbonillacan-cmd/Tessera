@@ -29,8 +29,12 @@ if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
   rm -rf "$(dirname "$TMP_ICONSET")"
 fi
 
+VERSION_STR="$(sed -nE 's/.*ENGINE_VERSION[^=]*=[[:space:]]*"([^"]+)".*/\1/p' "$ROOT/crates/devand_core/src/lib.rs" | head -n1)"
+VERSION_STR="${VERSION_STR:-0.1.0}"
+BUNDLE_VER="${VERSION_STR%%-*}"
+
 # 2. Write Info.plist with Retina HiDPI support
-cat > "$CONTENTS/Info.plist" <<'EOF'
+cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -42,9 +46,9 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>net.devand.tessera</string>
     <key>CFBundleVersion</key>
-    <string>0.9.4</string>
+    <string>${BUNDLE_VER}</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.9.4-alpha</string>
+    <string>${VERSION_STR}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

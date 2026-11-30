@@ -42,7 +42,7 @@ impl SoundMaterial {
             | BlockId::MOSSY_PLINTH
             | BlockId::MICRO_STONE
             | BlockId::MICRO_BRICK => Self::Stone,
-            BlockId::WOOD | BlockId::TIMBER_BEAM | BlockId::MICRO_OAK => Self::Wood,
+            BlockId::WOOD | BlockId::TIMBER_BEAM | BlockId::MICRO_OAK | BlockId::STICK => Self::Wood,
             BlockId::BRANCH_CLUSTER
             | BlockId::GRASS_TUFT
             | BlockId::FERN

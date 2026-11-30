@@ -108,6 +108,12 @@ impl BlockId {
     pub const STONE_SLAB: Self = Self(22);
     pub const MOSSY_PLINTH: Self = Self(23);
 
+    // Non-placeable harvested & crafted items
+    pub const STICK: Self = Self(24);
+
+    /// Highest valid block/item numeric identifier in `BLOCK_DEFS`.
+    pub const MAX_ID: u16 = 24;
+
     #[inline]
     pub fn is_air(self) -> bool {
         self == Self::AIR
@@ -163,6 +169,80 @@ impl BlockId {
             self,
             Self::GRASS_TUFT | Self::FERN | Self::BLUEBELL | Self::MUSHROOM
         )
+    }
+
+    #[inline]
+    pub const fn numeric_id(self) -> u16 {
+        self.0
+    }
+
+    #[inline]
+    pub fn string_id(self) -> &'static str {
+        self.def().string_id
+    }
+
+    #[inline]
+    pub fn is_placeable(self) -> bool {
+        !self.is_air() && self.def().placeable
+    }
+
+    #[inline]
+    pub fn is_item_only(self) -> bool {
+        !self.is_air() && !self.def().placeable
+    }
+
+    #[inline]
+    pub fn format_id_badge(self) -> String {
+        format!("#{} · {}", self.0, self.string_id())
+    }
+
+    #[inline]
+    pub fn from_numeric_id(id: u16) -> Option<Self> {
+        BLOCK_DEFS.get(id as usize).map(|d| d.id)
+    }
+
+    pub fn parse_id_or_name(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let num_token = trimmed.strip_prefix('#').unwrap_or(trimmed).trim();
+        if let Ok(num) = num_token.parse::<u16>() {
+            return Self::from_numeric_id(num);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let alias = match lower.as_str() {
+            "air" | "aire" => "air",
+            "grass" | "grass_block" | "cesped" | "pasto" => "grass",
+            "dirt" | "tierra" => "dirt",
+            "stone" | "piedra" => "stone",
+            "wood" | "madera" | "tronco" => "wood",
+            "mossy" | "piedra_musgosa" => "mossy_stone",
+            "lantern" | "farol" | "linterna" => "amber_lantern",
+            "branch" | "rama" | "ramas" => "branch_cluster",
+            "water" | "agua" => "water",
+            "path" | "camino" | "sendero" => "forest_path",
+            "tuft" | "hierba" | "matojo" => "grass_tuft",
+            "fern" | "helecho" => "fern",
+            "bluebell" | "campanilla" | "flor" => "bluebell",
+            "mushroom" | "hongo" | "seta" => "mushroom",
+            "pillar" | "pilar" => "carved_pillar",
+            "post" | "poste" | "farol_pie" => "lantern_post",
+            "beam" | "viga" => "timber_beam",
+            "slab" | "losa" | "medio_bloque" => "stone_slab",
+            "plinth" | "pedestal" | "plinto" => "mossy_plinth",
+            "stick" | "wooden_stick" | "palo" | "palos" | "palo_de_madera" => "stick",
+            _ => lower.as_str(),
+        };
+        BLOCK_DEFS
+            .iter()
+            .find(|d| {
+                d.key == alias
+                    || d.string_id.eq_ignore_ascii_case(&lower)
+                    || d.key.eq_ignore_ascii_case(&lower)
+                    || d.display_name.eq_ignore_ascii_case(&lower)
+            })
+            .map(|d| d.id)
     }
 
     #[inline]
@@ -228,7 +308,11 @@ impl BlockId {
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        BLOCK_DEFS.iter().find(|d| d.key == key).map(|d| d.id)
+        let lower = key.trim().to_ascii_lowercase();
+        BLOCK_DEFS
+            .iter()
+            .find(|d| d.key == lower || d.string_id == lower)
+            .map(|d| d.id)
     }
 
     #[inline]
@@ -271,9 +355,11 @@ pub mod tiles {
 pub struct BlockDef {
     pub id: BlockId,
     pub key: &'static str,
+    pub string_id: &'static str,
     pub display_name: &'static str,
     pub category: ItemCategory,
     pub material: MaterialClass,
+    pub placeable: bool,
     pub hardness_secs: f32,
     pub density: f32,
     pub friction: f32,
@@ -298,9 +384,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::AIR,
         key: "air",
+        string_id: "tessera:air",
         display_name: "Air",
         category: ItemCategory::Terrain,
         material: MaterialClass::Air,
+        placeable: false,
         hardness_secs: 0.0,
         density: 0.0,
         friction: 0.0,
@@ -323,9 +411,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::GRASS,
         key: "grass",
+        string_id: "tessera:grass_block",
         display_name: "Woodland Grass",
         category: ItemCategory::Terrain,
         material: MaterialClass::Turf,
+        placeable: true,
         hardness_secs: 0.40,
         density: 1.38,
         friction: 0.90,
@@ -348,9 +438,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::DIRT,
         key: "dirt",
+        string_id: "tessera:dirt",
         display_name: "Forest Loam",
         category: ItemCategory::Terrain,
         material: MaterialClass::Soil,
+        placeable: true,
         hardness_secs: 0.34,
         density: 1.32,
         friction: 0.92,
@@ -373,9 +465,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::STONE,
         key: "stone",
+        string_id: "tessera:stone",
         display_name: "Carved Stone",
         category: ItemCategory::Building,
         material: MaterialClass::Stone,
+        placeable: true,
         hardness_secs: 1.12,
         density: 2.60,
         friction: 0.78,
@@ -398,9 +492,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::WOOD,
         key: "wood",
+        string_id: "tessera:wood",
         display_name: "Timber Log",
         category: ItemCategory::Building,
         material: MaterialClass::Wood,
+        placeable: true,
         hardness_secs: 0.65,
         density: 0.72,
         friction: 0.83,
@@ -423,9 +519,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::AMBER_LANTERN,
         key: "amber_lantern",
+        string_id: "tessera:amber_lantern",
         display_name: "Amber Lantern",
         category: ItemCategory::Lighting,
         material: MaterialClass::Lantern,
+        placeable: true,
         hardness_secs: 0.50,
         density: 1.55,
         friction: 0.80,
@@ -448,9 +546,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::BRANCH_CLUSTER,
         key: "branch_cluster",
+        string_id: "tessera:branch_cluster",
         display_name: "Timber Branch",
         category: ItemCategory::Nature,
         material: MaterialClass::Foliage,
+        placeable: true,
         hardness_secs: 0.24,
         density: 0.34,
         friction: 0.85,
@@ -473,9 +573,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::WATER,
         key: "water",
+        string_id: "tessera:water",
         display_name: "Clear Water",
         category: ItemCategory::Terrain,
         material: MaterialClass::Fluid,
+        placeable: true,
         hardness_secs: 0.0,
         density: 1.00,
         friction: 0.15,
@@ -498,9 +600,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::FOREST_PATH,
         key: "forest_path",
+        string_id: "tessera:forest_path",
         display_name: "Leaf-Litter Path",
         category: ItemCategory::Terrain,
         material: MaterialClass::Turf,
+        placeable: true,
         hardness_secs: 0.46,
         density: 1.46,
         friction: 0.88,
@@ -523,9 +627,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::MOSSY_STONE,
         key: "mossy_stone",
+        string_id: "tessera:mossy_stone",
         display_name: "Mossy Ruin Stone",
         category: ItemCategory::Building,
         material: MaterialClass::Masonry,
+        placeable: true,
         hardness_secs: 0.95,
         density: 2.42,
         friction: 0.86,
@@ -548,9 +654,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::GRASS_TUFT,
         key: "grass_tuft",
+        string_id: "tessera:grass_tuft",
         display_name: "Grass Tuft",
         category: ItemCategory::Nature,
         material: MaterialClass::Flora,
+        placeable: true,
         hardness_secs: 0.06,
         density: 0.14,
         friction: 0.86,
@@ -573,9 +681,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::FERN,
         key: "fern",
+        string_id: "tessera:fern",
         display_name: "Woodland Fern",
         category: ItemCategory::Nature,
         material: MaterialClass::Flora,
+        placeable: true,
         hardness_secs: 0.12,
         density: 0.18,
         friction: 0.86,
@@ -598,9 +708,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::BLUEBELL,
         key: "bluebell",
+        string_id: "tessera:bluebell",
         display_name: "Cobalt Bluebell",
         category: ItemCategory::Nature,
         material: MaterialClass::Flora,
+        placeable: true,
         hardness_secs: 0.08,
         density: 0.16,
         friction: 0.86,
@@ -623,9 +735,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::MUSHROOM,
         key: "mushroom",
+        string_id: "tessera:mushroom",
         display_name: "Red Mushroom",
         category: ItemCategory::Nature,
         material: MaterialClass::Flora,
+        placeable: true,
         hardness_secs: 0.10,
         density: 0.22,
         friction: 0.86,
@@ -649,9 +763,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::MICRO_STONE,
         key: "micro_stone",
+        string_id: "tessera:micro_stone",
         display_name: "Micro Carved Stone",
         category: ItemCategory::MicroVoxels,
         material: MaterialClass::Stone,
+        placeable: true,
         hardness_secs: 0.24,
         density: 2.55,
         friction: 0.78,
@@ -674,9 +790,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::MICRO_OAK,
         key: "micro_oak",
+        string_id: "tessera:micro_oak",
         display_name: "Micro Oak Timber",
         category: ItemCategory::MicroVoxels,
         material: MaterialClass::Wood,
+        placeable: true,
         hardness_secs: 0.18,
         density: 0.72,
         friction: 0.83,
@@ -699,9 +817,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::MICRO_BRICK,
         key: "micro_brick",
+        string_id: "tessera:micro_brick",
         display_name: "Micro Ashlar Brick",
         category: ItemCategory::MicroVoxels,
         material: MaterialClass::Masonry,
+        placeable: true,
         hardness_secs: 0.26,
         density: 2.40,
         friction: 0.82,
@@ -724,9 +844,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::MICRO_AMBER,
         key: "micro_amber",
+        string_id: "tessera:micro_amber",
         display_name: "Micro Amber Crystal",
         category: ItemCategory::MicroVoxels,
         material: MaterialClass::Lantern,
+        placeable: true,
         hardness_secs: 0.16,
         density: 1.50,
         friction: 0.80,
@@ -749,9 +871,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::MICRO_MOSS,
         key: "micro_moss",
+        string_id: "tessera:micro_moss",
         display_name: "Micro Woodland Moss",
         category: ItemCategory::MicroVoxels,
         material: MaterialClass::Turf,
+        placeable: true,
         hardness_secs: 0.20,
         density: 1.28,
         friction: 0.90,
@@ -775,9 +899,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::CARVED_PILLAR,
         key: "carved_pillar",
+        string_id: "tessera:carved_pillar",
         display_name: "Carved Stone Pillar",
         category: ItemCategory::Building,
         material: MaterialClass::Masonry,
+        placeable: true,
         hardness_secs: 1.24,
         density: 2.62,
         friction: 0.78,
@@ -800,9 +926,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::LANTERN_POST,
         key: "lantern_post",
+        string_id: "tessera:lantern_post",
         display_name: "Stone Lantern Post",
         category: ItemCategory::Lighting,
         material: MaterialClass::Masonry,
+        placeable: true,
         hardness_secs: 1.30,
         density: 2.50,
         friction: 0.80,
@@ -825,9 +953,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::TIMBER_BEAM,
         key: "timber_beam",
+        string_id: "tessera:timber_beam",
         display_name: "Timber Crossbeam",
         category: ItemCategory::Building,
         material: MaterialClass::Wood,
+        placeable: true,
         hardness_secs: 0.75,
         density: 0.78,
         friction: 0.83,
@@ -850,9 +980,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::STONE_SLAB,
         key: "stone_slab",
+        string_id: "tessera:stone_slab",
         display_name: "Carved Stone Slab",
         category: ItemCategory::Building,
         material: MaterialClass::Masonry,
+        placeable: true,
         hardness_secs: 0.85,
         density: 2.38,
         friction: 0.79,
@@ -875,9 +1007,11 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
     BlockDef {
         id: BlockId::MOSSY_PLINTH,
         key: "mossy_plinth",
+        string_id: "tessera:mossy_plinth",
         display_name: "Mossy Ruin Plinth",
         category: ItemCategory::Building,
         material: MaterialClass::Masonry,
+        placeable: true,
         hardness_secs: 1.02,
         density: 2.45,
         friction: 0.85,
@@ -896,6 +1030,34 @@ pub const BLOCK_DEFS: &[BlockDef] = &[
         emission: [0.0, 0.0, 0.0],
         light_radius: 0.0,
         hud_rgb: [94, 126, 86],
+    },
+    // Non-placeable item #24: Wooden Stick (dropped by tree branches & usable in hand / inventory)
+    BlockDef {
+        id: BlockId::STICK,
+        key: "stick",
+        string_id: "tessera:stick",
+        display_name: "Palo de Madera",
+        category: ItemCategory::Nature,
+        material: MaterialClass::Wood,
+        placeable: false,
+        hardness_secs: 0.0,
+        density: 0.58,
+        friction: 0.75,
+        restitution: 0.25,
+        shatter_res: 0,
+        breakable: false,
+        replaceable: false,
+        solid: false,
+        opaque: false,
+        subvoxel: false,
+        is_micro_voxel: false,
+        tile_top: tiles::BRANCH_BARK,
+        tile_side: tiles::BRANCH_BARK,
+        tile_bottom: tiles::WOOD_TOP,
+        roughness: 0.78,
+        emission: [0.0, 0.0, 0.0],
+        light_radius: 0.0,
+        hud_rgb: [168, 124, 74],
     },
 ];
 
@@ -922,7 +1084,7 @@ pub const DEFAULT_HOTBAR_9: [BlockId; 9] = [
     BlockId::LANTERN_POST,
 ];
 
-/// Full catalog of every placeable block, ground flora item, and sculpted composite block for the Inventory UI.
+/// Full catalog of all items (placeable blocks, ground flora, sculpted composites & items) for Inventory UI.
 pub const ALL_INVENTORY_ITEMS: &[BlockId] = &[
     // Terrain
     BlockId::GRASS,
@@ -937,8 +1099,9 @@ pub const ALL_INVENTORY_ITEMS: &[BlockId] = &[
     BlockId::TIMBER_BEAM,
     BlockId::STONE_SLAB,
     BlockId::MOSSY_PLINTH,
-    // Nature (including breakable & placeable ground flora)
+    // Nature (including breakable & placeable ground flora + crafted sticks)
     BlockId::BRANCH_CLUSTER,
+    BlockId::STICK,
     BlockId::GRASS_TUFT,
     BlockId::FERN,
     BlockId::BLUEBELL,
@@ -1252,16 +1415,43 @@ mod tests {
 
     #[test]
     fn all_inventory_items_have_valid_defs_and_no_tiny_micro_voxels() {
-        assert!(!ALL_INVENTORY_ITEMS.is_empty());
+        assert_eq!(ALL_INVENTORY_ITEMS.len(), 19);
+        assert_eq!(BLOCK_DEFS.len(), BlockId::MAX_ID as usize + 1);
+        let mut seen_string_ids = std::collections::HashSet::new();
+        for def in BLOCK_DEFS {
+            assert!(def.string_id.starts_with("tessera:"));
+            assert!(
+                seen_string_ids.insert(def.string_id),
+                "Duplicate string_id {}",
+                def.string_id
+            );
+            assert_eq!(BlockId::parse_id_or_name(def.string_id), Some(def.id));
+            assert_eq!(
+                BlockId::parse_id_or_name(&format!("#{}", def.id.numeric_id())),
+                Some(def.id)
+            );
+            assert_eq!(
+                BlockId::from_numeric_id(def.id.numeric_id()),
+                Some(def.id)
+            );
+        }
+        assert!(BlockId::STICK.is_item_only() && !BlockId::STICK.is_placeable());
+        assert_eq!(BlockId::parse_id_or_name("24"), Some(BlockId::STICK));
+        assert_eq!(BlockId::parse_id_or_name("#24"), Some(BlockId::STICK));
+        assert_eq!(BlockId::parse_id_or_name("tessera:stick"), Some(BlockId::STICK));
+        assert_eq!(BlockId::parse_id_or_name("palo"), Some(BlockId::STICK));
+
         for &id in ALL_INVENTORY_ITEMS {
             let def = id.def();
             assert_eq!(def.id, id, "BlockDef index mismatch for {:?}", id);
             assert!(!def.key.is_empty());
+            assert!(!def.string_id.is_empty());
             assert!(!def.display_name.is_empty());
             assert!((def.tile_top as usize) < tiles::TILE_COUNT);
             assert!((def.tile_side as usize) < tiles::TILE_COUNT);
             assert!((def.tile_bottom as usize) < tiles::TILE_COUNT);
             assert_eq!(BlockId::from_key(def.key), Some(id));
+            assert_eq!(BlockId::from_key(def.string_id), Some(id));
             assert!(
                 !id.is_micro_voxel(),
                 "Tiny 0.125m micro-voxel {:?} must not be in ALL_INVENTORY_ITEMS",
@@ -1342,7 +1532,7 @@ mod tests {
             } else {
                 assert_eq!(def.hardness_secs, 0.0);
                 assert_eq!(def.shatter_res, 0);
-                assert!(def.replaceable);
+                assert_eq!(def.replaceable, def.id == BlockId::AIR || def.id == BlockId::WATER);
             }
         }
 

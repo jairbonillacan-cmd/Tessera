@@ -2,7 +2,9 @@ use crate::block::BlockId;
 use crate::chunk::{Chunk, ChunkStorage, CHUNK_SIZE, CHUNK_VOLUME};
 use crate::flora::WoodlandPropMesh;
 use crate::fluid::{
-    equilibrium_lower_mass, fluid_level_height, FLUID_MAX_LEVEL, FLUID_MAX_MASS,
+    effective_spread_level, fluid_level_height, is_water, is_water_falling, is_water_source,
+    normalize_water_state, water_level, MIN_WATER_SLOPE_SEARCH_DIST, WATER_EMPTY,
+    WATER_FALLING_BIT, WATER_FLOW_MAX, WATER_SOURCE,
 };
 use crate::mesher::{
     is_column_sunlit_from, mesh_chunk, BlockSampler, ChunkMesh, FACE_NORMALS,
@@ -22,7 +24,7 @@ const MIN_WATER_FLOW_Y: i32 = FLAT_TERRAIN_SURFACE_Y - 64;
 
 /// Data-oriented spatial voxel world store. Voxel chunks never live in the ECS.
 /// Supports fast 32^3 1m chunks, O(1) dirty-chunk tracking + Rayon parallel meshing,
-/// incremental O(1) tree/flora spatial maps, mass-conserving hydrostatic cellular water,
+/// incremental O(1) tree/flora spatial maps, authentic Minecraft-style cellular water,
 /// and a sparse 0.125m micro-voxel layer.
 pub struct VoxelWorld {
     chunks: HashMap<IVec3, Chunk>,
@@ -40,10 +42,11 @@ pub struct VoxelWorld {
     micro_colliders: HashMap<IVec3, Vec<(Vec3, Vec3)>>,
     micro_modified: bool,
 
-    // Mass-conserving cellular fluid simulation state
+    // Minecraft-style cellular water simulation state
     water_active: VecDeque<IVec3>,
     water_active_set: HashSet<IVec3>,
     water_vel: HashMap<IVec3, Vec3>,
+    washed_flora: Vec<(IVec3, BlockId)>,
 }
 
 impl Default for VoxelWorld {
@@ -68,6 +71,7 @@ impl VoxelWorld {
             water_active: VecDeque::with_capacity(256),
             water_active_set: HashSet::with_capacity(256),
             water_vel: HashMap::with_capacity(256),
+            washed_flora: Vec::new(),
         }
     }
 
@@ -166,6 +170,12 @@ impl VoxelWorld {
         self.water_active.clear();
         self.water_active_set.clear();
         self.water_vel.clear();
+        self.washed_flora.clear();
+    }
+
+    /// Drains any flora cells (1m flora blocks or 3D flora props) washed away by water since the last call.
+    pub fn drain_washed_flora(&mut self) -> Vec<(IVec3, BlockId)> {
+        std::mem::take(&mut self.washed_flora)
     }
 
     /// Synchronizes tree raycast cells, ground flora raycast cells, and trunk colliders from `props`
@@ -339,6 +349,62 @@ impl VoxelWorld {
         best as f32 / 15.0
     }
 
+    /// Integer skylight (`0..=15`) at integer voxel `origin` (or max of non-opaque face neighbors
+    /// when `origin` itself is occupied), matching chunk skylight for L1 tree/flora props.
+    pub fn sample_sky_light_block(&self, origin: IVec3) -> u8 {
+        if !self.is_opaque_for_sky(origin) {
+            return self.sample_sky_light_voxel(origin);
+        }
+        let mut best = 0u8;
+        for n in FACE_NORMALS {
+            let np = origin + n;
+            if !self.is_opaque_for_sky(np) {
+                best = best.max(self.sample_sky_light_voxel(np));
+                if best == 15 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// Marks loaded chunks beneath `c_coord` in the same horizontal column (plus immediate X/Z border
+    /// neighbors within the 8-block overhang BFS reach) dirty so overhead sky-blocking edits propagate downward (L5).
+    fn mark_lower_column_dirty(&mut self, c_coord: IVec3, lx: usize, lz: usize) {
+        let mut dxs = [0i32; 2];
+        let mut dx_len = 1usize;
+        if lx < 8 {
+            dxs[dx_len] = -1;
+            dx_len += 1;
+        } else if lx >= CHUNK_SIZE - 8 {
+            dxs[dx_len] = 1;
+            dx_len += 1;
+        }
+        let mut dzs = [0i32; 2];
+        let mut dz_len = 1usize;
+        if lz < 8 {
+            dzs[dz_len] = -1;
+            dz_len += 1;
+        } else if lz >= CHUNK_SIZE - 8 {
+            dzs[dz_len] = 1;
+            dz_len += 1;
+        }
+
+        let targets: Vec<IVec3> = self
+            .chunks
+            .keys()
+            .copied()
+            .filter(|k| {
+                k.y < c_coord.y
+                    && dxs[..dx_len].contains(&(k.x - c_coord.x))
+                    && dzs[..dz_len].contains(&(k.z - c_coord.z))
+            })
+            .collect();
+        for coord in targets {
+            self.mark_chunk_dirty(coord);
+        }
+    }
+
     fn mark_neighbors_dirty(&mut self, c_coord: IVec3, lx: usize, ly: usize, lz: usize) {
         let last = CHUNK_SIZE - 1;
         let dx_range = if lx == 0 {
@@ -392,6 +458,27 @@ impl VoxelWorld {
         }
     }
 
+    /// Wakes immediate 6-connected fluid neighbors PLUS any water cells within the 4-block
+    /// slope-seeking BFS radius on `pos.y` and `pos.y + 1` so digging a pit or trench redirects
+    /// nearby sources/streams immediately.
+    fn wake_fluid_region(&mut self, pos: IVec3) {
+        self.wake_fluid_neighbors(pos);
+        let r = MIN_WATER_SLOPE_SEARCH_DIST as i32;
+        for dy in 0..=1 {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() + dz.abs() > r {
+                        continue;
+                    }
+                    let q = IVec3::new(pos.x + dx, pos.y + dy, pos.z + dz);
+                    if self.get_fluid_mass(q) > 0 {
+                        self.wake_fluid_cell(q);
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     fn can_hold_fluid(&self, wp: IVec3) -> bool {
         if wp.y < MIN_WATER_FLOW_Y {
@@ -405,7 +492,7 @@ impl VoxelWorld {
             return false;
         };
         let b = chunk.get(lx, ly, lz);
-        b.is_air() || b.is_water()
+        b.is_air() || b.is_water() || b.is_flora()
     }
 
     #[inline]
@@ -431,19 +518,19 @@ impl VoxelWorld {
         for chunk in self.chunks.values() {
             if let Some(ref fluid) = chunk.fluid {
                 for &m in fluid.iter() {
-                    total += m as u64;
+                    total += water_level(m) as u64;
                 }
             } else {
                 match &chunk.storage {
                     ChunkStorage::Uniform(b) if b.is_water() => {
-                        total += (CHUNK_VOLUME as u64) * (FLUID_MAX_LEVEL as u64);
+                        total += (CHUNK_VOLUME as u64) * (WATER_SOURCE as u64);
                     }
                     ChunkStorage::Paletted { palette, .. }
                         if palette.contains(&BlockId::WATER) =>
                     {
                         for b in chunk.storage.to_dense() {
                             if b.is_water() {
-                                total += FLUID_MAX_LEVEL as u64;
+                                total += WATER_SOURCE as u64;
                             }
                         }
                     }
@@ -454,11 +541,60 @@ impl VoxelWorld {
         total
     }
 
-    /// Directly sets the cellular fluid mass (`0..=FLUID_MAX_MASS`) at `world_pos`.
+    /// Computes physical Minecraft flow velocity (m/s) for cell `pos` (`Vec3::ZERO` in calm flat source ponds).
+    fn compute_cell_flow_vector(&self, pos: IVec3) -> Vec3 {
+        let s = self.get_fluid_mass(pos);
+        if s == 0 {
+            return Vec3::ZERO;
+        }
+        if is_water_falling(s) {
+            return Vec3::new(0.0, -3.6, 0.0);
+        }
+        const HORIZ_DIRS: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
+        let eff_s = effective_spread_level(s) as i32;
+        let mut flow = Vec3::ZERO;
+        for d in HORIZ_DIRS {
+            let np = pos + d;
+            if !self.can_hold_fluid(np) {
+                continue;
+            }
+            let s_n = self.get_fluid_mass(np);
+            if s_n == 0 {
+                // Open downward drop pulls edge flow slightly outward
+                let n_below = np - IVec3::Y;
+                if self.can_hold_fluid(n_below) && !is_water_source(self.get_fluid_mass(n_below)) {
+                    flow += d.as_vec3() * (eff_s as f32 * 0.35);
+                }
+            } else {
+                let eff_n = effective_spread_level(s_n) as i32;
+                let diff = eff_s - eff_n;
+                if diff != 0 {
+                    flow += d.as_vec3() * (diff as f32);
+                }
+            }
+        }
+        let len = flow.length();
+        if len > 1e-4 {
+            (flow / len) * (len * 0.85).clamp(0.45, 2.2)
+        } else {
+            Vec3::ZERO
+        }
+    }
+
+    fn update_water_vel_cell(&mut self, pos: IVec3) {
+        let v = self.compute_cell_flow_vector(pos);
+        if v.length_squared() > 1e-5 {
+            self.water_vel.insert(pos, v);
+        } else {
+            self.water_vel.remove(&pos);
+        }
+    }
+
+    /// Directly sets the Minecraft cellular water state at `world_pos`.
     /// When `mark_modified == false` (world generation stamping), preserves tranquil equilibrium
     /// without waking `water_active`.
     pub fn set_fluid_mass(&mut self, world_pos: IVec3, mass: u8, mark_modified: bool) -> bool {
-        let clamped = mass.min(FLUID_MAX_MASS);
+        let clamped = normalize_water_state(mass);
         if clamped > 0 && self.micro_blocks.contains_key(&world_pos) {
             self.clear_micro_block(world_pos, mark_modified);
         }
@@ -466,6 +602,16 @@ impl VoxelWorld {
         let (c_coord, (lx, ly, lz)) = Self::world_to_chunk_and_local(world_pos);
         if clamped == 0 && !self.chunks.contains_key(&c_coord) {
             return false;
+        }
+        if clamped > 0 {
+            let old_block = self.get_block(world_pos);
+            if old_block.is_flora() {
+                self.washed_flora.push((world_pos, old_block));
+            } else if let Some(list) = self.flora_cells.get(&world_pos) {
+                if let Some(first) = list.first() {
+                    self.washed_flora.push((world_pos, first.3));
+                }
+            }
         }
         let chunk = self
             .chunks
@@ -483,92 +629,43 @@ impl VoxelWorld {
 
         if clamped == 0 {
             self.water_vel.remove(&world_pos);
+        } else {
+            self.update_water_vel_cell(world_pos);
         }
         if mark_modified {
             if clamped > 0 {
                 self.wake_fluid_cell(world_pos);
             }
-            self.wake_fluid_neighbors(world_pos);
+            self.wake_fluid_region(world_pos);
         }
         true
     }
 
-    /// Adds up to `add_mass` fluid mass starting at `world_pos` (absorbing up to `FLUID_MAX_MASS`
-    /// per cell and spilling any surplus into free cardinal / `+Y` connected neighbors).
-    /// Returns any leftover mass that could not fit.
+    /// Places a Minecraft `WATER_SOURCE` (`8`) starting at `world_pos` (stepping up `+Y` if
+    /// pouring repeatedly into an already-sourced well column). Returns `0` on success.
     pub fn add_fluid_mass(&mut self, world_pos: IVec3, add_mass: u8, mark_modified: bool) -> u8 {
         if add_mass == 0 || world_pos.y < MIN_WATER_FLOW_Y {
             return add_mass;
         }
-        let mut remaining = add_mass;
-
-        let try_absorb = |world: &mut VoxelWorld, pos: IVec3, rem: &mut u8, create_chunk: bool| {
-            if *rem == 0 || pos.y < MIN_WATER_FLOW_Y || world.micro_blocks.contains_key(&pos) {
-                return;
-            }
-            let (c_coord, _) = Self::world_to_chunk_and_local(pos);
-            if !create_chunk && !world.chunks.contains_key(&c_coord) {
-                return;
-            }
-            let cur_block = world.get_block(pos);
-            if !cur_block.is_air() && !cur_block.is_water() {
-                return;
-            }
-            let cur_mass = world.get_fluid_mass(pos);
-            let room = FLUID_MAX_MASS.saturating_sub(cur_mass);
-            if room > 0 {
-                let take = (*rem).min(room);
-                world.set_fluid_mass(pos, cur_mass + take, mark_modified);
-                *rem -= take;
-            }
-        };
-
-        // 1. Absorb directly into world_pos first
-        try_absorb(self, world_pos, &mut remaining, true);
-        if remaining == 0 {
-            return 0;
-        }
-
-        // 2. Spill overflow into cardinal & +Y neighbors, expanding via bounded BFS (up to 24 cells)
-        //    so sealed deep wells conserve 100% of displaced/poured fluid mass!
-        let mut visited: HashSet<IVec3> = HashSet::with_capacity(28);
-        let mut queue: VecDeque<IVec3> = VecDeque::with_capacity(28);
-        visited.insert(world_pos);
-        queue.push_back(world_pos);
-
-        let spill_dirs = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z, IVec3::Y];
-        while let Some(cur) = queue.pop_front() {
-            if remaining == 0 {
+        for dy in 0..=6 {
+            let pos = world_pos + IVec3::new(0, dy, 0);
+            if !self.can_hold_fluid(pos) {
+                if dy == 0 {
+                    return add_mass;
+                }
                 break;
             }
-            for dir in spill_dirs {
-                let np = cur + dir;
-                if !visited.insert(np) || np.y < MIN_WATER_FLOW_Y {
-                    continue;
-                }
-                if self.micro_blocks.contains_key(&np) {
-                    continue;
-                }
-                let allow_create = dir == IVec3::Y;
-                let (nc, _) = Self::world_to_chunk_and_local(np);
-                if !allow_create && !self.chunks.contains_key(&nc) {
-                    continue;
-                }
-                let b = self.get_block(np);
-                if !b.is_air() && !b.is_water() {
-                    continue;
-                }
-                try_absorb(self, np, &mut remaining, allow_create);
-                if remaining == 0 {
-                    break;
-                }
-                if visited.len() < 28 {
-                    queue.push_back(np);
-                }
+            if !is_water_source(self.get_fluid_mass(pos)) {
+                self.set_fluid_mass(pos, WATER_SOURCE, mark_modified);
+                return 0;
             }
         }
-
-        remaining
+        // Replacing an existing WATER_SOURCE refreshes flow wake in-place
+        if self.can_hold_fluid(world_pos) {
+            self.set_fluid_mass(world_pos, WATER_SOURCE, mark_modified);
+            return 0;
+        }
+        add_mass
     }
 
     /// Returns the world-space water surface Y of the water column containing `world_pos`, if wet.
@@ -619,66 +716,205 @@ impl VoxelWorld {
     }
 
     /// Sets a 1m block at `world_pos`, creating the chunk if needed and invalidating adjacent borders.
-    /// When `mark_modified == true`:
-    /// - Placing a solid block into water performs Archimedes displacement of `old_mass` into free
-    ///   cardinal / `+Y` neighbors;
-    /// - Placing water or breaking adjacent blocks wakes cellular fluid simulation automatically.
+    /// Placing a solid block into water cleanly overwrites that water cell (plugging sources or
+    /// damming streams so downstream levels drain naturally `-1` per tick to `0`).
     pub fn set_block(&mut self, world_pos: IVec3, block: BlockId, mark_modified: bool) -> bool {
         if !block.is_air() && self.micro_blocks.contains_key(&world_pos) {
             self.clear_micro_block(world_pos, mark_modified);
         }
 
-        let old_mass = self.get_fluid_mass(world_pos);
         let (c_coord, (lx, ly, lz)) = Self::world_to_chunk_and_local(world_pos);
         let chunk = self
             .chunks
             .entry(c_coord)
             .or_insert_with(|| Chunk::new_empty(c_coord));
+        let was_opaque = chunk.get(lx, ly, lz).is_opaque_full_cube();
 
         if !chunk.set(lx, ly, lz, block) {
             return false;
         }
+        let now_opaque = block.is_opaque_full_cube();
         if mark_modified {
             chunk.modified = true;
         }
         self.dirty_chunks.insert(c_coord);
         self.mark_neighbors_dirty(c_coord, lx, ly, lz);
+        if mark_modified && (was_opaque != now_opaque) {
+            self.mark_lower_column_dirty(c_coord, lx, lz);
+        }
 
         if block.is_water() {
             if mark_modified {
                 self.wake_fluid_cell(world_pos);
-                self.wake_fluid_neighbors(world_pos);
+                self.wake_fluid_region(world_pos);
             }
         } else {
             self.water_vel.remove(&world_pos);
             if mark_modified {
-                if old_mass > 0 && block.is_solid() {
-                    // Archimedes displacement: push displaced fluid out of the newly solid cell
-                    let _ = self.add_fluid_mass(world_pos, old_mass, true);
-                }
-                self.wake_fluid_neighbors(world_pos);
+                self.wake_fluid_region(world_pos);
             }
         }
         true
     }
 
-    /// Advances the mass-conserving cellular fluid simulation by up to `max_updates` active cells:
-    /// 1. Gravitational fall (`-Y`) toward hydrostatic `equilibrium_lower_mass`.
-    /// 2. Lateral leveling (`±X, ±Z`) with surface tension on flat dry floors (`rem >= 4`),
-    ///    zero-residue downhill staircase drainage (`rem >= 1` over open drops), and hysteresis
-    ///    (`rem >= m_n + 2`) preventing `k <-> k+1` ping-pong.
-    /// 3. Hydrostatic upward decompression (`+Y`) driving communicating vessels (U-tubes).
-    ///
-    /// Every transfer pairs `delta[from] -= flow` with `delta[to] += flow` strictly within
-    /// `[0..=FLUID_MAX_MASS]`, guaranteeing exact integer conservation of `total_fluid_mass()`
-    /// and full quiescence (`active_fluid_count() == 0`) once settled.
+    /// Minecraft 4-step BFS shortest-drop direction finder from grounded water cell `np`.
+    /// Returns a 4-bit mask over `[+X, -X, +Z, -Z]` containing ONLY directions yielding the
+    /// shortest downhill drop within `MIN_WATER_SLOPE_SEARCH_DIST` (`4`) blocks, or `0b1111` if flat.
+    fn shortest_drop_dir_mask(&self, np: IVec3) -> u8 {
+        const HORIZ_DIRS: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
+        let mut dists = [u8::MAX; 4];
+
+        for (dir_idx, &dir) in HORIZ_DIRS.iter().enumerate() {
+            let start = np + dir;
+            if !self.can_hold_fluid(start) || is_water_source(self.get_fluid_mass(start)) {
+                continue;
+            }
+            let s_below = start - IVec3::Y;
+            if self.can_hold_fluid(s_below) && !is_water_source(self.get_fluid_mass(s_below)) {
+                dists[dir_idx] = 1;
+                continue;
+            }
+            if MIN_WATER_SLOPE_SEARCH_DIST <= 1 {
+                continue;
+            }
+
+            let mut visited: HashSet<IVec3> = HashSet::with_capacity(32);
+            let mut queue: VecDeque<(IVec3, u8)> = VecDeque::with_capacity(32);
+            visited.insert(np);
+            visited.insert(start);
+            queue.push_back((start, 1));
+
+            'bfs: while let Some((q, d)) = queue.pop_front() {
+                if d >= MIN_WATER_SLOPE_SEARCH_DIST as u8 {
+                    continue;
+                }
+                let nd_dist = d + 1;
+                for hd in HORIZ_DIRS {
+                    let nq = q + hd;
+                    if !visited.insert(nq)
+                        || !self.can_hold_fluid(nq)
+                        || is_water_source(self.get_fluid_mass(nq))
+                    {
+                        continue;
+                    }
+                    let nq_below = nq - IVec3::Y;
+                    if self.can_hold_fluid(nq_below)
+                        && !is_water_source(self.get_fluid_mass(nq_below))
+                    {
+                        dists[dir_idx] = nd_dist;
+                        break 'bfs;
+                    }
+                    if (nd_dist as usize) < MIN_WATER_SLOPE_SEARCH_DIST {
+                        queue.push_back((nq, nd_dist));
+                    }
+                }
+            }
+        }
+
+        let min_d = dists.iter().copied().min().unwrap_or(u8::MAX);
+        if min_d <= MIN_WATER_SLOPE_SEARCH_DIST as u8 {
+            let mut mask = 0u8;
+            for (idx, &d) in dists.iter().enumerate() {
+                if d == min_d {
+                    mask |= 1 << idx;
+                }
+            }
+            mask
+        } else {
+            0b1111
+        }
+    }
+
+    /// Evaluates the next deterministic synchronous Minecraft water state for cell `p` from `&self`:
+    /// - Permanent `WATER_SOURCE` (`8`) never self-depletes
+    /// - `>= 2` cardinal `WATER_SOURCE` neighbors over solid/source support form an Infinite Water Spring (`8`)
+    /// - Water above (`p + Y`) feeds `WATER_SOURCE | WATER_FALLING_BIT` vertically downward
+    /// - Grounded cells (`!can_hold_fluid(below) || is_water_source(below)`) spread `eff - 1` along
+    ///   `shortest_drop_dir_mask` up to 7 flowing blocks (`7..=1`, 8 blocks total including source)
+    /// - Unfed flowing/falling cells drain cleanly `-1` per tick down to `0` (`WATER_EMPTY`)
+    fn compute_target_water_state(&self, drop_masks: &mut HashMap<IVec3, u8>, p: IVec3) -> u8 {
+        if !self.can_hold_fluid(p) {
+            return WATER_EMPTY;
+        }
+        let cur = self.get_fluid_mass(p);
+        if is_water_source(cur) {
+            return WATER_SOURCE;
+        }
+
+        const HORIZ_DIRS: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
+
+        // 1. Infinite Water Spring rule (>= 2 cardinal WATER_SOURCE neighbors over solid/source support)
+        let mut src_count = 0u8;
+        for d in HORIZ_DIRS {
+            if is_water_source(self.get_fluid_mass(p + d)) {
+                src_count += 1;
+            }
+        }
+        if src_count >= 2 {
+            let below = p - IVec3::Y;
+            if !self.can_hold_fluid(below) || is_water_source(self.get_fluid_mass(below)) {
+                return WATER_SOURCE;
+            }
+        }
+
+        // 2. Vertical fall from directly above (+Y)
+        if is_water(self.get_fluid_mass(p + IVec3::Y)) {
+            return WATER_SOURCE | WATER_FALLING_BIT;
+        }
+
+        // 3. Horizontal inflow from grounded cardinal neighbors along shortest downhill drop mask
+        let mut max_inflow = 0u8;
+        for (dir_idx, &d) in HORIZ_DIRS.iter().enumerate() {
+            let np = p + d;
+            let s_n = self.get_fluid_mass(np);
+            if !is_water(s_n) {
+                continue;
+            }
+            let n_eff = effective_spread_level(s_n);
+            if n_eff <= 1 {
+                continue;
+            }
+            let n_below = np - IVec3::Y;
+            let n_grounded =
+                !self.can_hold_fluid(n_below) || is_water_source(self.get_fluid_mass(n_below));
+            if !n_grounded {
+                continue;
+            }
+            let mask = *drop_masks
+                .entry(np)
+                .or_insert_with(|| self.shortest_drop_dir_mask(np));
+            // Outgoing direction from `np -> p` is `-d`, whose index in HORIZ_DIRS is `dir_idx ^ 1`.
+            let out_idx = dir_idx ^ 1;
+            if (mask & (1 << out_idx)) != 0 {
+                max_inflow = max_inflow.max((n_eff - 1).min(WATER_FLOW_MAX));
+            }
+        }
+
+        // 4. Advance toward max_inflow or drain cleanly -1 per tick toward 0
+        let cur_lvl = if is_water_falling(cur) {
+            WATER_SOURCE
+        } else {
+            water_level(cur)
+        };
+        if max_inflow >= cur_lvl {
+            max_inflow
+        } else {
+            cur_lvl.saturating_sub(1).max(max_inflow)
+        }
+    }
+
+    /// Advances the authentic Minecraft cellular water simulation by up to `max_updates` active cells.
+    /// Guaranteed symmetric, order-independent, self-settling (`active_fluid_count() == 0`), and
+    /// supports permanent sources, 8-block flowing horizon (`7..=1`), 4-step slope seeking, vertical
+    /// falling curtains (`WATER_FALLING_BIT`), 2-source infinite springs, flora wash-away, and full
+    /// drainage to `0` upon source removal.
     pub fn step_water_flow(&mut self, max_updates: usize) -> usize {
         if max_updates == 0 || self.water_active.is_empty() {
             return 0;
         }
 
-        let batch_cap = max_updates.min(self.water_active.len());
-        let mut batch = Vec::with_capacity(batch_cap);
+        const HORIZ_DIRS: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
+        let mut batch = Vec::with_capacity(max_updates.min(self.water_active.len()));
         while batch.len() < max_updates {
             let Some(pos) = self.water_active.pop_front() else {
                 break;
@@ -686,249 +922,92 @@ impl VoxelWorld {
             self.water_active_set.remove(&pos);
             batch.push(pos);
         }
-        // Bottom-to-top deterministic order: independent of HashMap seed and keeps falling
-        // waterfall streams continuous (lower cells step down first so cells above refill behind).
-        batch.sort_unstable_by_key(|p| (p.y, p.x, p.z));
 
-        let mut delta_mass: HashMap<IVec3, i32> = HashMap::with_capacity(batch.len() * 2);
-        let mut vel_accum: HashMap<IVec3, Vec3> = HashMap::with_capacity(batch.len() * 2);
-        let mut updates = 0usize;
-
-        #[inline]
-        fn eff_mass(world: &VoxelWorld, dm: &HashMap<IVec3, i32>, pos: IVec3) -> u8 {
-            let base = world.get_fluid_mass(pos) as i32;
-            let d = dm.get(&pos).copied().unwrap_or(0);
-            (base + d).clamp(0, FLUID_MAX_MASS as i32) as u8
-        }
-
-        #[inline]
-        fn apply_transfer(
-            dm: &mut HashMap<IVec3, i32>,
-            va: &mut HashMap<IVec3, Vec3>,
-            from: IVec3,
-            to: IVec3,
-            flow: u8,
-            vel: Vec3,
-        ) {
-            if flow == 0 {
-                return;
-            }
-            *dm.entry(from).or_insert(0) -= flow as i32;
-            *dm.entry(to).or_insert(0) += flow as i32;
-            *va.entry(from).or_insert(Vec3::ZERO) += vel;
-            *va.entry(to).or_insert(Vec3::ZERO) += vel * 0.85;
-        }
-
-        const HORIZ_DIRS: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
-
+        // Build deterministic sorted candidate evaluation set: active batch + open immediate
+        // lateral/downward neighbors of wet cells so newly fed dry air/flora wakes cleanly.
+        let mut eval_set: HashSet<IVec3> = HashSet::with_capacity(batch.len() * 6);
         for &p in &batch {
-            if !self.can_hold_fluid(p) {
-                continue;
-            }
-            let mut rem = eff_mass(self, &delta_mass, p);
-            if rem == 0 {
-                continue;
-            }
-            updates += 1;
-
-            // 1. Gravitational fall (-Y)
-            let below = p - IVec3::Y;
-            if self.can_hold_fluid(below) {
-                let m_below = eff_mass(self, &delta_mass, below);
-                let desired_below = equilibrium_lower_mass(rem as u16 + m_below as u16);
-                let room_below = FLUID_MAX_MASS.saturating_sub(m_below);
-                let flow_down = desired_below
-                    .saturating_sub(m_below)
-                    .min(rem)
-                    .min(room_below)
-                    .min(48);
-                if flow_down > 0 {
-                    let v = Vec3::new(0.0, -(flow_down as f32) / 32.0, 0.0);
-                    apply_transfer(&mut delta_mass, &mut vel_accum, p, below, flow_down, v);
-                    rem -= flow_down;
+            eval_set.insert(p);
+            if is_water(self.get_fluid_mass(p)) {
+                let below = p - IVec3::Y;
+                if self.can_hold_fluid(below) {
+                    eval_set.insert(below);
                 }
-            }
-
-            // 2. Lateral leveling (±X, ±Z) & zero-residue downhill staircase drainage
-            // Only spread laterally when supported underneath (solid block or full water column below)
-            // so mid-air falling streams plunge cleanly without spraying mist sideways!
-            let can_spread_laterally = !self.can_hold_fluid(below)
-                || eff_mass(self, &delta_mass, below) >= FLUID_MAX_LEVEL;
-            if rem > 0 && can_spread_laterally {
-                let rot = ((p.x.wrapping_mul(31) ^ p.y.wrapping_mul(17) ^ p.z.wrapping_mul(13))
-                    .rem_euclid(4)) as usize;
-
-                // Small stack-allocated candidate list: (neighbor_pos, dir, m_n, has_drop)
-                let mut candidates: [(IVec3, IVec3, u8, bool); 4] =
-                    [(IVec3::ZERO, IVec3::ZERO, 0, false); 4];
-                let mut cand_len = 0usize;
-
-                for k in 0..4 {
-                    let dir = HORIZ_DIRS[(k + rot) & 3];
-                    let np = p + dir;
-                    if !self.can_hold_fluid(np) {
-                        continue;
-                    }
-                    let m_n = eff_mass(self, &delta_mass, np);
-                    if m_n >= FLUID_MAX_MASS {
-                        continue;
-                    }
-                    let n_below = np - IVec3::Y;
-                    let has_drop = self.can_hold_fluid(n_below)
-                        && eff_mass(self, &delta_mass, n_below) < FLUID_MAX_LEVEL;
-
-                    let eligible = if m_n == 0 {
-                        if has_drop {
-                            rem >= 1
-                        } else {
-                            rem >= 4
-                        }
-                    } else {
-                        rem >= m_n + 2
-                    };
-
-                    if eligible {
-                        candidates[cand_len] = (np, dir, m_n, has_drop);
-                        cand_len += 1;
-                    }
-                }
-
-                // Prioritize open drops first, then lowest neighbor mass for clean drainage
-                if cand_len > 1 {
-                    candidates[..cand_len].sort_by_key(|&(_, _, m_n, has_drop)| (!has_drop, m_n));
-                }
-
-                for idx in 0..cand_len {
-                    if rem == 0 {
-                        break;
-                    }
-                    let (np, dir, _, has_drop) = candidates[idx];
-                    let m_n = eff_mass(self, &delta_mass, np);
-                    let room_n = FLUID_MAX_MASS.saturating_sub(m_n);
-                    if room_n == 0 {
-                        continue;
-                    }
-                    let remaining_cands = (cand_len - idx) as u8;
-
-                    let flow = if m_n == 0 {
-                        if has_drop {
-                            (rem / (remaining_cands + 1)).max(1).min(rem).min(room_n)
-                        } else if rem >= 4 {
-                            (rem / (remaining_cands + 1))
-                                .max(1)
-                                .min(rem.saturating_sub(1))
-                                .min(room_n)
-                        } else {
-                            0
-                        }
-                    } else if rem >= m_n + 2 {
-                        let diff = rem - m_n;
-                        (diff / (remaining_cands + 1))
-                            .max(1)
-                            .min(diff / 2)
-                            .min(room_n)
-                    } else {
-                        0
-                    };
-
-                    if flow > 0 {
-                        let v = dir.as_vec3() * ((flow as f32) / 16.0);
-                        apply_transfer(&mut delta_mass, &mut vel_accum, p, np, flow, v);
-                        rem -= flow;
-                    }
-                }
-            }
-
-            // 3. Hydrostatic upward decompression (+Y, communicating vessels / U-tubes)
-            if rem > FLUID_MAX_LEVEL {
-                let above = p + IVec3::Y;
-                if self.can_hold_fluid(above) {
-                    let m_above = eff_mass(self, &delta_mass, above);
-                    let desired_p = equilibrium_lower_mass(rem as u16 + m_above as u16);
-                    if rem > desired_p && m_above < FLUID_MAX_MASS {
-                        let flow_up = (rem - desired_p)
-                            .div_ceil(2)
-                            .min(FLUID_MAX_MASS - m_above);
-                        if flow_up > 0 {
-                            let v = Vec3::new(0.0, (flow_up as f32) / 32.0, 0.0);
-                            apply_transfer(&mut delta_mass, &mut vel_accum, p, above, flow_up, v);
-                        }
+                for d in HORIZ_DIRS {
+                    let np = p + d;
+                    if self.can_hold_fluid(np) {
+                        eval_set.insert(np);
                     }
                 }
             }
         }
 
-        // Apply atomic mass deltas to chunks & wake ONLY cells whose mass actually changed + their 6 neighbors
-        let mut changed_cells: Vec<(IVec3, u8)> = Vec::with_capacity(delta_mass.len());
-        for (pos, delta) in delta_mass {
-            if delta == 0 {
-                continue;
+        let mut eval_list: Vec<IVec3> = eval_set.into_iter().collect();
+        eval_list.sort_unstable_by_key(|p| (p.y, p.x, p.z));
+
+        let mut drop_masks: HashMap<IVec3, u8> = HashMap::with_capacity(batch.len() + 16);
+        let mut transitions: Vec<(IVec3, u8)> = Vec::with_capacity(eval_list.len());
+        let updates = batch.len();
+
+        for &p in &eval_list {
+            let old_state = self.get_fluid_mass(p);
+            let new_state = self.compute_target_water_state(&mut drop_masks, p);
+            if new_state != old_state {
+                transitions.push((p, new_state));
             }
-            let old_mass = self.get_fluid_mass(pos);
-            let new_mass = (old_mass as i32 + delta).clamp(0, FLUID_MAX_MASS as i32) as u8;
-            if new_mass == old_mass {
-                continue;
+        }
+
+        let mut vel_refresh: HashSet<IVec3> = HashSet::with_capacity(transitions.len() * 6 + batch.len());
+        for &p in &batch {
+            vel_refresh.insert(p);
+        }
+
+        for &(pos, new_state) in &transitions {
+            if new_state > 0 {
+                let old_block = self.get_block(pos);
+                if old_block.is_flora() {
+                    self.washed_flora.push((pos, old_block));
+                } else if let Some(list) = self.flora_cells.get(&pos) {
+                    if let Some(first) = list.first() {
+                        self.washed_flora.push((pos, first.3));
+                    }
+                }
             }
+
             let (c_coord, (lx, ly, lz)) = Self::world_to_chunk_and_local(pos);
             if let Some(chunk) = self.chunks.get_mut(&c_coord) {
-                if chunk.set_fluid_mass(lx, ly, lz, new_mass) {
+                if chunk.set_fluid_mass(lx, ly, lz, new_state) {
                     chunk.modified = true;
                     self.dirty_chunks.insert(c_coord);
                     self.mark_neighbors_dirty(c_coord, lx, ly, lz);
-                    changed_cells.push((pos, new_mass));
                 }
+            }
+
+            vel_refresh.insert(pos);
+            for n in FACE_NORMALS {
+                vel_refresh.insert(pos + n);
             }
         }
 
-        // Deterministic wake order independent of HashMap iteration order
-        changed_cells.sort_unstable_by_key(|&(p, _)| (p.y, p.x, p.z));
-
-        for &(pos, new_mass) in &changed_cells {
-            if new_mass > 0 {
+        for &(pos, new_state) in &transitions {
+            if new_state > 0 {
                 self.wake_fluid_cell(pos);
             } else {
                 self.water_vel.remove(&pos);
             }
             for n in FACE_NORMALS {
                 let np = pos + n;
-                if self.get_fluid_mass(np) > 0 {
+                if self.get_fluid_mass(np) > 0 || n == IVec3::NEG_Y || n.y == 0 {
                     self.wake_fluid_cell(np);
                 }
             }
         }
 
-        // Smoothly update physical flow velocity vectors and clear settled cells so quiet ponds have zero current
-        for (pos, v) in &vel_accum {
-            if self.get_fluid_mass(*pos) > 0 {
-                let prev = self.water_vel.get(pos).copied().unwrap_or(Vec3::ZERO);
-                let mut blended = prev * 0.40 + *v * 0.90;
-                let len = blended.length();
-                if len > 4.0 {
-                    blended *= 4.0 / len;
-                }
-                self.water_vel.insert(*pos, blended);
-            }
-        }
-
-        for &p in &batch {
-            if !vel_accum.contains_key(&p) {
-                if let Some(old_v) = self.water_vel.remove(&p) {
-                    if old_v.length_squared() > 1e-4 {
-                        let (c_coord, (lx, ly, lz)) = Self::world_to_chunk_and_local(p);
-                        self.mark_chunk_dirty(c_coord);
-                        self.mark_neighbors_dirty(c_coord, lx, ly, lz);
-                    }
-                }
-            }
-        }
-
-        // Once the active wave fully settles, flush any residual velocities cleanly
-        if self.water_active.is_empty() && !self.water_vel.is_empty() {
-            let residual: Vec<IVec3> = self.water_vel.drain().map(|(pos, _)| pos).collect();
-            for pos in residual {
-                let (c_coord, (lx, ly, lz)) = Self::world_to_chunk_and_local(pos);
-                self.mark_chunk_dirty(c_coord);
-                self.mark_neighbors_dirty(c_coord, lx, ly, lz);
+        for p in vel_refresh {
+            if self.get_fluid_mass(p) > 0 {
+                self.update_water_vel_cell(p);
+            } else {
+                self.water_vel.remove(&p);
             }
         }
 
@@ -956,11 +1035,10 @@ impl VoxelWorld {
         }
 
         // Instantaneous geometric gradient fallback for the very first frame after breaching a dam
-        let my_mass = self.get_fluid_mass(center);
+        let my_eff = effective_spread_level(self.get_fluid_mass(center)) as i32;
         let mut flow = Vec3::ZERO;
-        if self.can_hold_fluid(center - IVec3::Y)
-            && self.get_fluid_mass(center - IVec3::Y) < FLUID_MAX_LEVEL
-        {
+        let below = center - IVec3::Y;
+        if self.can_hold_fluid(below) && !is_water_source(self.get_fluid_mass(below)) {
             flow.y -= 1.0;
         }
         for offset in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
@@ -971,11 +1049,14 @@ impl VoxelWorld {
             let nm = self.get_fluid_mass(np);
             if nm == 0 {
                 let drop = np - IVec3::Y;
-                if self.can_hold_fluid(drop) && self.get_fluid_mass(drop) < FLUID_MAX_LEVEL {
+                if self.can_hold_fluid(drop) && !is_water_source(self.get_fluid_mass(drop)) {
                     flow += offset.as_vec3();
                 }
-            } else if my_mass >= nm + 2 {
-                flow += offset.as_vec3() * ((my_mass - nm) as f32 / 32.0);
+            } else {
+                let n_eff = effective_spread_level(nm) as i32;
+                if my_eff > n_eff {
+                    flow += offset.as_vec3() * ((my_eff - n_eff) as f32 * 0.65);
+                }
             }
         }
         let len = flow.length();
@@ -1095,6 +1176,9 @@ impl VoxelWorld {
             self.micro_modified = true;
         }
         self.mark_neighbors_dirty(c_coord, lx, ly, lz);
+        if mark_modified {
+            self.mark_lower_column_dirty(c_coord, lx, lz);
+        }
         true
     }
 
@@ -1117,6 +1201,9 @@ impl VoxelWorld {
             self.micro_modified = true;
         }
         self.mark_neighbors_dirty(c_coord, lx, ly, lz);
+        if mark_modified {
+            self.mark_lower_column_dirty(c_coord, lx, lz);
+        }
         true
     }
 
@@ -1478,7 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn cellular_fluid_conserves_mass_across_freefall_puddle_and_dam_break_to_rest() {
+    fn minecraft_water_spread_falling_infinite_spring_slope_drainage_and_wash() {
         let mut world = VoxelWorld::new();
         let mut c = Chunk::new_empty(IVec3::ZERO);
         for y in 0..16 {
@@ -1488,295 +1575,107 @@ mod tests {
                 }
             }
         }
-        // Carve a 3-block deep catch shaft at (10, 12..=15, 10)
+        // Carve a 3-block deep shaft at (20, 12..=15, 20)
         for y in 12..16 {
-            c.set(10, y, 10, BlockId::AIR);
+            c.set(20, y, 20, BlockId::AIR);
         }
-        // Build a raised stone reservoir at x=2..=4, y=17..=18, z=18..=20 with a gate at (5, 17, 19)
-        for z in 17..=21 {
-            for x in 1..=5 {
-                c.set(x, 16, z, BlockId::STONE);
-                if x == 1 || x == 5 || z == 17 || z == 21 {
-                    c.set(x, 17, z, BlockId::STONE);
-                    c.set(x, 18, z, BlockId::STONE);
-                }
-            }
-        }
+        // Carve a 1-block trench drop 2 blocks East of (5, 16, 22) -> pit at (7, 15, 22)
+        c.set(7, 15, 22, BlockId::AIR);
         world.insert_chunk(c);
 
-        // 1. Free-fall shaft: drop 1 full block (64) at (10, 18, 10) -> must arrive intact at y=12
-        assert!(world.set_block(IVec3::new(10, 18, 10), BlockId::WATER, true));
-        assert_eq!(world.total_fluid_mass(), 64);
-        for _ in 0..40 {
-            world.step_water_flow(256);
-            assert_eq!(world.total_fluid_mass(), 64, "Free-fall must conserve exact mass");
-        }
-        assert_eq!(world.get_fluid_mass(IVec3::new(10, 12, 10)), 64);
-        assert_eq!(world.get_fluid_mass(IVec3::new(10, 18, 10)), 0);
-        assert_eq!(world.active_fluid_count(), 0);
-        assert_eq!(world.sample_water_current(Vec3::new(10.5, 12.5, 10.5)), Vec3::ZERO);
-
-        // 2. Flat puddle with surface tension: pour 1 full block (64) on flat stone at (22, 16, 22)
-        assert!(world.set_block(IVec3::new(22, 16, 22), BlockId::WATER, true));
-        let expected_after_puddle = 128u64;
-        assert_eq!(world.total_fluid_mass(), expected_after_puddle);
-        for _ in 0..80 {
-            world.step_water_flow(256);
-            assert_eq!(
-                world.total_fluid_mass(),
-                expected_after_puddle,
-                "Flat puddle spread must conserve exact mass"
-            );
-        }
-        assert_eq!(world.active_fluid_count(), 0, "Flat puddle must settle cleanly to rest");
-        let center_m = world.get_fluid_mass(IVec3::new(22, 16, 22));
-        assert!(
-            center_m > 0 && center_m < FLUID_MAX_LEVEL,
-            "Puddle should spread thin across flat ground (got center mass {center_m})"
-        );
-        assert_eq!(world.sample_water_current(Vec3::new(22.5, 16.2, 22.5)), Vec3::ZERO);
-
-        // 3. Dam break: fill reservoir (3x3x1 = 9 blocks = 576 mass), breach gate, verify mass + current + rest
-        for z in 18..=20 {
-            for x in 2..=4 {
-                world.set_fluid_mass(IVec3::new(x, 17, z), FLUID_MAX_LEVEL, false);
-            }
-        }
-        let expected_after_dam = expected_after_puddle + 9 * FLUID_MAX_LEVEL as u64;
-        assert_eq!(world.total_fluid_mass(), expected_after_dam);
-        // Breach dam gate at (5, 17, 19)
-        assert!(world.set_block(IVec3::new(5, 17, 19), BlockId::AIR, true));
-        assert!(world.active_fluid_count() > 0);
-        world.step_water_flow(256);
-        let rush_cur = world.sample_water_current(Vec3::new(5.5, 17.3, 19.5));
-        assert!(
-            rush_cur.x > 0.05 || world.get_fluid_mass(IVec3::new(5, 17, 19)) > 0,
-            "Breached dam must rush water through gate (cur={rush_cur:?})"
-        );
-        for _ in 0..240 {
+        // 1. Flat source horizon (7 flowing blocks: 7 -> 6 -> 5 -> 4 -> 3 -> 2 -> 1; distance 8 stays 0)
+        assert!(world.set_block(IVec3::new(10, 16, 10), BlockId::WATER, true));
+        for _ in 0..24 {
             world.step_water_flow(512);
-            assert_eq!(
-                world.total_fluid_mass(),
-                expected_after_dam,
-                "Dam break must conserve 100% of fluid mass on every single tick"
-            );
             if world.active_fluid_count() == 0 {
                 break;
             }
         }
-        assert_eq!(world.active_fluid_count(), 0, "Dam break must eventually reach rest");
-        assert!(
-            world.get_fluid_mass(IVec3::new(6, 16, 19)) > 0
-                || world.get_fluid_mass(IVec3::new(7, 16, 19)) > 0,
-            "Water from breached dam should flow out onto lower ground"
-        );
-    }
-
-    #[test]
-    fn communicating_vessels_u_tube_pushes_water_up_right_arm_and_conserves_mass() {
-        let mut world = VoxelWorld::new();
-        let mut c = Chunk::new_empty(IVec3::ZERO);
-        // Build solid stone encasement around a 1-wide U-tube at z = 10:
-        // Left shaft:  x = 8,  y = 10..=16
-        // Tunnel:      x = 8..=10, y = 10
-        // Right shaft: x = 10, y = 10..=16
-        for y in 9..=17 {
-            for z in 9..=11 {
-                for x in 7..=11 {
-                    c.set(x, y, z, BlockId::STONE);
-                }
-            }
-        }
-        for y in 10..=16 {
-            c.set(8, y, 10, BlockId::AIR);
-            c.set(10, y, 10, BlockId::AIR);
-        }
-        c.set(9, 10, 10, BlockId::AIR);
-        world.insert_chunk(c);
-
-        // Fill left arm y = 10..=15 (6 full blocks = 384 mass), leave tunnel & right arm empty!
-        for y in 10..=15 {
-            world.set_fluid_mass(IVec3::new(8, y, 10), FLUID_MAX_LEVEL, true);
-        }
-        let initial_mass = world.total_fluid_mass();
-        assert_eq!(initial_mass, 6 * FLUID_MAX_LEVEL as u64);
-
-        for _ in 0..320 {
-            world.step_water_flow(256);
-            assert_eq!(
-                world.total_fluid_mass(),
-                initial_mass,
-                "U-tube hydrostatic solver must never create or lose mass"
-            );
-            if world.active_fluid_count() == 0 {
-                break;
-            }
-        }
-
-        let right_tunnel = world.get_fluid_mass(IVec3::new(10, 10, 10));
-        let right_rise_1 = world.get_fluid_mass(IVec3::new(10, 11, 10));
-        assert!(
-            right_tunnel >= FLUID_MAX_LEVEL,
-            "Right arm base must fill completely (got {right_tunnel})"
-        );
-        assert!(
-            right_rise_1 >= 20,
-            "Hydrostatic compression must push water cleanly UP the right U-tube arm (got y=11 mass {right_rise_1})"
-        );
-        assert_eq!(world.active_fluid_count(), 0, "U-tube must converge to rest");
-
-        // Determinism check: a second independent world must reach the exact same bit-identical cell masses
-        let mut world_b = VoxelWorld::new();
-        let mut cb = Chunk::new_empty(IVec3::ZERO);
-        for y in 9..=17 {
-            for z in 9..=11 {
-                for x in 7..=11 {
-                    cb.set(x, y, z, BlockId::STONE);
-                }
-            }
-        }
-        for y in 10..=16 {
-            cb.set(8, y, 10, BlockId::AIR);
-            cb.set(10, y, 10, BlockId::AIR);
-        }
-        cb.set(9, 10, 10, BlockId::AIR);
-        world_b.insert_chunk(cb);
-        for y in 10..=15 {
-            world_b.set_fluid_mass(IVec3::new(8, y, 10), FLUID_MAX_LEVEL, true);
-        }
-        for _ in 0..320 {
-            world_b.step_water_flow(256);
-            if world_b.active_fluid_count() == 0 {
-                break;
-            }
-        }
-        for y in 10..=16 {
-            for x in 8..=10 {
-                let p = IVec3::new(x, y, 10);
-                assert_eq!(
-                    world.get_fluid_mass(p),
-                    world_b.get_fluid_mass(p),
-                    "Fluid simulation must be 100% deterministic at {p:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn staircase_drains_completely_without_stuck_puddles() {
-        let mut world = VoxelWorld::new();
-        let mut c = Chunk::new_empty(IVec3::ZERO);
-        // Stone channel walls at z = 9 and z = 11, backstop at x = 4, catch basin at x = 9..=13, y = 15
-        for y in 14..=22 {
-            for x in 4..=14 {
-                c.set(x, y, 9, BlockId::STONE);
-                c.set(x, y, 11, BlockId::STONE);
-            }
-            c.set(4, y, 10, BlockId::STONE);
-            c.set(14, y, 10, BlockId::STONE);
-        }
-        // Floor under basin
-        for x in 5..=13 {
-            c.set(x, 14, 10, BlockId::STONE);
-        }
-        // 4-step descending staircase:
-        // x=5 -> step top y=18 (water sits at y=19)
-        // x=6 -> step top y=17 (water sits at y=18)
-        // x=7 -> step top y=16 (water sits at y=17)
-        // x=8 -> step top y=15 (water sits at y=16)
-        // x=9..=13 -> basin floor y=14 (water sits at y=15)
-        for step in 0..4 {
-            let x = 5 + step;
-            let top_y = 18 - step;
-            for y in 14..=top_y {
-                c.set(x, y, 10, BlockId::STONE);
-            }
-        }
-        world.insert_chunk(c);
-
-        // Pour 1 full block (64) at the top of the staircase (5, 19, 10)
-        assert!(world.set_fluid_mass(IVec3::new(5, 19, 10), FLUID_MAX_LEVEL, true));
-        for _ in 0..160 {
-            world.step_water_flow(256);
-            assert_eq!(world.total_fluid_mass(), FLUID_MAX_LEVEL as u64);
-            if world.active_fluid_count() == 0 {
-                break;
-            }
-        }
-
-        // Every single stair tread MUST drain cleanly down to 0!
-        for step in 0..4 {
-            let x = 5 + step;
-            let tread_air_y = 19 - step;
-            assert_eq!(
-                world.get_fluid_mass(IVec3::new(x, tread_air_y, 10)),
-                0,
-                "Stair step x={x} y={tread_air_y} left a stuck puddle!"
-            );
-        }
-        let basin_mass: u64 = (9..=13)
-            .map(|x| world.get_fluid_mass(IVec3::new(x, 15, 10)) as u64)
-            .sum();
-        assert_eq!(
-            basin_mass, FLUID_MAX_LEVEL as u64,
-            "100% of stair water must reach the bottom catch basin"
-        );
         assert_eq!(world.active_fluid_count(), 0);
-    }
-
-    #[test]
-    fn archimedes_displacement_and_zstd_partial_fluid_roundtrip() {
-        let mut world = VoxelWorld::new();
-        let mut c = Chunk::new_empty(IVec3::ZERO);
-        // Sealed 1x1 vertical well at (6, 15..=19, 6) with stone floor y=14 and walls around
-        for y in 14..=20 {
-            for z in 5..=7 {
-                for x in 5..=7 {
-                    c.set(x, y, z, BlockId::STONE);
-                }
-            }
+        assert_eq!(world.get_fluid_mass(IVec3::new(10, 16, 10)), WATER_SOURCE);
+        for d in 1..=7 {
+            assert_eq!(
+                world.get_fluid_mass(IVec3::new(10 + d, 16, 10)),
+                (WATER_SOURCE - d as u8),
+                "Distance {d} from source must be level {}",
+                WATER_SOURCE - d as u8
+            );
         }
-        for y in 15..=20 {
-            c.set(6, y, 6, BlockId::AIR);
-        }
-        world.insert_chunk(c);
+        assert_eq!(world.get_fluid_mass(IVec3::new(18, 16, 10)), WATER_EMPTY);
 
-        // Fill 2 cells in the well: (6, 15, 6) = 66, (6, 16, 6) = 64 -> total = 130
-        world.set_fluid_mass(IVec3::new(6, 15, 6), 66, false);
-        world.set_fluid_mass(IVec3::new(6, 16, 6), 64, false);
-        assert_eq!(world.total_fluid_mass(), 130);
-        assert_eq!(world.active_fluid_count(), 0);
-
-        // Place solid STONE at the bottom of the sealed well (6, 15, 6) with mark_modified = true
-        assert!(world.set_block(IVec3::new(6, 15, 6), BlockId::STONE, true));
-        assert_eq!(
-            world.total_fluid_mass(),
-            130,
-            "Archimedes displacement must conserve 100% of displaced fluid mass"
-        );
-        for _ in 0..80 {
-            world.step_water_flow(128);
-            assert_eq!(world.total_fluid_mass(), 130);
+        // Plug the source -> entire 7-block flowing horizon must drain completely to 0!
+        assert!(world.set_block(IVec3::new(10, 16, 10), BlockId::STONE, true));
+        for _ in 0..32 {
+            world.step_water_flow(512);
             if world.active_fluid_count() == 0 {
                 break;
             }
         }
-        assert_eq!(world.get_fluid_mass(IVec3::new(6, 15, 6)), 0);
-        assert_eq!(world.get_fluid_mass(IVec3::new(6, 16, 6)), 66);
-        assert_eq!(world.get_fluid_mass(IVec3::new(6, 17, 6)), 64);
+        assert_eq!(world.active_fluid_count(), 0);
+        for d in 1..=7 {
+            assert_eq!(
+                world.get_fluid_mass(IVec3::new(10 + d, 16, 10)),
+                WATER_EMPTY,
+                "Removed source must drain flowing level at distance {d} to 0"
+            );
+        }
 
-        // Surface sampling helper checks
-        let sy = world
-            .sample_fluid_surface_at(Vec3::new(6.5, 17.4, 6.5))
-            .expect("Must find free surface in well");
-        assert!((sy - (17.0 + crate::fluid::FLUID_FULL_SURFACE_HEIGHT)).abs() < 1e-4);
+        // 2. Slope-seeking BFS: source at (5, 16, 22) with pit 2 blocks East at (7, 15, 22)
+        //    must funnel ONLY East into the pit (never flooding North/South/West)
+        assert!(world.set_block(IVec3::new(5, 16, 22), BlockId::WATER, true));
+        for _ in 0..24 {
+            world.step_water_flow(512);
+            if world.active_fluid_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(world.get_fluid_mass(IVec3::new(6, 16, 22)), 7);
+        assert_eq!(world.get_fluid_mass(IVec3::new(7, 16, 22)), 6);
+        assert!(is_water_falling(world.get_fluid_mass(IVec3::new(7, 15, 22))));
+        assert_eq!(world.get_fluid_mass(IVec3::new(4, 16, 22)), WATER_EMPTY);
+        assert_eq!(world.get_fluid_mass(IVec3::new(5, 16, 23)), WATER_EMPTY);
+        assert_eq!(world.get_fluid_mass(IVec3::new(5, 16, 21)), WATER_EMPTY);
 
-        // Zstd persistence round-trip for partial & compressed levels (17, 42, 66, 74)
-        world.set_fluid_mass(IVec3::new(12, 16, 12), 17, true);
-        world.set_fluid_mass(IVec3::new(13, 16, 12), 42, true);
-        world.set_fluid_mass(IVec3::new(14, 16, 12), 74, true);
+        // 3. Mid-air waterfall plunge: source at (20, 19, 20) directly above open shaft (20, 12..=15, 20)
+        //    creates vertical WATER_FALLING column without horizontal mid-air spray!
+        assert!(world.set_block(IVec3::new(20, 19, 20), BlockId::WATER, true));
+        for _ in 0..32 {
+            world.step_water_flow(512);
+            if world.active_fluid_count() == 0 {
+                break;
+            }
+        }
+        assert!(is_water_falling(world.get_fluid_mass(IVec3::new(20, 17, 20))));
+        assert!(is_water_falling(world.get_fluid_mass(IVec3::new(20, 14, 20))));
+        assert_eq!(
+            world.get_fluid_mass(IVec3::new(21, 17, 20)),
+            WATER_EMPTY,
+            "Mid-air falling stream must NOT spray sideways"
+        );
 
-        let tmp_dir = std::env::temp_dir().join("tessera_v093_fluid_zstd_test");
+        // 4. Infinite Water Spring (1x3 trench over solid stone) + fern wash-away
+        assert!(world.set_block(IVec3::new(2, 16, 2), BlockId::WATER, true));
+        assert!(world.set_block(IVec3::new(4, 16, 2), BlockId::WATER, true));
+        assert!(world.set_block(IVec3::new(3, 16, 2), BlockId::FERN, false));
+        for _ in 0..16 {
+            world.step_water_flow(256);
+        }
+        assert!(
+            is_water_source(world.get_fluid_mass(IVec3::new(3, 16, 2))),
+            "Two cardinal WATER_SOURCE neighbors over stone must convert middle cell into permanent WATER_SOURCE"
+        );
+        let washed = world.drain_washed_flora();
+        assert!(
+            washed.iter().any(|&(p, b)| p == IVec3::new(3, 16, 2) && b == BlockId::FERN),
+            "Water flooding onto FERN must wash it out into washed_flora"
+        );
+
+        // 5. Zstd persistence & migration test (WATER_SOURCE, flowing 5, falling 8|0x80)
+        world.set_fluid_mass(IVec3::new(12, 16, 12), WATER_SOURCE, true);
+        world.set_fluid_mass(IVec3::new(13, 16, 12), 5, true);
+        world.set_fluid_mass(IVec3::new(14, 16, 12), WATER_SOURCE | WATER_FALLING_BIT, true);
+
+        let tmp_dir = std::env::temp_dir().join("tessera_v010_mc_fluid_zstd_test");
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let saved = world.save_modified_chunks(&tmp_dir).expect("save chunks");
         assert!(saved >= 1);
@@ -1785,12 +1684,36 @@ mod tests {
         assert!(loaded
             .try_load_chunk(&tmp_dir, IVec3::ZERO)
             .expect("load chunk"));
-        assert_eq!(loaded.get_fluid_mass(IVec3::new(6, 16, 6)), 66);
-        assert_eq!(loaded.get_fluid_mass(IVec3::new(6, 17, 6)), 64);
-        assert_eq!(loaded.get_fluid_mass(IVec3::new(12, 16, 12)), 17);
-        assert_eq!(loaded.get_fluid_mass(IVec3::new(13, 16, 12)), 42);
-        assert_eq!(loaded.get_fluid_mass(IVec3::new(14, 16, 12)), 74);
+        assert_eq!(loaded.get_fluid_mass(IVec3::new(12, 16, 12)), WATER_SOURCE);
+        assert_eq!(loaded.get_fluid_mass(IVec3::new(13, 16, 12)), 5);
+        assert_eq!(
+            loaded.get_fluid_mass(IVec3::new(14, 16, 12)),
+            WATER_SOURCE | WATER_FALLING_BIT
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn l5_overhead_block_edit_dirties_lower_chunks_in_column() {
+        let mut world = VoxelWorld::new();
+        let mut lower = Chunk::new_empty(IVec3::new(0, 0, 0));
+        lower.set(16, 15, 16, BlockId::STONE);
+        lower.dirty_mesh = false;
+        world.insert_chunk(lower);
+        let mut upper = Chunk::new_empty(IVec3::new(0, 1, 0));
+        upper.dirty_mesh = false;
+        world.insert_chunk(upper);
+
+        // Drain initial dirty flags cleanly
+        let _ = world.rebuild_dirty_meshes_opt(IVec3::ZERO, None);
+        assert_eq!(world.dirty_chunk_count(), 0);
+
+        // Placing an opaque roof block high in chunk y=1 (world y=40) MUST dirty lower chunk y=0!
+        assert!(world.set_block(IVec3::new(16, 40, 16), BlockId::STONE, true));
+        assert!(
+            world.get_chunk(IVec3::new(0, 0, 0)).unwrap().dirty_mesh,
+            "L5: Overhead opaque block placement at cy=1 must mark lower chunk cy=0 dirty for skylight rebuild"
+        );
     }
 }

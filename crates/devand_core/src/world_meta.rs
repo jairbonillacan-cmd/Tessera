@@ -51,6 +51,9 @@ fn default_air() -> f32 {
     10.0
 }
 
+pub const HOTBAR_SLOTS: usize = 9;
+pub const BACKPACK_SLOTS: usize = 27;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorldMeta {
@@ -66,6 +69,12 @@ pub struct WorldMeta {
     pub player_air: f32,
     #[serde(default)]
     pub survival_counts: Vec<(String, u32)>,
+    #[serde(default)]
+    pub hotbar_slots: Vec<Option<(String, u32)>>,
+    #[serde(default)]
+    pub backpack_slots: Vec<Option<(String, u32)>>,
+    #[serde(default)]
+    pub inventory_initialized: bool,
     pub created_unix: u64,
     pub last_played_unix: u64,
     pub player_pos: [f32; 3],
@@ -86,6 +95,9 @@ impl Default for WorldMeta {
             player_health: default_health(),
             player_air: default_air(),
             survival_counts: Vec::new(),
+            hotbar_slots: Vec::new(),
+            backpack_slots: Vec::new(),
+            inventory_initialized: false,
             created_unix: now,
             last_played_unix: now,
             player_pos: [0.5, 18.0, 10.5],
@@ -194,6 +206,9 @@ pub fn create_world_with_mode(
         player_health: default_health(),
         player_air: default_air(),
         survival_counts: Vec::new(),
+        hotbar_slots: Vec::new(),
+        backpack_slots: Vec::new(),
+        inventory_initialized: false,
         created_unix: now,
         last_played_unix: now,
         player_pos: [0.5, 18.0, 10.5],
@@ -227,6 +242,9 @@ pub fn reset_world_chunks(worlds_dir: &Path, id: &str) -> std::io::Result<()> {
             meta.player_health = default_health();
             meta.player_air = default_air();
             meta.survival_counts.clear();
+            meta.hotbar_slots.clear();
+            meta.backpack_slots.clear();
+            meta.inventory_initialized = false;
             meta.last_played_unix = unix_now();
             save_world_meta(worlds_dir, &meta)?;
         }

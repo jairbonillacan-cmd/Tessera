@@ -4204,6 +4204,7 @@ dependencies = [
  "devand_voxel",
  "egui",
  "egui-winit",
+ "embed-resource",
  "glam 0.30.10",
  "png",
  "raw-window-handle",

@@ -50,6 +50,9 @@ pub struct Swapchain {
     pub render_scale: f32,
     pub images: Vec<vk::Image>,
     pub image_views: Vec<vk::ImageView>,
+    /// Per-swapchain-image present-complete semaphores (`render_finished[image_index]`),
+    /// preventing semaphore reuse across `FRAMES_IN_FLIGHT = 3` at unlocked FPS.
+    pub render_finished: Vec<vk::Semaphore>,
     /// Active MSAA sample count for main scene targets (4x on desktop, 1x on macOS Retina TBDR).
     pub msaa_samples: vk::SampleCountFlags,
     /// Optional MSAA HDR (`R16G16B16A16_SFLOAT`) main scene color buffer (`None` when 1x).
@@ -125,7 +128,11 @@ impl Swapchain {
             }
         };
 
-        let mut image_count = caps.min_image_count + 1;
+        let mut image_count = if vsync {
+            caps.min_image_count.saturating_add(1)
+        } else {
+            caps.min_image_count.saturating_add(1).max(3)
+        };
         if caps.max_image_count > 0 && image_count > caps.max_image_count {
             image_count = caps.max_image_count;
         }
@@ -171,6 +178,15 @@ impl Swapchain {
                     layer_count: 1,
                 });
             image_views.push(unsafe { ctx.device.create_image_view(&view_info, None)? });
+        }
+
+        let mut render_finished = Vec::with_capacity(images.len());
+        for _ in 0..images.len() {
+            let sem = unsafe {
+                ctx.device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
+            };
+            render_finished.push(sem);
         }
 
         let render_scale = if render_scale.is_finite() {
@@ -281,6 +297,7 @@ impl Swapchain {
             render_scale,
             images,
             image_views,
+            render_finished,
             msaa_samples,
             msaa_hdr_color,
             msaa_depth,
@@ -301,6 +318,9 @@ impl Swapchain {
             mip.destroy(ctx);
         }
         unsafe {
+            for sem in self.render_finished {
+                ctx.device.destroy_semaphore(sem, None);
+            }
             for view in self.image_views {
                 ctx.device.destroy_image_view(view, None);
             }

@@ -48,7 +48,7 @@ VSOutput vsMain(VSInput input) {
     uint normalIdx = meta & 7u;
     uint tileIdx   = (meta >> 3u) & 255u;
     uint aoLevel   = (meta >> 11u) & 3u;
-    uint flags     = (meta >> 21u) & 7u;
+    uint flags     = ((meta >> 21u) & 7u) | (((meta >> 28u) & 3u) << 3u);
     uint skyInt    = (meta >> 24u) & 15u;
 
     bool isFoliage = (flags & 2u) != 0u;
@@ -221,8 +221,10 @@ float3 evalGodRaysHDR(
 float4 fsMain(VSOutput inp) : SV_Target0 {
     float3 arrayUv = float3(inp.uv, float(inp.tileIdx));
     float4 albedoSample = uAlbedoArray.Sample(arrayUv);
-    bool isFoliage = (inp.flags & 2u) != 0u;
-    bool isCutout  = (inp.flags & 4u) != 0u;
+    bool isFoliage   = (inp.flags & 2u) != 0u;
+    bool isCutout    = (inp.flags & 4u) != 0u;
+    bool isSubmerged = (inp.flags & 8u) != 0u;
+    bool isWetBank   = (inp.flags & 16u) != 0u;
 
     if (isCutout && albedoSample.a < 0.42) {
         discard;
@@ -370,16 +372,12 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
     float sunSkyGate = smoothstep(0.03, 0.22, rawSky);
     float skyFactor = pow(rawSky, 1.35);
 
-    // Subtle Shoreline Wetness Darkening & Specular Gloss on Cinematic tier only
+    // L3: Shoreline wetness & caustics gated strictly by REAL water adjacency flags (never hardcoded y ~ 16!)
     float wetMask = 0.0;
     if (shaderTier >= 1.5 && !isFoliage && !isCutout && emissive < 0.02) {
         float isVertical = 1.0 - step(0.5, abs(geomN.y));
-        float bankWet = isVertical
-            * smoothstep(16.24, 15.86, inp.worldPos.y)
-            * smoothstep(13.8, 15.0, inp.worldPos.y)
-            * smoothstep(0.16, 0.50, skyFactor);
-        float bedWet = smoothstep(15.96, 15.82, inp.worldPos.y)
-            * smoothstep(0.22, 0.55, skyFactor);
+        float bankWet = (isWetBank ? isVertical : 0.0) * smoothstep(0.10, 0.45, skyFactor);
+        float bedWet = (isSubmerged ? 1.0 : 0.0) * smoothstep(0.14, 0.48, skyFactor);
         float camWet = (underwater > 0.01)
             ? smoothstep(uFrame.cameraPos.y + 0.55, uFrame.cameraPos.y + 0.05, inp.worldPos.y) * underwater
             : 0.0;
@@ -494,11 +492,9 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         float camSubmerge = (underwater > 0.01)
             ? smoothstep(uFrame.cameraPos.y + 1.4, uFrame.cameraPos.y + 0.1, inp.worldPos.y) * underwater
             : 0.0;
-        float pondSubmerge = smoothstep(15.92, 15.72, inp.worldPos.y)
-            * smoothstep(9.5, 11.5, inp.worldPos.y)
-            * smoothstep(0.24, 0.56, skyFactor)
-            * (1.0 - smoothstep(18.0, 52.0, camDist))
-            * 0.72;
+        float pondSubmerge = isSubmerged
+            ? (smoothstep(0.20, 0.54, skyFactor) * (1.0 - smoothstep(18.0, 52.0, camDist)) * 0.72)
+            : 0.0;
         float caustMask = max(camSubmerge, pondSubmerge);
         if (caustMask > 0.01) {
             float caustFace = saturate(N.y * 0.65 + 0.35);
@@ -508,7 +504,7 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         }
     }
 
-    // Real-Time Dynamic Warm Point Lights (calm realistic candle-amber glow — zero yellow hotspots!)
+    // Real-Time Dynamic Warm Point Lights (calm candle-amber glow; L4: strictly zero back-facing wall bleed!)
     uint lightCount = min(uint(uFrame.params.x), MAX_POINT_LIGHTS);
     for (uint i = 0u; i < lightCount; i++) {
         float3 lPos = uFrame.lights[i].posRadius.xyz;
@@ -520,6 +516,10 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         }
         float dist = sqrt(max(distSq, 0.0001));
         float3 lDir = toLight / dist;
+        float ndotl = dot(geomN, lDir);
+        if (!isFoliage && !isCutout && ndotl <= 0.0) {
+            continue;
+        }
         float normDist = dist / radius;
         float atten = pow(saturate(1.0 - normDist * normDist), 2.0) / (1.0 + 0.42 * distSq);
         float flicker = 0.975 + 0.025 * sin(t * 5.2 + lPos.x * 1.9 + lPos.z * 2.7);
@@ -528,7 +528,9 @@ float4 fsMain(VSOutput inp) : SV_Target0 {
         float3 lRad = candleTint * (uFrame.lights[i].colorIntensity.w * 0.58) * flicker * atten;
 
         float3 pbrL = evalDirectPBR(N, V, lDir, albedo, roughness, metallic, lRad);
-        float wrapBounce = saturate((dot(geomN, lDir) + 0.42) / 1.42) * 0.18;
+        float wrapBounce = isFoliage
+            ? (saturate((ndotl + 0.42) / 1.42) * 0.18)
+            : (saturate((ndotl + 0.16) / 1.16) * smoothstep(0.0, 0.22, ndotl) * 0.16);
         color += (pbrL + albedo * lRad * wrapBounce) * lerp(0.45, 1.0, combinedAo);
     }
 

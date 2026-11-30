@@ -2546,7 +2546,7 @@ mod tests {
 
             fn get_fluid_mass(&self, p: IVec3) -> u8 {
                 if p.y == 16 {
-                    12
+                    1 // lowest flowing edge (0.10 + 1/8 * 0.78 = 0.1975 m shallow puddle)
                 } else {
                     0
                 }
@@ -2568,12 +2568,12 @@ mod tests {
 
         assert!(
             !wader.in_water && !wader.eyes_underwater,
-            "Shallow 12/64 puddle must NOT enter floating swim mode (sub={})",
+            "Shallow level-1 puddle must NOT enter floating swim mode (sub={})",
             wader.water_submersion
         );
         assert!(
-            wader.water_submersion >= 0.10 && wader.water_submersion < 0.20,
-            "Expected ~0.128 submersion in 0.23m puddle, got {}",
+            wader.water_submersion >= 0.08 && wader.water_submersion < 0.20,
+            "Expected ~0.11 submersion in ~0.20m shallow puddle, got {}",
             wader.water_submersion
         );
         assert!(
@@ -2708,20 +2708,20 @@ mod tests {
 
             fn get_fluid_mass(&self, p: IVec3) -> u8 {
                 if p == IVec3::new(0, 16, 0) {
-                    16 // h = 0.08 + (16/64)*0.80 = 0.28 m
+                    2 // flowing level 2 -> h = 0.10 + (2/8)*0.78 = 0.295 m
                 } else if p == IVec3::new(2, 16, 0) {
-                    64 // h = 0.88 m
+                    devand_voxel::fluid::WATER_SOURCE // h = 0.88 m
                 } else {
                     0
                 }
             }
         }
 
-        // Quarter-filled cell (16/64 -> 0.28 m)
+        // Flowing level 2 (0.295 m)
         assert!(is_point_in_water(&PartialFluidWorld, Vec3::new(0.5, 16.25, 0.5)));
-        assert!(!is_point_in_water(&PartialFluidWorld, Vec3::new(0.5, 16.32, 0.5)));
+        assert!(!is_point_in_water(&PartialFluidWorld, Vec3::new(0.5, 16.34, 0.5)));
 
-        // Full surface cell (64/64 -> 0.88 m)
+        // Full WATER_SOURCE cell (0.88 m)
         assert!(is_point_in_water(&PartialFluidWorld, Vec3::new(2.5, 16.85, 0.5)));
         assert!(!is_point_in_water(&PartialFluidWorld, Vec3::new(2.5, 16.92, 0.5)));
 

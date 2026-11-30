@@ -421,6 +421,22 @@ impl SkinPreset {
             Self::Custom => [234, 225, 206],
         }
     }
+
+    /// Resolves a CLI preset slug (`--skin-preset`) case-insensitively.
+    pub fn from_cli_slug(slug: &str) -> Option<Self> {
+        let norm = slug.trim().to_ascii_lowercase().replace('_', "-");
+        match norm.as_str() {
+            "tessera-explorer" | "explorer" | "default" => Some(Self::TesseraExplorer),
+            "basalt-ranger" | "ranger" => Some(Self::BasaltRanger),
+            "birch-botanist" | "botanist" => Some(Self::BirchBotanist),
+            "ember-forger" | "forger" | "hypixel" | "bearded-goggles" => Some(Self::EmberForger),
+            "night-nomad" | "nomad" => Some(Self::NightNomad),
+            "iron-knight" | "knight" => Some(Self::IronKnight),
+            "arcane-mage" | "mage" => Some(Self::ArcaneMage),
+            "blank-canvas" | "blank" => Some(Self::BlankCanvas),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,6 +594,92 @@ impl EyeStyle {
             Self::Wide => "Wide",
             Self::Determined => "Determined",
             Self::Visor => "Visor",
+        }
+    }
+}
+
+/// Sculpted 3D facial hair styles for the Hypixel/Hytale-inspired Explorer model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FacialHairStyle {
+    #[default]
+    None,
+    Stubble,
+    Mustache,
+    Handlebar,
+    AdventurerBeard,
+}
+
+impl FacialHairStyle {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Stubble,
+        Self::Mustache,
+        Self::Handlebar,
+        Self::AdventurerBeard,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Stubble => "Stubble",
+            Self::Mustache => "Mustache",
+            Self::Handlebar => "Handlebar",
+            Self::AdventurerBeard => "Adventurer Beard",
+        }
+    }
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::None => "Sin Barba",
+            Self::Stubble => "Sombra",
+            Self::Mustache => "Bigote",
+            Self::Handlebar => "Bigote Curvo",
+            Self::AdventurerBeard => "Barba Completa",
+        }
+    }
+}
+
+/// Sculpted 3D headgear / eyewear accessories worn on the Explorer's head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HeadgearStyle {
+    #[default]
+    None,
+    ForeheadGoggles,
+    Eyeglasses,
+    BrassMonocle,
+    GogglesAndMonocle,
+    ExplorerBandana,
+}
+
+impl HeadgearStyle {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::ForeheadGoggles,
+        Self::Eyeglasses,
+        Self::BrassMonocle,
+        Self::GogglesAndMonocle,
+        Self::ExplorerBandana,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::ForeheadGoggles => "Forehead Goggles",
+            Self::Eyeglasses => "Eyeglasses",
+            Self::BrassMonocle => "Brass Monocle",
+            Self::GogglesAndMonocle => "Goggles & Monocle",
+            Self::ExplorerBandana => "Explorer Bandana",
+        }
+    }
+
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::None => "Ninguno",
+            Self::ForeheadGoggles => "Antiparras",
+            Self::Eyeglasses => "Gafas",
+            Self::BrassMonocle => "Monóculo",
+            Self::GogglesAndMonocle => "Antiparras + Monóculo",
+            Self::ExplorerBandana => "Pañoleta",
         }
     }
 }
@@ -819,6 +921,10 @@ pub struct PlayerSkinConfig {
     pub outfit_style: OutfitStyle,
     #[serde(default)]
     pub eye_style: EyeStyle,
+    #[serde(default)]
+    pub facial_hair: FacialHairStyle,
+    #[serde(default)]
+    pub headgear: HeadgearStyle,
     #[serde(default = "default_show_scarf")]
     pub show_scarf: bool,
     #[serde(default = "default_show_backpack")]
@@ -853,6 +959,8 @@ impl Default for PlayerSkinConfig {
             scarf_rgb: default_scarf_rgb(),
             outfit_style: OutfitStyle::ExplorerTunic,
             eye_style: EyeStyle::Classic,
+            facial_hair: FacialHairStyle::None,
+            headgear: HeadgearStyle::None,
             show_scarf: default_show_scarf(),
             show_backpack: default_show_backpack(),
             show_glasses: false,
@@ -930,6 +1038,8 @@ impl PlayerSkinConfig {
                 self.scarf_rgb = ScarfColor::Patina.rgb();
                 self.outfit_style = OutfitStyle::ExplorerTunic;
                 self.eye_style = EyeStyle::Classic;
+                self.facial_hair = FacialHairStyle::None;
+                self.headgear = HeadgearStyle::None;
                 self.show_scarf = true;
                 self.show_backpack = true;
                 self.show_glasses = false;
@@ -954,6 +1064,8 @@ impl PlayerSkinConfig {
                 self.scarf_rgb = ScarfColor::Bronce.rgb();
                 self.outfit_style = OutfitStyle::RangerCloak;
                 self.eye_style = EyeStyle::Determined;
+                self.facial_hair = FacialHairStyle::Stubble;
+                self.headgear = HeadgearStyle::ForeheadGoggles;
                 self.show_scarf = true;
                 self.show_backpack = true;
                 self.show_glasses = false;
@@ -978,6 +1090,8 @@ impl PlayerSkinConfig {
                 self.scarf_rgb = ScarfColor::Hueso.rgb();
                 self.outfit_style = OutfitStyle::BotanistApron;
                 self.eye_style = EyeStyle::Wide;
+                self.facial_hair = FacialHairStyle::None;
+                self.headgear = HeadgearStyle::Eyeglasses;
                 self.show_scarf = true;
                 self.show_backpack = true;
                 self.show_glasses = true;
@@ -986,22 +1100,26 @@ impl PlayerSkinConfig {
                 self.custom_skin_path.clear();
             }
             SkinPreset::EmberForger => {
-                self.skin_tone = SkinTone::WarmBrown;
-                self.hair_style = HairStyle::ShortCrop;
-                self.hair_color = HairColor::Copper;
-                self.eye_color = EyeColor::AmberGold;
+                // Iconic Hytale-inspired Explorer: windswept chestnut/raven hair, brass forehead
+                // goggles, cyan monocle, sculpted beard, emerald mantle & kneepads!
+                self.skin_tone = SkinTone::WarmFair;
+                self.hair_style = HairStyle::Windswept;
+                self.hair_color = HairColor::Obsidian;
+                self.eye_color = EyeColor::ForestGreen;
                 self.outfit_color = OutfitColor::BronceLeather;
-                self.scarf_color = ScarfColor::Brasa;
-                self.skin_rgb = SkinTone::WarmBrown.rgb();
-                self.hair_rgb = HairColor::Copper.rgb();
-                self.eye_rgb = EyeColor::AmberGold.rgb();
-                self.shirt_rgb = OutfitColor::BronceLeather.rgb();
-                self.trim_rgb = [239, 150, 111];
-                self.pants_rgb = [42, 34, 32];
-                self.boots_rgb = [86, 52, 36];
-                self.scarf_rgb = ScarfColor::Brasa.rgb();
+                self.scarf_color = ScarfColor::Patina;
+                self.skin_rgb = SkinTone::WarmFair.rgb();
+                self.hair_rgb = [34, 34, 40];
+                self.eye_rgb = [76, 178, 86];
+                self.shirt_rgb = [72, 46, 34];
+                self.trim_rgb = [132, 168, 56];
+                self.pants_rgb = [38, 32, 34];
+                self.boots_rgb = [94, 76, 128];
+                self.scarf_rgb = [132, 168, 52];
                 self.outfit_style = OutfitStyle::ExplorerTunic;
                 self.eye_style = EyeStyle::Determined;
+                self.facial_hair = FacialHairStyle::AdventurerBeard;
+                self.headgear = HeadgearStyle::GogglesAndMonocle;
                 self.show_scarf = true;
                 self.show_backpack = true;
                 self.show_glasses = true;
@@ -1026,6 +1144,8 @@ impl PlayerSkinConfig {
                 self.scarf_rgb = ScarfColor::Obsidian.rgb();
                 self.outfit_style = OutfitStyle::RangerCloak;
                 self.eye_style = EyeStyle::Classic;
+                self.facial_hair = FacialHairStyle::Mustache;
+                self.headgear = HeadgearStyle::ExplorerBandana;
                 self.show_scarf = true;
                 self.show_backpack = false;
                 self.show_glasses = false;
@@ -1050,6 +1170,8 @@ impl PlayerSkinConfig {
                 self.scarf_rgb = [192, 68, 58];
                 self.outfit_style = OutfitStyle::PlateArmor;
                 self.eye_style = EyeStyle::Visor;
+                self.facial_hair = FacialHairStyle::None;
+                self.headgear = HeadgearStyle::None;
                 self.show_scarf = true;
                 self.show_backpack = false;
                 self.show_glasses = false;
@@ -1074,6 +1196,8 @@ impl PlayerSkinConfig {
                 self.scarf_rgb = [128, 214, 196];
                 self.outfit_style = OutfitStyle::RangerCloak;
                 self.eye_style = EyeStyle::Wide;
+                self.facial_hair = FacialHairStyle::Handlebar;
+                self.headgear = HeadgearStyle::BrassMonocle;
                 self.show_scarf = true;
                 self.show_backpack = false;
                 self.show_glasses = true;
@@ -1098,6 +1222,8 @@ impl PlayerSkinConfig {
                 self.scarf_rgb = [200, 204, 204];
                 self.outfit_style = OutfitStyle::MinimalSolid;
                 self.eye_style = EyeStyle::Classic;
+                self.facial_hair = FacialHairStyle::None;
+                self.headgear = HeadgearStyle::None;
                 self.show_scarf = false;
                 self.show_backpack = false;
                 self.show_glasses = false;
@@ -1173,6 +1299,9 @@ impl PlayerSkinConfig {
             hair_color.rgb()
         };
 
+        let facial_hair =
+            FacialHairStyle::ALL[(rng.next_u64() as usize) % FacialHairStyle::ALL.len()];
+        let headgear = HeadgearStyle::ALL[(rng.next_u64() as usize) % HeadgearStyle::ALL.len()];
         let show_scarf = (rng.next_u64() % 4) != 0;
         self.preset = SkinPreset::Custom;
         self.skin_tone = tone;
@@ -1195,9 +1324,13 @@ impl PlayerSkinConfig {
         self.scarf_rgb = scarf_rgb;
         self.outfit_style = outfit_style;
         self.eye_style = eye_style;
+        self.facial_hair = facial_hair;
+        self.headgear = headgear;
         self.show_scarf = show_scarf;
         self.show_backpack = (rng.next_u64() % 3) != 0;
-        self.show_glasses = (rng.next_u64() % 4) == 0;
+        self.show_glasses =
+            matches!(headgear, HeadgearStyle::Eyeglasses | HeadgearStyle::GogglesAndMonocle)
+                || (headgear == HeadgearStyle::None && (rng.next_u64() % 4) == 0);
         self.slim_arms = (rng.next_u64() & 1) == 0;
         self.active_skin_name.clear();
         self.custom_skin_path.clear();
@@ -1511,6 +1644,17 @@ mod tests {
             assert!(!v.label().is_empty());
             let _ = v.rgb();
         }
+        for &v in FacialHairStyle::ALL {
+            assert!(!v.label().is_empty());
+            assert!(!v.label_es().is_empty());
+        }
+        for &v in HeadgearStyle::ALL {
+            assert!(!v.label().is_empty());
+            assert!(!v.label_es().is_empty());
+        }
+        assert_eq!(SkinPreset::from_cli_slug("ember-forger"), Some(SkinPreset::EmberForger));
+        assert_eq!(SkinPreset::from_cli_slug("bearded-goggles"), Some(SkinPreset::EmberForger));
+        assert_eq!(SkinPreset::from_cli_slug("tessera-explorer"), Some(SkinPreset::TesseraExplorer));
         assert!(!ScarfColor::None.is_visible());
         assert!(ScarfColor::Patina.is_visible());
 

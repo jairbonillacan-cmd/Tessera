@@ -13,7 +13,9 @@ pub use block::{
     ALL_INVENTORY_ITEMS, DEFAULT_HOTBAR_9, HOTBAR_BLOCKS, SUBVOXEL_RES,
 };
 pub use chunk::{Chunk, ChunkStorage, CHUNK_SIZE, CHUNK_VOLUME};
-pub use flora::{FloraInstance, FloraKind, TreeSpecies, WoodlandPropMesh};
+pub use flora::{
+    BrokenTreeInfo, FloraInstance, FloraKind, TreePart, TreeSpecies, WoodlandPropMesh,
+};
 pub use fluid::*;
 pub use mesher::{
     is_column_sunlit_from, BlockSampler, ChunkMesh, EmitterLight, VoxelVertex,

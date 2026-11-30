@@ -282,9 +282,11 @@ pub fn stamp_playground_structures(world: &mut VoxelWorld) {
                         && ((d == 1 && (2..=5).contains(&x))
                             || ((d == 2 || d == 3) && (x == 3 || x == 5)));
                     if !is_pier_cell {
-                        let mass = devand_voxel::fluid::FLUID_MAX_LEVEL
-                            + ((d as u8 - 1) * devand_voxel::fluid::FLUID_COMP_PER_BLOCK);
-                        world.set_fluid_mass(IVec3::new(x, base_y - d, z), mass, false);
+                        world.set_fluid_mass(
+                            IVec3::new(x, base_y - d, z),
+                            devand_voxel::fluid::WATER_SOURCE,
+                            false,
+                        );
                     }
                 }
                 let bed_block = if (x + z) % 3 == 0 {

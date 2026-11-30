@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod news;
 mod screens;
 mod versions;
@@ -629,6 +631,16 @@ impl LauncherApp {
                 return Some(candidate);
             }
         }
+        #[cfg(windows)]
+        {
+            let vox_target = Path::new(r"C:\VoxRust\target");
+            for profile in ["release", "debug"] {
+                let candidate = vox_target.join(profile).join(CLIENT_EXE);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
         None
     }
 
@@ -683,6 +695,15 @@ impl LauncherApp {
         #[cfg(target_os = "macos")]
         if let Some(sdk_info) = configure_macos_vulkan_env(&mut cmd, &root_dir) {
             self.log(format!("[Vulkan/macOS] {sdk_info}"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Some(sdk_info) = configure_windows_vulkan_env(&mut cmd, &root_dir) {
+                self.log(format!("[Vulkan/Windows] {sdk_info}"));
+            }
         }
 
         match cmd.spawn() {
@@ -1698,6 +1719,103 @@ fn configure_macos_vulkan_env(cmd: &mut Command, root_dir: &Path) -> Option<Stri
     Some(configured.join(" · "))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn has_windows_vulkan_files(root: &Path) -> bool {
+    for sub in ["Bin", "bin"] {
+        let dir = root.join(sub);
+        if dir.join("vulkan-1.dll").is_file()
+            || dir.join("slangc.exe").is_file()
+            || dir.join("VkLayer_khronos_validation.json").is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_windows_vulkan_sdk_in(
+    env_sdk: Option<&str>,
+    system_sdk_parent: &Path,
+) -> Option<PathBuf> {
+    if let Some(sdk) = env_sdk.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(sdk);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(system_sdk_parent) {
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && has_windows_vulkan_files(p))
+            .collect();
+        candidates.sort();
+        if let Some(latest) = candidates.pop() {
+            return Some(latest);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_windows_vulkan_sdk_for_workspace(
+    workspace_root: Option<&Path>,
+    env_sdk: Option<&str>,
+    system_sdk_parent: &Path,
+) -> Option<PathBuf> {
+    if let Some(root) = workspace_root {
+        let local = root.join("tools").join("vulkan");
+        if local.is_dir() && has_windows_vulkan_files(&local) {
+            return Some(local);
+        }
+    }
+    detect_windows_vulkan_sdk_in(env_sdk, system_sdk_parent)
+}
+
+#[cfg(target_os = "windows")]
+fn configure_windows_vulkan_env(cmd: &mut Command, root_dir: &Path) -> Option<String> {
+    let env_sdk = std::env::var("VULKAN_SDK").ok();
+    let local_sdk = root_dir.join("tools").join("vulkan");
+    let sdk_root = detect_windows_vulkan_sdk_for_workspace(
+        Some(root_dir),
+        env_sdk.as_deref(),
+        Path::new(r"C:\VulkanSDK"),
+    )?;
+
+    let using_local_sdk = sdk_root == local_sdk;
+    if using_local_sdk || env_sdk.as_deref().map_or(true, |v| v.trim().is_empty()) {
+        cmd.env("VULKAN_SDK", &sdk_root);
+    }
+
+    let mut configured = vec![format!("SDK={}", sdk_root.display())];
+
+    let bin_dir = ["Bin", "bin"]
+        .into_iter()
+        .map(|s| sdk_root.join(s))
+        .find(|d| d.is_dir());
+    if let Some(bin) = &bin_dir {
+        let existing = std::env::var("PATH").ok();
+        let new_path = match existing.filter(|v| !v.is_empty()) {
+            Some(prev) if !prev.split(';').any(|p| Path::new(p) == bin) => {
+                format!("{};{prev}", bin.display())
+            }
+            Some(prev) => prev,
+            None => bin.display().to_string(),
+        };
+        cmd.env("PATH", &new_path);
+
+        if bin.join("VkLayer_khronos_validation.json").is_file()
+            && (using_local_sdk || std::env::var_os("VK_LAYER_PATH").is_none())
+        {
+            cmd.env("VK_LAYER_PATH", bin);
+            configured.push(format!("VK_LAYER_PATH={}", bin.display()));
+        }
+    }
+
+    Some(configured.join(" · "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1750,6 +1868,47 @@ mod tests {
             &[],
         );
         assert_eq!(detected, Some(base.join("workspace/tools/vulkan")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_vulkan_sdk_for_workspace_prefers_local_tools_then_env_then_c_vulkansdk() {
+        let base = std::env::temp_dir().join(format!(
+            "tessera_launcher_windows_sdk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("workspace");
+        let local_bin = ws.join("tools/vulkan/Bin");
+        let env_dir = base.join("env_sdk");
+        let sys_root = base.join("VulkanSDK");
+        let old_sys = sys_root.join("1.3.290.0/Bin");
+        let new_sys = sys_root.join("1.4.309.0/Bin");
+
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::create_dir_all(&old_sys).unwrap();
+        std::fs::create_dir_all(&new_sys).unwrap();
+        std::fs::write(local_bin.join("vulkan-1.dll"), b"").unwrap();
+        std::fs::write(old_sys.join("vulkan-1.dll"), b"").unwrap();
+        std::fs::write(new_sys.join("vulkan-1.dll"), b"").unwrap();
+
+        // 1. Local tools/vulkan wins over env and system SDKs
+        assert_eq!(
+            detect_windows_vulkan_sdk_for_workspace(Some(&ws), env_dir.to_str(), &sys_root),
+            Some(ws.join("tools/vulkan"))
+        );
+        // 2. Without local tools/vulkan, env_sdk wins over C:\VulkanSDK
+        assert_eq!(
+            detect_windows_vulkan_sdk_for_workspace(None, env_dir.to_str(), &sys_root),
+            Some(env_dir)
+        );
+        // 3. Without local or env, newest C:\VulkanSDK version wins
+        assert_eq!(
+            detect_windows_vulkan_sdk_for_workspace(None, None, &sys_root),
+            Some(sys_root.join("1.4.309.0"))
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

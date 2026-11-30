@@ -83,6 +83,11 @@ pub fn render_block_icon_rgba(
         return fg;
     }
 
+    if block == BlockId::STICK {
+        rasterize_stick_icon(&mut fg, atlas_layers, tile_size);
+        return composite_drop_shadow(&fg, 0, 2, 125, true);
+    }
+
     if block.is_flora() {
         rasterize_flora_sprite(&mut fg, atlas_layers, tile_size, block);
         return composite_drop_shadow(&fg, 0, 2, 115, true);
@@ -878,6 +883,97 @@ fn apply_amber_glow(src: &[u8], strength: f32) -> Vec<u8> {
         }
     }
     out
+}
+
+fn rasterize_stick_icon(dst: &mut [u8], atlas_layers: &[Vec<u8>], tile_size: u32) {
+    // Crisp pixelated diagonal wooden stick with beveled oak-bark highlights, shadowed underside,
+    // lighter freshly whittled heartwood ends, and a small natural side twig bud.
+    // Drawn on a virtual 16x16 pixel-art grid scaled cleanly x4 -> 64x64.
+    let seg_a = (2.8_f32, 13.2_f32);
+    let seg_b = (13.2_f32, 2.8_f32);
+    let dx = seg_b.0 - seg_a.0;
+    let dy = seg_b.1 - seg_a.1;
+    let len_sq = dx * dx + dy * dy;
+
+    let knob_a = (8.8_f32, 7.2_f32);
+    let knob_b = (10.8_f32, 5.2_f32);
+    let kdx = knob_b.0 - knob_a.0;
+    let kdy = knob_b.1 - knob_a.1;
+    let k_len_sq = kdx * kdx + kdy * kdy;
+
+    for gy in 0..16usize {
+        for gx in 0..16usize {
+            let p = (gx as f32 + 0.5, gy as f32 + 0.5);
+            let t = (((p.0 - seg_a.0) * dx + (p.1 - seg_a.1) * dy) / len_sq).clamp(0.0, 1.0);
+            let cx = seg_a.0 + dx * t;
+            let cy = seg_a.1 + dy * t;
+            let dist_main = ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt();
+
+            // Small natural side knot off the upper-middle section
+            let kt = (((p.0 - knob_a.0) * kdx + (p.1 - knob_a.1) * kdy) / k_len_sq).clamp(0.0, 1.0);
+            let kcx = knob_a.0 + kdx * kt + 1.0;
+            let kcy = knob_a.1 + kdy * kt - 1.4;
+            let dist_knob = ((p.0 - kcx).powi(2) + (p.1 - kcy).powi(2)).sqrt();
+
+            let on_main = dist_main <= 1.85;
+            let on_knob = dist_knob <= 1.05 && gy <= 7 && gx >= 8;
+            if !on_main && !on_knob {
+                continue;
+            }
+
+            let tex = sample_tile_nearest(
+                atlas_layers,
+                tile_size,
+                tiles::BRANCH_BARK,
+                ((gx * 3) as f32 % 16.0) / 16.0,
+                ((gy * 3) as f32 % 16.0) / 16.0,
+            );
+
+            // Light from upper-left (-x, -y on screen): pixels above diagonal are sunlit, below are shaded.
+            let diag_signed = (p.0 - cx) + (p.1 - cy);
+            let is_cut_tip = t < 0.085 || t > 0.915 || (on_knob && !on_main && dist_knob < 0.65);
+
+            let (mut r, mut g, mut b) = if is_cut_tip {
+                (212.0_f32, 168.0_f32, 108.0_f32)
+            } else {
+                let mut base_r = (tex[0] as f32 * 0.65 + 148.0 * 0.35).clamp(60.0, 240.0);
+                let mut base_g = (tex[1] as f32 * 0.65 + 102.0 * 0.35).clamp(40.0, 210.0);
+                let mut base_b = (tex[2] as f32 * 0.65 + 58.0 * 0.35).clamp(24.0, 160.0);
+                if diag_signed < -0.35 {
+                    base_r *= 1.18;
+                    base_g *= 1.15;
+                    base_b *= 1.10;
+                } else if diag_signed > 0.45 {
+                    base_r *= 0.72;
+                    base_g *= 0.70;
+                    base_b *= 0.68;
+                }
+                (base_r, base_g, base_b)
+            };
+
+            // Subtle dark bark edge outline for crisp silhouette readability in slots
+            if dist_main > 1.48 && !is_cut_tip && !on_knob {
+                r *= 0.68;
+                g *= 0.66;
+                b *= 0.64;
+            }
+
+            let col = [
+                r.round().clamp(0.0, 255.0) as u8,
+                g.round().clamp(0.0, 255.0) as u8,
+                b.round().clamp(0.0, 255.0) as u8,
+                255,
+            ];
+            for sy in 0..4usize {
+                for sx in 0..4usize {
+                    let px = gx * 4 + sx;
+                    let py = gy * 4 + sy;
+                    let off = (py * ICON_SIZE + px) * 4;
+                    dst[off..off + 4].copy_from_slice(&col);
+                }
+            }
+        }
+    }
 }
 
 /// Composites a delicate dark contact drop-shadow behind the rasterized silhouette (and an
